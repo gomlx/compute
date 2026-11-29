@@ -1,9 +1,13 @@
+## v0.1.35 - 2026/11/27
+
 - 2026-11-26:
   - Fixed silent scratch-buffer aliasing/corruption in `"go"` backend half-precision (`Float16` / `BFloat16`) `FusedScaledDotProductAttention` (`internal/gobackend/fusedops/sdpa.go`, `sdpa_direct_test.go`):
     - In `runSDPATasks`, the sequential fallback previously passed `(0, info.seqLen)` even when `computeSDPALayout` had chosen `info.qBlockSize < info.seqLen` (e.g., when `512K <= totalMACs < 1M`, such as 12-head `headDim=32` `Float16` BERT/MiniLM with `seqLen` in `27..36`, or when `EffectiveParallelism() < UnscaledParallelism()`). In `sdpaMultiHeadHalf`, reslicing `w.qWork` / `w.outW` (sized for `qBlockSize` rows) up to `seqLen` rows silently overwrote adjacent `w.outW`, `w.kWork`, and `w.vWork` slices sharing the same backing buffer.
     - Updated `runSDPATasks`'s sequential loop to chunk queries by `info.qBlockSize` (matching the parallel path invariant) and clamped `scores`, `qWork`, `outW`, `kWork`, and `vWork` with 3-index slice expressions (`flat[off:off+n:off+n]`) so capacity bounds are enforced.
     - Added `TestSDPADirect_HalfSequentialQBlockChunking` covering `Float16` and `BFloat16` across `seqLen ∈ {26, 27, 32, 36, 37}`.
   - Relaxed `TestSiblingSharedQuantActGGMLAndLinear/GGML_QKV_DynamicAndConcurrent` comparison tolerance from `1e-6` to `1e-4` (`internal/gobackend/fusedops/quantizeddense_test.go`): on ARM64 SME2 hosts (e.g., Apple M6), single-threaded reference calls acquire SME (separate `FMOPA` offset accumulator) while concurrent goroutines may fall back to NEON (interleaved per-sub-block `FMLA`), causing expected ~1–2 ULP (`~1.9e-6`) FP32 reassociation differences on `Q8_0` outputs of magnitude ~25.
+
+## v0.1.34 - 2026/11/24
 
 - 2026-11-24:
   - Decoupled `bufferPool` slots from `*Buffer` and detached donated inputs at `Executable.Execute` entry in the `"go"` backend (follow-up to `#95`; `executable.go`, `internal/gobackend/{buffers,exec,executable,buffers_test}.go`):
@@ -35,6 +39,8 @@
     - Automatically falls back to the existing `VPMOVZXWD`+`VPSLLD`+`VFMADD231PS` implementation on AVX-512 CPUs without `AVX512_BF16` support (or when `GOMLX_GO_SIMD_AVX512_BF16=0`).
     - Achieves up to **717.5 GFlops/s** single-core microkernel throughput (2.85× vs. unpack-to-FP32) and **6.93 TFlops/s** multi-core on `2048×2048×2048` (**2.0×–2.34×** speedup across large matmul sizes on AMD Ryzen 9 9950X3D).
 
+## v0.1.33 - 2026/11/21
+
 - 2026-11-21:
   - Standardized quantized constant caching across `FusedQuantizedDense` and introduced `QuantizedCachePolicy` (`balanced` default, `always`, `never`) in the `"go"` backend (see `docs/GoBackendMemoryUsage.md`):
     - Replaced boolean `Backend.QuantizedCache` with `QuantizedCachePolicy` (`internal/gobackend/gobackend.go`), configured via `GOMLX_BACKEND="go:quantized_cache=<always|balanced|never>"` (aliases: `true`/`1` or bare `quantized_cache` for `always`; `none`/`false`/`0` for `never`; default `balanced`), and updated `gobackend` package comments and `go:help` option errors.
@@ -50,8 +56,12 @@
     - Updated `"go"` backend (`internal/gobackend/{gobackend,buffers,constants,builder,exec}.go`) to use `xsync.Lifecycle` on `Backend` and `Executable` (fixing the race between `Executable.Finalize()` and in-flight `Execute()`, making `Buffer.Finalize()` idempotent, and returning `compute.ErrBackendFinalized` on post-finalize operations without adding hot-path buffer tracking).
     - Added `backendtest.TestFinalize(t, newBackend)` compliance test (`support/backendtest/finalize.go`) and wired it into `gobackend/gobackend_test.go`.
 
+## v0.1.32 - 2026/11/19
+
 - 2026-11-19:
   - Expanded `TestUnaryOps/IsFinite` and `TestUnaryOps/Expm1` compliance tests (`support/backendtest/unary.go`) to cover negative infinity (`-Inf`), `-0.0`, and all supported float dtypes (`Float32`, `Float64`, `Float16`, `BFloat16`).
+
+## v0.1.31 - 2026/11/17
 
 - 2026-11-17:
   - Redesigned `StandardOps.RNGBitGenerator` (`ops.go`, `rng.go`, `capabilities.go`, `docs/RNGDesign.md`) for portable, extensible, and bit-reproducible pseudo-random number generation across backends:
@@ -87,6 +97,8 @@
     - Added compliance and unit tests in `support/backendtest/{binary,dynamic}.go`, `shapeinference/{shapeinference,dynamic}_test.go`, and `internal/gobackend/zero_size_test.go`.
   - Updated `FusedTopK/DTypes` in `support/backendtest/data_dependent.go` to add an exact `Uint64_40bit` (`1 << 40`) test case and allow a 1-ULP value tolerance on the 63-bit `Uint64` (`(1 << 63) - 1`) test case for GPU backends (such as Apple `MPSGraph` on macOS 26) that convert 64-bit integer values through floating-point during `topK`/`gatherAlongAxis` while keeping `indices` exact.
 
+## v0.1.30 - 2026/11/15
+
 - 2026-11-15:
   - Gated all `goexperiment.simd` files in `compute` on `go1.27` (`&& go1.27` on positive SIMD build tags and `|| !go1.27` on negated `!goexperiment.simd` fallback files) and lowered `go.mod` to `go 1.26.0`, allowing Go 1.26 toolchains (including with `GOEXPERIMENT=simd`) to compile `compute` cleanly via the non-SIMD fallback while preserving Go 1.27 SIMD acceleration.
   - Added untagged `doc.go` files to `internal/gobackend/avx2` and `internal/gobackend/avx512`, and added `"ConstantFromBuffer"` to `methodsNotGenerated` in `internal/cmd/notimplemented_generator/standardops.go`.
@@ -97,6 +109,8 @@
     - `FusedScaledDotProductAttention` (`internal/gobackend/fusedops/sdpa.go`): eliminated global `qF32`/`outF32` (and for small/single-block KV heads, `kF32`/`vF32`) allocations and conversion barriers on non-causal and single-Q-block paths via reusable worker L1/L2 `Float32` scratch buffers and per-worker `(batchIdx, kvHeadIdx)` caching.
     - `FusedDense` (`internal/gobackend/fusedops/dense/dense.go`) and `FusedAttentionQKVProjection` (`internal/gobackend/fusedops/attentionqkv.go`): pooled `Float32` accumulator buffers and vectorized/parallelized (`gobackend.ParallelConvertSlice`) epilogue conversions.
   - Expanded `support/backendtest/fusedops.go`, `support/backendtest/benchmarks.go`, and `internal/gobackend/fusedops/sdpa_direct_test.go` with `Float16`/`BFloat16` compliance tests (1D/2D/non-trailing `FusedSoftmax`, GQA + boolean/additive mask + `Bias` + `QuerySeqLen`/`KeyValueSeqLen` `FusedScaledDotProductAttention`) and `Float32` vs `Float16` vs `BFloat16` micro-benchmarks (`Softmax`, `ScaledDotProductAttention`, and `bge-base` `K=768` shapes in `Dense`).
+
+## v0.1.29 - 2026/11/14
 
 - 2026-11-14:
   - Added `Function.ConstantFromBuffer(buf Buffer, donate bool) (Value, error)` (`function.go`, `notimplemented/function.go`) to create graph constants backed by existing backend buffers without host-slice copies (supporting optional zero-copy buffer ownership transfer when `donate == true`, aligned memory, and packed sub-byte dtypes), along with `ConstantFromBuffer` compliance tests (`support/backendtest/exec.go`).
@@ -146,6 +160,8 @@
     - **Standard Zero-Point Semantics & Flexible Block/Scale Shapes**: Standardized `QuantLinear` dequantization to `(float(q) - float(zero_point)) * scale` (matching ONNX, TFLite, PyTorch, and CoreML), added `BlockAxis=0` and `BlockAxis=1` support alongside scalar `[]`/`[1]`, 1D `[N]`, and 2D `[1, N]`/`[K/G, N]`/`[K, N/G]`/`[N, K/G]` `Scale`/`ZeroPoint` shapes, and added `GGMLQ8_K` (plus `Q2_K`, `Q3_K`, `Q5_K`, `Q8_K` dequantizers and paired `Q8_0`/`Q8_K` block-integer dot products).
     - **Streaming `FusedQuantizedDenseVJP` (`OpTypeFusedQuantizedDenseVJP`)**: Added backward pass computing `dx = dZ @ dequant(weight)^T` and optional `dBias = sum_m(dZ)` across `QuantLinear`, `QuantNF4`, and `QuantGGML` without materializing `[K, N]` float weights in memory (supporting `x == nil` and `y == nil` memory-saving modes for QLoRA fine-tuning), plus centralized shape inference in `shapeinference.FusedQuantizedDense`, `FusedQuantizedDenseVJP`, and `QuantizedEmbeddingLookup`.
 
+## v0.1.28 - 2026/11/11
+
 - 2026-11-11:
   - Fixed multi-threaded AVX-512 `LargeMatMul` (`useAccum` copy-back row-panel tiling mismatch) and AVX2 Go-SIMD microkernel bounds check (`internal/gobackend/dot/matmul/{avx512,avx2}`):
     - Fixed `avx512LargeMatrixSlice*` (`internal/gobackend/dot/matmul/avx512/large.go` and generated `gen_large_{bf16,f16,f64}.go`) where the `useAccum` L2 accumulator copy-back loop computed `lhsPanelEnd` using global `Mc`-aligned grid boundaries while Loop 3 stepped in relative `lhsPanelRowIdx + Mc` increments when `cachedLHSPanels` was empty. When multi-worker row splitting (`GOMAXPROCS >= 2`) produced a worker slice with `rowStart % Mc != 0` and unaligned tail rows `rowEnd % Mr != 0` (e.g., `[36, 2560] @ [2560, 672]` at `rowStart = 24, rowEnd = 36` in `Timestral-123M`), `useAccum` skipped or misaligned panel copy-backs, leaving uninitialized pooled-buffer values in output rows from `rowStart` onward.
@@ -155,6 +171,8 @@
     - Replaced `uintptr` Go heap pointer storage and casts with `unsafe.Pointer` + `unsafe.Add` across `SmallMatMul`, `LargeMatMul`, and LHS/RHS panel packing in `internal/gobackend/dot/matmul` (`nosimd`, `packing.go`, `avx2`, `avx512`, and `neon`) as well as `internal/gobackend/fusedops/layernorm_simd.go`.
     - Eliminated final-iteration past-the-end `unsafe.Add` pointer increments in `internal/gobackend/ops/transpose.go` and `internal/gobackend/ops/{stridedcopy.go,avx2/stridedcopy_amd64.go,avx512/stridedcopy_amd64.go,neon/stridedcopy_arm64.go}`.
     - Added shapes.DynamicShape() -> returns DynamicDim (-1) for dynamic shapes.
+
+## v0.1.27, v0.1.26 - 2026/11/10
 
 - 2026-11-10:
   - Added centralized `internal/gobackend/simdarch` package, 1-cycle `TPIDR_EL0` 2-L2 / 2-SME hardware topology detection, 5-Tier Heterogeneous SME+NEON scheduling, fused in-SME small/medium GEMM, and Two-Regime Inter-Call/Inter-Op scheduling (`internal/gobackend/simdarch`, `internal/gobackend/dot/matmul/neon`, `internal/gobackend/scheduler`, documented in `internal/gobackend/simdarch/Neon.md` and `docs/GoBackendScheduler.md`) (#63):
@@ -176,6 +194,8 @@
       - Added 512-bit AVX-512 `K`-mask `Where` assembly (`where{VV,VS,SV,SS}Float32AVX512Asm`) and split architecture-specific `Where` implementations and tests into `internal/gobackend/ops/{avx2,avx512,neon}/`.
     - **Lock-Free Atomic Treiber Stack `bufferPool` & Zero-Allocation `GetBuffer` (`internal/gobackend/buffers.go`, `dtypes/dtypes.go`)**:
       - Replaced `sync.Pool` and `sync.Map` in `Backend.bufferPools` with a direct-indexed `[128]atomic.Pointer[bufferPool]` array of lock-free LIFO Treiber stacks using a 64-bit ABA-tagged atomic head (`(tag << 32) | slotIdx`), retained `Buffer.Flat` slice headers across pool reuse, and eliminated variadic slice heap escape in `DType.SizeForDimensions` (`0 B/op, 0 allocs/op` on pooled `GetBuffer`/`PutBuffer`, preventing per-`P` buffer stranding and GC pool wipes).
+
+## v0.1.25 - 2026/11/08
 
 - 2026-11-08:
   - Added `FusedLayerNormVJP` (`OpTypeFusedLayerNormVJP`) with SIMD trailing, middle spatial, and strided axes support in `internal/gobackend/fusedops/layernorm*.go`.
@@ -207,6 +227,8 @@
       - Added `fuseSingleConsumerResidualAddIntoLayerNorm` in `newFunctionExecutable` to absorb single-consumer residual `OpTypeAdd` nodes directly into `FusedLayerNorm` as an internal trailing residual input (with in-place buffer donation when `inputsOwned` is true), without exposing a new op on the public `compute.Backend` API.
       - Added handwritten AVX-512 (`layerNormResidualFloat32AVX512`, `layerNormResidualFloat64AVX512`) and AVX2 (`layerNormResidualFloat32AVX2`, `layerNormResidualFloat64AVX2`) assembly kernels that compute `out = x + residual` in Pass 1 while accumulating the mean, keeping the summed row hot in L1 cache for Pass 2 (variance) and Pass 3 (in-place normalize + scale/shift, unrolled $4\times$), completely eliminating the separate residual `Add` L3/DRAM round-trip (**1.6×–2.0× faster** combined `Add + LayerNorm`).
 
+## v0.1.24 - 2026/11/06
+
 - 2026-11-06:
   - Optimized Diffusion / `FlowMatching` U-Net training across AMD64 (AVX2 / AVX-512) and ARM64 (NEON / SME), accelerating training steps by **1.64× on AMD Ryzen 9 9950X3D** (`925.8 ms` $\to$ `563.0 ms/step`) and **1.49×–1.50× on Apple M6** (`596.6 ms` $\to$ `400.3 ms/step`, documented in `docs/DiffusionOptimization.md`) (#55):
     - **`ReduceMiddle` SIMD & Assembly Dispatch (`internal/gobackend/ops/reduce_simd.go`, `avx512/`, `neon/`)**: Enabled `ReduceMiddle` (`[A, B, C] -> [A, 1, C]`, used in spatial LayerNorm backward passes) in `canExecuteReduceSIMD` and dispatched `ReduceSum`, `ReduceMax`, `ReduceMin`, and `ReduceProduct` via `ReduceLeading` SIMD and assembly kernels (`reduceLeadingSumFloat32AVX512`, 8-accumulator `reduceLeadingSumFloat32NEON`) parallelized across `A`.
@@ -227,6 +249,8 @@
     - **CNN Pooling (`ReduceWindow` / `SelectAndScatter`) & 5D GroupNorm Fast Paths**: Eliminated per-output-pixel `windowShape.IterOn()` heap allocations with specialized parallel 1D/2D `ChannelsLast` pooling and unpooling paths, and added strided `[A, B, C, D]` fast paths (`layerNormStridedAxes` and `ReduceStrided`) for 5D `NHWC` GroupNorm (`[B, H, W, G, C/G]` over axes `[1, 2, 4]`).
   - Updated `support/backendtest/convgeneral.go` to skip unsupported dtypes and handle backends without `Float64` support (such as the Apple `mps` backend) by converting `Float32` outputs to `float64` before comparing against `Float64` reference values.
 
+## v0.1.23 - 2026/11/04
+
 - 2026-11-04:
   - Added comprehensive ARM64 NEON and Scalable Matrix Extension (`FEAT_SME`) SIMD acceleration across the Go backend (`internal/gobackend/...`, `dtypes/float16`, `dtypes/bfloat16`):
     - **Runtime Feature Detection (`internal/gobackend/simd_arm64*.go`)**: Added ARM64 capability detection and environment controls (`GOMLX_GO_SIMD_NEON`, `GOMLX_GO_SIMD_SVE`, `GOMLX_GO_SIMD_SME`) for `IsNEONAllowed`, `IsARM64FP16Allowed`, `IsARM64BF16Allowed`, `IsARM64DotProdAllowed`, `IsARM64I8MMAllowed`, `IsSVEAllowed`, and `IsSMEAllowed`.
@@ -243,6 +267,8 @@
       - Upgraded `Scheduler.ParallelizeChunks` (`internal/gobackend/scheduler/scheduler.go`) to Guided Self-Scheduling (GSS) for asymmetric CPU topologies.
       - Optimized `GeluExactFloat32SIMD` (`activations/simd_full_base.go`), multi-row `FusedSoftmax` (`fusedops/softmax_simd.go`), 4-way unrolled `FusedLayerNorm` (`fusedops/layernorm_simd.go`), and 4D attention head transpositions (`ops/transpose.go`).
 
+## v0.1.22, v0.1.21 - 2026/11/02
+
 - 2026-11-02:
   - Optimized `FusedScaledDotProductAttention` (`internal/gobackend/fusedops/sdpa.go`, `avx2/sdpa.go`, `avx512/sdpa.go`):
     - Added 2D multi-core work partitioning across `(batchSize * numKVHeads, qBlocks)` so models with small `(batch * numKVHeads)` saturate all CPU cores across query sequence blocks.
@@ -252,13 +278,27 @@
   - Accelerated scalar (`nosimd`) `Logistic`, `Sigmoid`, `Silu`, `Selu`, and `SwiGLU` kernels in `internal/gobackend/ops/unaryops.go` and `internal/gobackend/activations/nosimd.go` using `fastmath.Exp32`.
   - Added safe stack-staged `simdmath.Load*Part` helpers (`support/simdmath/loadpart.go`) and replaced `simd.Load*Part` across Go backend SIMD kernels to work around https://github.com/golang/go/issues/81692 (`simd/archsimd.Load*Part` on `amd64` emitting an unmasked vector load that can `SIGSEGV` when a slice ends near an unmapped page boundary).
 
+## v0.1.20 - 2026/11/01
+
+## v0.1.19, v0.1.18 - 2026/10/31
+
 - 2026-10-31:
   - Added `CumMax` backend operator to `StandardOps` (with `OpTypeCumMax`, `shapeinference.CumMax`, Go backend implementation in `internal/gobackend/ops/cummax.go`, and compliance tests in `support/backendtest`), reusing `CumSumOptions` (`Exclusive` and `Reverse`).
   - Replaced `workerspool` with a hierarchical 3-level parallel scheduler (`internal/gobackend/scheduler`, documented in `docs/GoBackendScheduler.md`) featuring inter-call, intra-op, and inter-op priority queues, persistent workers, deadlock-free work-helping, dynamic graph execution (`OpsExecutionDynamic`), and $2 \times W$ proportional chunking (#44, #45, #47).
   - Instrumented and optimized Go backend operations for cache-friendly intra-op parallelization (`ParallelizeChunks` / `SaturateUpTo`), including `DotGeneral` (`matmul` 2D split & LHS panel caching), `Slice`, `Transpose`, binary/comparison ops (with 3-part `BroadcastMidRHS`/`BroadcastMidLHS`), unary ops, `Where`, `Concatenate`, `Reduce` (`ReduceSum`/`ReduceMax`/`ReduceMin`), `ReduceWindow`, `ConvGeneral`, `Gather`, `QuantizedDense`, `FusedLayerNorm`, `FusedSoftmax`, `FusedDense` epilogues, and activations (with adaptive `activations.KernelMetadata`) (#45, #46, #47).
 
+## v0.1.17 - 2026/10/30
+
+## v0.1.16 - 2026/10/29
+
+## v0.1.15 - 2026/10/14
+
 - 2026-10-14:
   - Documented `compute.Executable.Finalize()` lifecycle contract: callers must ensure no executions (`Execute()`) are in-flight before calling `Finalize()` to avoid undefined behavior/crashes, or alternatively leave cleanup to the GC or coordinate via higher-level objects (`graph.Exec` / `model.Exec`).
+
+## v0.1.14, v0.1.13 - 2026/09/13
+
+## v0.1.12 - 2026/09/12
 
 - 2026-09-12:
   - Enabled constant weight panel caching in `DotGeneral` and `FusedDense` for the Go backend:
@@ -271,6 +311,8 @@
   - Added dynamic shape support in `FusedAttentionQKVProjection` in `gobackend` using `shapes.MakeDynamic` preserving axis names.
   - Added SIMD-vectorized executor (`PrioritySIMD`) for `OpTypeFusedSoftmax` in `internal/gobackend/fusedops` targeting contiguous trailing axes, utilizing vector max reduction, `simdmath.ExpFloat32`, and vector normalization.
   - Added backend compliance tests for dynamic `FusedAttentionQKVProjection` and remainder-tail `FusedSoftmax` in `support/backendtest`.
+
+## v0.1.11, v0.1.10 - 2026/09/10
 
 - 2026-09-10:
   - Fixed and streamlined `gobackend.DotGeneral` for both static and dynamic shapes:
@@ -286,6 +328,16 @@
   - Added `testutil.DurationSampler` supporting reservoir sampling (default 16K samples) to measure median and percentile durations with constant space.
   - Added parameterized benchmark suite `TestFindReduceThresholds` in `internal/gobackend/ops/reduce_bench_test.go` to empirically measure crossover thresholds for AVX2, AVX-512, and ARM64/default architectures.
 
+## v0.1.9 - 2026/09/08
+
+## v0.1.8 - 2026/09/06
+
+## v0.1.7 - 2026/09/03
+
+## v0.1.6 - 2026/08/31
+
+## v0.1.5 - 2026/08/29
+
 - 2026-08-28:
   - Fixed `gobackend.DataEqual` to check `reflect.Type.Comparable()` before equality check to support deduplication of nodes with non-comparable structs (containing slices).
   - Fixed `gobackend.DotGeneral` de-normalization reshape to delegate to `DynamicReshape` when handling dynamic matrices/batches.
@@ -295,10 +347,18 @@
   - Added `DynamicBroadcastInDim` backend operation to `DynamicOps` interface (with `OpTypeDynamicBroadcastInDim`), implemented in the Go backend (`gobackend`) and ONNX backend (`compute-onnx`), along with `shapeinference` and backend compliance tests.
   - Added `CumSum` backend operator to `StandardOps` supporting `Exclusive` and `Reverse` options (with Go backend implementation).
 
+## v0.1.4 - 2026/08/21
+
+## v0.1.3 - 2026/08/14
+
+## v0.1.2, v0.1.1 - 2026/08/03
+
 - 2026-08-02:
   - Fix dynamic output shape materialization in `gobackend` for `binaryOps`, `Concatenate`, and `Reduce` operations so `Buffer.RawShape` is always materialized/concrete.
   - Implement symbolic dynamic axis naming for `Concatenate` (`=term1+term2`) with support for parsing/resolving composite symbolic names in `shapes.Resolve`.
   - Add backend compliance tests for `binaryOps`, `Concatenate`, and `Reduce` with dynamic shapes under `support/backendtest`.
+
+## v0.1.0 - 2026/07/28
 
 - 2026-07-28:
   - Updated FusedDense to take a `DenseConfig` options parameter, which now includes layout information of the weights.
