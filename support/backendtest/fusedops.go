@@ -1922,4 +1922,5 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 	testFusedQuantizedDense(t, b)
 	testFusedQuantizedDenseVJP(t, b)
 	testQuantizedGather(t, b)
+	testFusedRoPE(t, b)
 }

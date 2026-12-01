@@ -163,6 +163,7 @@ const (
 	OpTypeFusedScaledDotProductAttention
 	OpTypeFusedScaledDotProductAttentionVJP
 	OpTypeFusedAttentionQKVProjection
+	OpTypeFusedRoPE
 	OpTypeFusedQuantizedDense
 	OpTypeFusedQuantizedDenseVJP
 	OpTypeQuantizedGather
