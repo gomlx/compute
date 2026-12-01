@@ -266,7 +266,7 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 			input := [][]float32{{1, 2, 3, 4}, {5, 6, 7, 8}}
 			epsilon := 1e-5
 			got, err := testutil.Exec1(b, []any{input}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
-				return f.FusedLayerNorm(params[0], []int{1}, epsilon, nil, nil)
+				return f.FusedLayerNorm(params[0], nil, nil, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: epsilon})
 			})
 			skipIfFusedNotImplemented(t, b, err)
 			if err != nil {
@@ -299,7 +299,7 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 			beta := []float32{1, 1, 1}
 			epsilon := 1e-5
 			got, err := testutil.Exec1(b, []any{input, gamma, beta}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
-				return f.FusedLayerNorm(params[0], []int{0}, epsilon, params[1], params[2])
+				return f.FusedLayerNorm(params[0], params[1], params[2], compute.FusedLayerNormConfig{Axes: []int{0}, Epsilon: epsilon})
 			})
 			skipIfFusedNotImplemented(t, b, err)
 			if err != nil {
@@ -321,7 +321,7 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 			beta := []float32{0.1, -0.2, 0.3}
 			epsilon := 1e-5
 			outs, err := testutil.Exec(b, []any{input, dy, gamma, beta}, func(f compute.Function, params []compute.Value) ([]compute.Value, error) {
-				dx, dg, db, err := f.FusedLayerNormVJP(params[0], params[1], []int{1}, epsilon, params[2], params[3])
+				dx, dg, db, err := f.FusedLayerNormVJP(params[0], params[1], params[2], params[3], compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: epsilon})
 				if err != nil {
 					return nil, err
 				}
@@ -396,8 +396,9 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 			}
 
 			t.Run("Float32", func(t *testing.T) {
+				cfg := compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: epsilon}
 				want, err := testutil.Exec1(b, []any{sumIn, gamma, beta}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
-					return f.FusedLayerNorm(params[0], []int{1}, epsilon, params[1], params[2])
+					return f.FusedLayerNorm(params[0], params[1], params[2], cfg)
 				})
 				skipIfFusedNotImplemented(t, b, err)
 				if err != nil {
@@ -409,7 +410,7 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 					if err != nil {
 						return nil, err
 					}
-					return f.FusedLayerNorm(added, []int{1}, epsilon, params[2], params[3])
+					return f.FusedLayerNorm(added, params[2], params[3], cfg)
 				})
 				skipIfFusedNotImplemented(t, b, err)
 				if err != nil {
@@ -441,8 +442,9 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 					gammaF64[c] = float64(gamma[c])
 					betaF64[c] = float64(beta[c])
 				}
+				cfg := compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: epsilon}
 				wantF64, err := testutil.Exec1(b, []any{sumInF64, gammaF64, betaF64}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
-					return f.FusedLayerNorm(params[0], []int{1}, epsilon, params[1], params[2])
+					return f.FusedLayerNorm(params[0], params[1], params[2], cfg)
 				})
 				skipIfFusedNotImplemented(t, b, err)
 				if err != nil {
@@ -453,7 +455,7 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 					if err != nil {
 						return nil, err
 					}
-					return f.FusedLayerNorm(added, []int{1}, epsilon, params[2], params[3])
+					return f.FusedLayerNorm(added, params[2], params[3], cfg)
 				})
 				skipIfFusedNotImplemented(t, b, err)
 				if err != nil {
@@ -472,8 +474,9 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 					gamma0[r] = 1.0 + float32(r)*0.25
 					beta0[r] = float32(r-1) * 0.1
 				}
+				cfg := compute.FusedLayerNormConfig{Axes: []int{0}, Epsilon: epsilon}
 				wantAxis0, err := testutil.Exec1(b, []any{sumIn, gamma0, beta0}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
-					return f.FusedLayerNorm(params[0], []int{0}, epsilon, params[1], params[2])
+					return f.FusedLayerNorm(params[0], params[1], params[2], cfg)
 				})
 				skipIfFusedNotImplemented(t, b, err)
 				if err != nil {
@@ -484,7 +487,7 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 					if err != nil {
 						return nil, err
 					}
-					return f.FusedLayerNorm(added, []int{0}, epsilon, params[2], params[3])
+					return f.FusedLayerNorm(added, params[2], params[3], cfg)
 				})
 				skipIfFusedNotImplemented(t, b, err)
 				if err != nil {
@@ -492,6 +495,321 @@ func TestFusedOps(t *testing.T, b compute.Backend) {
 				}
 				if ok, diff := testutil.IsInDelta(wantAxis0, gotAxis0, 1e-5); !ok {
 					t.Errorf("FusedLayerNorm(Add) axis 0 mismatch:\n%s", diff)
+				}
+			})
+		})
+
+		t.Run("RMSNorm", func(t *testing.T) {
+			t.Run("Simple", func(t *testing.T) {
+				input := [][]float32{{1, 2, 3, 4}, {-2, 0, 2, 4}}
+				epsilon := 1e-6
+				got, err := testutil.Exec1(b, []any{input}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					// Empty Axes defaults to [-1].
+					return f.FusedLayerNorm(params[0], nil, nil, compute.FusedLayerNormConfig{
+						Epsilon: epsilon,
+						RMSNorm: true,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNorm(RMSNorm Simple) failed: %+v", err)
+				}
+				want := make([][]float32, len(input))
+				for r, row := range input {
+					want[r] = make([]float32, len(row))
+					var sumSq float64
+					for _, v := range row {
+						sumSq += float64(v) * float64(v)
+					}
+					invRMS := float32(1.0 / math.Sqrt(sumSq/float64(len(row))+epsilon))
+					for c, v := range row {
+						want[r][c] = v * invRMS
+					}
+				}
+				if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+					t.Errorf("RMSNorm Simple mismatch:\n%s", diff)
+				}
+			})
+
+			t.Run("WithGamma", func(t *testing.T) {
+				input := [][]float32{{1, 2, 3, 4}, {5, -6, 7, -8}}
+				gamma := []float32{0.5, 1.5, 2.0, -0.5}
+				epsilon := 1e-6
+				got, err := testutil.Exec1(b, []any{input, gamma}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedLayerNorm(params[0], params[1], nil, compute.FusedLayerNormConfig{
+						Axes:    []int{-1},
+						Epsilon: epsilon,
+						RMSNorm: true,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNorm(RMSNorm WithGamma) failed: %+v", err)
+				}
+				want := make([][]float32, len(input))
+				for r, row := range input {
+					want[r] = make([]float32, len(row))
+					var sumSq float64
+					for _, v := range row {
+						sumSq += float64(v) * float64(v)
+					}
+					invRMS := float32(1.0 / math.Sqrt(sumSq/float64(len(row))+epsilon))
+					for c, v := range row {
+						want[r][c] = v * invRMS * gamma[c]
+					}
+				}
+				if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+					t.Errorf("RMSNorm WithGamma mismatch:\n%s", diff)
+				}
+			})
+
+			t.Run("WithGammaOffset", func(t *testing.T) {
+				input := [][]float32{{1, -2, 3, -4}, {2, 4, 6, 8}}
+				gamma := []float32{0.1, -0.2, 0.3, 0.0}
+				gammaOffset := 1.0
+				epsilon := 1e-6
+				got, err := testutil.Exec1(b, []any{input, gamma}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedLayerNorm(params[0], params[1], nil, compute.FusedLayerNormConfig{
+						Axes:        []int{1},
+						Epsilon:     epsilon,
+						RMSNorm:     true,
+						GammaOffset: gammaOffset,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNorm(RMSNorm WithGammaOffset) failed: %+v", err)
+				}
+				want := make([][]float32, len(input))
+				for r, row := range input {
+					want[r] = make([]float32, len(row))
+					var sumSq float64
+					for _, v := range row {
+						sumSq += float64(v) * float64(v)
+					}
+					invRMS := float32(1.0 / math.Sqrt(sumSq/float64(len(row))+epsilon))
+					for c, v := range row {
+						want[r][c] = v * invRMS * (gamma[c] + float32(gammaOffset))
+					}
+				}
+				if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+					t.Errorf("RMSNorm WithGammaOffset mismatch:\n%s", diff)
+				}
+			})
+
+			t.Run("BFloat16", func(t *testing.T) {
+				testutil.SkipIfMissingDType(t, b, dtypes.BFloat16)
+				const rows, cols = 4, 64
+				epsilon := 1e-6
+				gammaOffset := 1.0
+				inBF16 := make([][]bfloat16.BFloat16, rows)
+				gammaBF16 := make([]bfloat16.BFloat16, cols)
+				for c := range cols {
+					gammaBF16[c] = bfloat16.FromFloat32(float32(c%7-3) * 0.1)
+				}
+				wantF32 := make([][]float32, rows)
+				for r := range rows {
+					inBF16[r] = make([]bfloat16.BFloat16, cols)
+					wantF32[r] = make([]float32, cols)
+					var sumSq float64
+					for c := range cols {
+						inBF16[r][c] = bfloat16.FromFloat32(float32((r*17+c*5)%23-11) * 0.25)
+						v := float64(inBF16[r][c].Float32())
+						sumSq += v * v
+					}
+					invRMS := float32(1.0 / math.Sqrt(sumSq/float64(cols)+epsilon))
+					for c := range cols {
+						v := inBF16[r][c].Float32() * invRMS * (gammaBF16[c].Float32() + float32(gammaOffset))
+						wantF32[r][c] = bfloat16.FromFloat32(v).Float32()
+					}
+				}
+				got, err := testutil.Exec1(b, []any{inBF16, gammaBF16}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedLayerNorm(params[0], params[1], nil, compute.FusedLayerNormConfig{
+						Axes:               []int{-1},
+						Epsilon:            epsilon,
+						RMSNorm:            true,
+						GammaOffset:        gammaOffset,
+						NormalizationDType: dtypes.Float32,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNorm(RMSNorm BFloat16) failed: %+v", err)
+				}
+				gotBF16 := got.([][]bfloat16.BFloat16)
+				gotF32 := make([][]float32, rows)
+				for r := range rows {
+					gotF32[r] = make([]float32, cols)
+					for c := range cols {
+						gotF32[r][c] = gotBF16[r][c].Float32()
+					}
+				}
+				if ok, diff := testutil.IsInDelta(wantF32, gotF32, 2e-2); !ok {
+					t.Errorf("RMSNorm BFloat16 mismatch:\n%s", diff)
+				}
+			})
+
+			t.Run("Float16", func(t *testing.T) {
+				testutil.SkipIfMissingDType(t, b, dtypes.Float16)
+				const rows, cols = 3, 32
+				epsilon := 1e-6
+				inF16 := make([][]float16.Float16, rows)
+				gammaF16 := make([]float16.Float16, cols)
+				for c := range cols {
+					gammaF16[c] = float16.FromFloat32(0.5 + float32(c%5)*0.25)
+				}
+				wantF32 := make([][]float32, rows)
+				for r := range rows {
+					inF16[r] = make([]float16.Float16, cols)
+					wantF32[r] = make([]float32, cols)
+					var sumSq float64
+					for c := range cols {
+						inF16[r][c] = float16.FromFloat32(float32((r*13+c*3)%19-9) * 0.25)
+						v := float64(inF16[r][c].Float32())
+						sumSq += v * v
+					}
+					invRMS := float32(1.0 / math.Sqrt(sumSq/float64(cols)+epsilon))
+					for c := range cols {
+						v := inF16[r][c].Float32() * invRMS * gammaF16[c].Float32()
+						wantF32[r][c] = float16.FromFloat32(v).Float32()
+					}
+				}
+				got, err := testutil.Exec1(b, []any{inF16, gammaF16}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedLayerNorm(params[0], params[1], nil, compute.FusedLayerNormConfig{
+						Axes:               []int{-1},
+						Epsilon:            epsilon,
+						RMSNorm:            true,
+						NormalizationDType: dtypes.Float32,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNorm(RMSNorm Float16) failed: %+v", err)
+				}
+				gotF16 := got.([][]float16.Float16)
+				gotF32 := make([][]float32, rows)
+				for r := range rows {
+					gotF32[r] = make([]float32, cols)
+					for c := range cols {
+						gotF32[r][c] = gotF16[r][c].Float32()
+					}
+				}
+				if ok, diff := testutil.IsInDelta(wantF32, gotF32, 5e-3); !ok {
+					t.Errorf("RMSNorm Float16 mismatch:\n%s", diff)
+				}
+			})
+
+			t.Run("Float64", func(t *testing.T) {
+				testutil.SkipIfMissingDType(t, b, dtypes.Float64)
+				input := [][]float64{{1.5, -2.5, 3.5, -4.5}, {0.5, 1.0, 1.5, 2.0}}
+				gamma := []float64{1.2, 0.8, 1.5, -0.5}
+				epsilon := 1e-8
+				got, err := testutil.Exec1(b, []any{input, gamma}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedLayerNorm(params[0], params[1], nil, compute.FusedLayerNormConfig{
+						Axes:    []int{1},
+						Epsilon: epsilon,
+						RMSNorm: true,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNorm(RMSNorm Float64) failed: %+v", err)
+				}
+				want := make([][]float64, len(input))
+				for r, row := range input {
+					want[r] = make([]float64, len(row))
+					var sumSq float64
+					for _, v := range row {
+						sumSq += v * v
+					}
+					invRMS := 1.0 / math.Sqrt(sumSq/float64(len(row))+epsilon)
+					for c, v := range row {
+						want[r][c] = v * invRMS * gamma[c]
+					}
+				}
+				if ok, diff := testutil.IsInDelta(want, got, 1e-12); !ok {
+					t.Errorf("RMSNorm Float64 mismatch:\n%s", diff)
+				}
+			})
+
+			t.Run("NonTrailingAxis", func(t *testing.T) {
+				input := [][]float32{{1, 2, 3}, {4, 5, 6}}
+				gamma := []float32{2.0, 0.5}
+				epsilon := 1e-6
+				got, err := testutil.Exec1(b, []any{input, gamma}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedLayerNorm(params[0], params[1], nil, compute.FusedLayerNormConfig{
+						Axes:    []int{0},
+						Epsilon: epsilon,
+						RMSNorm: true,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNorm(RMSNorm NonTrailingAxis) failed: %+v", err)
+				}
+				want := [][]float32{make([]float32, 3), make([]float32, 3)}
+				for c := range 3 {
+					sumSq := float64(input[0][c])*float64(input[0][c]) + float64(input[1][c])*float64(input[1][c])
+					invRMS := float32(1.0 / math.Sqrt(sumSq/2.0+epsilon))
+					want[0][c] = input[0][c] * invRMS * gamma[0]
+					want[1][c] = input[1][c] * invRMS * gamma[1]
+				}
+				if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+					t.Errorf("RMSNorm NonTrailingAxis mismatch:\n%s", diff)
+				}
+			})
+
+			t.Run("VJP", func(t *testing.T) {
+				testutil.SkipIfMissing(t, b, compute.OpTypeFusedLayerNormVJP)
+				input := [][]float32{{1, -2, 3}, {4, 6, -8}}
+				dy := [][]float32{{0.5, -1.0, 1.5}, {1.0, 0.25, -0.5}}
+				gamma := []float32{0.5, -0.25, 0.75}
+				gammaOffset := 1.0
+				epsilon := 1e-6
+				outs, err := testutil.Exec(b, []any{input, dy, gamma}, func(f compute.Function, params []compute.Value) ([]compute.Value, error) {
+					dx, dg, _, err := f.FusedLayerNormVJP(params[0], params[1], params[2], nil, compute.FusedLayerNormConfig{
+						Axes:        []int{1},
+						Epsilon:     epsilon,
+						RMSNorm:     true,
+						GammaOffset: gammaOffset,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return []compute.Value{dx, dg}, nil
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedLayerNormVJP(RMSNorm) failed: %+v", err)
+				}
+				wantDX := make([][]float32, 2)
+				wantDG := make([]float32, 3)
+				for r := range 2 {
+					wantDX[r] = make([]float32, 3)
+					var sumSq, sumGX float64
+					for c := range 3 {
+						x := float64(input[r][c])
+						s := float64(gamma[c]) + gammaOffset
+						g := float64(dy[r][c]) * s
+						sumSq += x * x
+						sumGX += g * x
+					}
+					invRMS := 1.0 / math.Sqrt(sumSq/3.0+epsilon)
+					meanGHat := (sumGX / 3.0) * invRMS
+					for c := range 3 {
+						x := float64(input[r][c])
+						xHat := x * invRMS
+						s := float64(gamma[c]) + gammaOffset
+						g := float64(dy[r][c]) * s
+						wantDX[r][c] = float32(invRMS * (g - xHat*meanGHat))
+						wantDG[c] += float32(float64(dy[r][c]) * xHat)
+					}
+				}
+				if ok, diff := testutil.IsInDelta(wantDX, outs[0], 1e-4); !ok {
+					t.Errorf("FusedLayerNormVJP(RMSNorm) dx mismatch:\n%s", diff)
+				}
+				if ok, diff := testutil.IsInDelta(wantDG, outs[1], 1e-4); !ok {
+					t.Errorf("FusedLayerNormVJP(RMSNorm) dGamma mismatch:\n%s", diff)
 				}
 			})
 		})

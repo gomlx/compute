@@ -106,6 +106,8 @@ func GenerateStandardOpsInterface(methods []backendparser.Method) {
 				pi.Type = "compute.NonZeroConfig"
 			case "FusedTopKConfig":
 				pi.Type = "compute.FusedTopKConfig"
+			case "FusedLayerNormConfig":
+				pi.Type = "compute.FusedLayerNormConfig"
 			case "DenseLayout":
 				pi.Type = "compute.DenseLayout"
 			case "AttentionAxesLayout":

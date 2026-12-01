@@ -167,7 +167,7 @@ func TestConcurrentLayerNormFallbackAndConstantCaching(t *testing.T) {
 		}
 		// Axis 0 (non-trailing, non-middle-contiguous when batch*seq*feat has d=seq*feat>1)
 		// triggers FusedLayerNorm SIMD fallback to generic.
-		ln, err := fn.FusedLayerNorm(x, []int{0}, 1e-5, nil, nil)
+		ln, err := fn.FusedLayerNorm(x, nil, nil, compute.FusedLayerNormConfig{Axes: []int{0}, Epsilon: 1e-5})
 		if err != nil {
 			t.Fatalf("FusedLayerNorm: %+v", err)
 		}

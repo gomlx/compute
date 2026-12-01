@@ -558,8 +558,14 @@ func execFusedRMSNorm(backend *gobackend.Backend, node *gobackend.Node, data *no
 		return output, nil
 	}
 
-	rank := len(input.RawShape.Dimensions)
-	normSize := input.RawShape.Dimensions[rank-1]
+	normSize := 1
+	if len(data.axes) > 0 {
+		for _, a := range data.axes {
+			normSize *= input.RawShape.Dimensions[a]
+		}
+	} else {
+		normSize = input.RawShape.Dimensions[len(input.RawShape.Dimensions)-1]
+	}
 	outerSize := totalElems / normSize
 	inDType := input.RawShape.DType
 	outDType := output.RawShape.DType

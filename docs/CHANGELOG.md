@@ -1,3 +1,11 @@
+## v0.1.37 - 2026-12-01
+
+- 2026-12-01:
+  - Refactored `FusedOps.FusedLayerNorm` and `FusedOps.FusedLayerNormVJP` (`ops_fused.go`, `notimplemented`, `internal/gobackend/fusedops`, `support/backendtest`) to take an extensible `FusedLayerNormConfig` struct (`Axes`, `Epsilon`, `RMSNorm`, `GammaOffset`, `NormalizationDType`) instead of positional `(axes, epsilon)` arguments:
+    - Enables first-class fused RMS normalization (`RMSNorm: true`, optional `GammaOffset` for zero-centered architectures like Gemma 1/2/3 & Qwen 3.5, and `NormalizationDType`) through the existing `OpTypeFusedLayerNorm` / `OpTypeFusedLayerNormVJP` ops.
+    - Updated `"go"` backend `FusedLayerNorm` and `FusedLayerNormVJP` to handle `FusedLayerNormConfig` including `RMSNorm` and `GammaOffset`.
+    - Added comprehensive `RMSNorm` compliance tests under `TestFusedOps/FusedLayerNorm/RMSNorm` (`Simple`, `WithGamma`, `WithGammaOffset`, `BFloat16`, `Float16`, `Float64`, `NonTrailingAxis`, `VJP`) in `support/backendtest/fusedops.go`.
+
 ## v0.1.36 - 2026-11-29
 
 ## v0.1.35 - 2026/11/27

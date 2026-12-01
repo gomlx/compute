@@ -79,7 +79,7 @@ func runLayerNormTest[T float32 | float64](
 		inBuffers = append(inBuffers, bBuf)
 	}
 
-	outNode, err := mainFn.FusedLayerNorm(xNode, axes, epsilon, gammaNode, betaNode)
+	outNode, err := mainFn.FusedLayerNorm(xNode, gammaNode, betaNode, compute.FusedLayerNormConfig{Axes: axes, Epsilon: epsilon})
 	if err != nil {
 		t.Fatalf("FusedLayerNorm failed: %+v", err)
 	}
@@ -232,7 +232,7 @@ func TestSIMDLayerNorm(t *testing.T) {
 					bBuf, _ := backend.BufferFromFlatData(0, beta, pShape)
 					inBuffers = append(inBuffers, gBuf, bBuf)
 				}
-				outNode, err := mainFn.FusedLayerNorm(xNode, []int{1, 2}, 1e-5, gNode, bNode)
+				outNode, err := mainFn.FusedLayerNorm(xNode, gNode, bNode, compute.FusedLayerNormConfig{Axes: []int{1, 2}, Epsilon: 1e-5})
 				if err != nil {
 					t.Fatalf("FusedLayerNorm failed: %+v", err)
 				}
@@ -342,7 +342,7 @@ func TestSIMDLayerNorm(t *testing.T) {
 		bNode, _ := mainFn.Parameter("b", pShapeF32, nil)
 		sumNode, _ := mainFn.Add(xNode, rNode)
 		sumF32, _ := mainFn.ConvertDType(sumNode, dtypes.Float32)
-		lnF32, _ := mainFn.FusedLayerNorm(sumF32, []int{1}, eps, gNode, bNode)
+		lnF32, _ := mainFn.FusedLayerNorm(sumF32, gNode, bNode, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: eps})
 		outF16, _ := mainFn.ConvertDType(lnF32, dtypes.Float16)
 		_ = mainFn.Return([]compute.Value{outF16}, nil)
 		exec, err := builder.Compile()
@@ -378,7 +378,7 @@ func TestSIMDLayerNorm(t *testing.T) {
 		bNodeBF, _ := mainBF.Parameter("b", pShapeF32, nil)
 		sumNodeBF, _ := mainBF.Add(xNodeBF, rNodeBF)
 		sumBF32, _ := mainBF.ConvertDType(sumNodeBF, dtypes.Float32)
-		lnBF32, _ := mainBF.FusedLayerNorm(sumBF32, []int{1}, eps, gNodeBF, bNodeBF)
+		lnBF32, _ := mainBF.FusedLayerNorm(sumBF32, gNodeBF, bNodeBF, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: eps})
 		outBF16, _ := mainBF.ConvertDType(lnBF32, dtypes.BFloat16)
 		_ = mainBF.Return([]compute.Value{outBF16}, nil)
 		execBF, err := builderBF.Compile()
@@ -470,7 +470,7 @@ func TestFusedLayerNormVJP(t *testing.T) {
 			pShape := shapes.Make(dtypes.Float32, normSize)
 			gNode, _ := mainFn.Parameter("gamma", pShape, nil)
 			bNode, _ := mainFn.Parameter("beta", pShape, nil)
-			dxNode, dgNode, dbNode, err := mainFn.FusedLayerNormVJP(xNode, dyNode, []int{1}, eps, gNode, bNode)
+			dxNode, dgNode, dbNode, err := mainFn.FusedLayerNormVJP(xNode, dyNode, gNode, bNode, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: eps})
 			if err != nil {
 				t.Fatalf("FusedLayerNormVJP failed: %+v", err)
 			}
@@ -564,7 +564,7 @@ func TestFusedLayerNormVJP(t *testing.T) {
 			dyNode, _ := mainFn.Parameter("dy", shape, nil)
 			gNode, _ := mainFn.Parameter("gamma", pShape, nil)
 			bNode, _ := mainFn.Parameter("beta", pShape, nil)
-			dxNode, dgNode, dbNode, err := mainFn.FusedLayerNormVJP(xNode, dyNode, []int{1, 2}, eps, gNode, bNode)
+			dxNode, dgNode, dbNode, err := mainFn.FusedLayerNormVJP(xNode, dyNode, gNode, bNode, compute.FusedLayerNormConfig{Axes: []int{1, 2}, Epsilon: eps})
 			if err != nil {
 				t.Fatalf("FusedLayerNormVJP failed: %+v", err)
 			}

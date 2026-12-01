@@ -71,8 +71,58 @@ func (d *nodeFusedLayerNorm) EqualNodeData(other gobackend.NodeDataComparable) b
 	return true
 }
 
-// FusedLayerNorm applies layer normalization.
-func FusedLayerNorm(f *gobackend.Function, x compute.Value, axes []int, epsilon float64, gamma, beta compute.Value) (compute.Value, error) {
+func normalizeLayerNormAxes(axes []int, rank int, opName string) ([]int, error) {
+	if len(axes) == 0 {
+		if rank == 0 {
+			return nil, errors.Errorf("%s: cannot normalize scalar (rank 0)", opName)
+		}
+		return []int{rank - 1}, nil
+	}
+	normalized := make([]int, len(axes))
+	for i, a := range axes {
+		if a < 0 {
+			a += rank
+		}
+		if a < 0 || a >= rank {
+			return nil, errors.Errorf("%s: axis %d out of range for rank %d", opName, axes[i], rank)
+		}
+		normalized[i] = a
+	}
+	return normalized, nil
+}
+
+func isTrailingNormAxes(axes []int, rank int) bool {
+	if len(axes) == 0 {
+		return false
+	}
+	start := rank - len(axes)
+	for i, a := range axes {
+		if a != start+i {
+			return false
+		}
+	}
+	return true
+}
+
+func validateLayerNormDType(xDType, normDType dtypes.DType, opName string) error {
+	if normDType == dtypes.InvalidDType {
+		return nil
+	}
+	switch xDType {
+	case dtypes.Float16, dtypes.BFloat16:
+		if normDType != dtypes.Float32 {
+			return errors.Wrapf(compute.ErrNotImplemented, "%s: NormalizationDType %s not supported for %s input", opName, normDType, xDType)
+		}
+	default:
+		if normDType != xDType {
+			return errors.Wrapf(compute.ErrNotImplemented, "%s: NormalizationDType %s not supported for %s input", opName, normDType, xDType)
+		}
+	}
+	return nil
+}
+
+// FusedLayerNorm applies layer normalization or RMS normalization.
+func FusedLayerNorm(f *gobackend.Function, x, gamma, beta compute.Value, config compute.FusedLayerNormConfig) (compute.Value, error) {
 	values := []compute.Value{x}
 	if gamma != nil {
 		values = append(values, gamma)
@@ -85,27 +135,39 @@ func FusedLayerNorm(f *gobackend.Function, x compute.Value, axes []int, epsilon 
 		return nil, err
 	}
 	xNode := inputs[0]
+	if err := validateLayerNormDType(xNode.Shape.DType, config.NormalizationDType, "FusedLayerNorm"); err != nil {
+		return nil, err
+	}
 
-	// Normalize negative axes.
+	// Normalize negative axes (empty defaults to last axis).
 	rank := xNode.Shape.Rank()
-	normalizedAxes := make([]int, len(axes))
+	normalizedAxes, err := normalizeLayerNormAxes(config.Axes, rank, "FusedLayerNorm")
+	if err != nil {
+		return nil, err
+	}
 	normSize := 1
-	for i, a := range axes {
-		if a < 0 {
-			a += rank
-		}
-		if a < 0 || a >= rank {
-			return nil, errors.Errorf("FusedLayerNorm: axis %d out of range for rank %d", axes[i], rank)
-		}
-		normalizedAxes[i] = a
-		if !xNode.Shape.IsDynamic() {
+	if !xNode.Shape.IsDynamic() {
+		for _, a := range normalizedAxes {
 			normSize *= xNode.Shape.Dimensions[a]
 		}
 	}
 
+	if config.RMSNorm {
+		if beta != nil {
+			return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedLayerNorm: RMSNorm with beta not implemented in gobackend")
+		}
+		if !isTrailingNormAxes(normalizedAxes, rank) {
+			return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedLayerNorm: RMSNorm on non-trailing axes %v not implemented in gobackend", normalizedAxes)
+		}
+	} else if config.GammaOffset != 0 && gamma != nil {
+		return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedLayerNorm: GammaOffset=%v with non-RMS LayerNorm not implemented in gobackend", config.GammaOffset)
+	}
+
 	inIdx := 1
+	var scaleIsConst bool
 	if gamma != nil {
 		gammaNode := inputs[inIdx]
+		scaleIsConst = gammaNode.OpType == compute.OpTypeConstant
 		inIdx++
 		if !xNode.Shape.IsDynamic() && !gammaNode.Shape.IsDynamic() && gammaNode.Shape.Size() != normSize {
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedLayerNorm: gamma size %d does not match normSize %d", gammaNode.Shape.Size(), normSize)
@@ -119,10 +181,13 @@ func FusedLayerNorm(f *gobackend.Function, x compute.Value, axes []int, epsilon 
 	}
 
 	data := &nodeFusedLayerNorm{
-		axes:     normalizedAxes,
-		epsilon:  epsilon,
-		hasGamma: gamma != nil,
-		hasBeta:  beta != nil,
+		axes:         normalizedAxes,
+		epsilon:      config.Epsilon,
+		hasGamma:     gamma != nil,
+		hasBeta:      beta != nil,
+		isRMSNorm:    config.RMSNorm,
+		scaleOffset:  config.GammaOffset,
+		scaleIsConst: scaleIsConst,
 	}
 	node, _ := f.GetOrCreateNode(compute.OpTypeFusedLayerNorm, xNode.Shape.Clone(), inputs, data)
 	return node, nil
@@ -840,15 +905,18 @@ func layerNormArbitraryAxes[T float32 | float64](
 
 // nodeFusedLayerNormVJP is node data for FusedLayerNormVJP.
 type nodeFusedLayerNormVJP struct {
-	axes     []int
-	epsilon  float64
-	hasGamma bool
-	hasBeta  bool
+	axes        []int
+	epsilon     float64
+	hasGamma    bool
+	hasBeta     bool
+	isRMSNorm   bool
+	scaleOffset float64
 }
 
 func (d *nodeFusedLayerNormVJP) EqualNodeData(other gobackend.NodeDataComparable) bool {
 	o := other.(*nodeFusedLayerNormVJP)
-	if d.epsilon != o.epsilon || d.hasGamma != o.hasGamma || d.hasBeta != o.hasBeta || len(d.axes) != len(o.axes) {
+	if d.epsilon != o.epsilon || d.hasGamma != o.hasGamma || d.hasBeta != o.hasBeta ||
+		d.isRMSNorm != o.isRMSNorm || d.scaleOffset != o.scaleOffset || len(d.axes) != len(o.axes) {
 		return false
 	}
 	for i, a := range d.axes {
@@ -863,10 +931,8 @@ func (d *nodeFusedLayerNormVJP) EqualNodeData(other gobackend.NodeDataComparable
 // with respect to its inputs (x, gamma, and beta).
 func FusedLayerNormVJP(
 	f *gobackend.Function,
-	x, dOutput compute.Value,
-	axes []int,
-	epsilon float64,
-	gamma, beta compute.Value,
+	x, dOutput, gamma, beta compute.Value,
+	config compute.FusedLayerNormConfig,
 ) (dx, dGamma, dBeta compute.Value, err error) {
 	values := []compute.Value{x, dOutput}
 	if gamma != nil {
@@ -887,22 +953,18 @@ func FusedLayerNormVJP(
 	if xNode.Shape.DType != dtypes.Float32 && xNode.Shape.DType != dtypes.Float64 {
 		return nil, nil, nil, errors.Wrapf(compute.ErrNotImplemented, "FusedLayerNormVJP: dtype %s", xNode.Shape.DType)
 	}
+	if err := validateLayerNormDType(xNode.Shape.DType, config.NormalizationDType, "FusedLayerNormVJP"); err != nil {
+		return nil, nil, nil, err
+	}
 
 	rank := xNode.Shape.Rank()
-	if len(axes) == 0 {
-		return nil, nil, nil, errors.Errorf("FusedLayerNormVJP: axes cannot be empty")
+	normalizedAxes, err := normalizeLayerNormAxes(config.Axes, rank, "FusedLayerNormVJP")
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	normalizedAxes := make([]int, len(axes))
 	normSize := 1
-	for i, a := range axes {
-		if a < 0 {
-			a += rank
-		}
-		if a < 0 || a >= rank {
-			return nil, nil, nil, errors.Errorf("FusedLayerNormVJP: axis %d out of range for rank %d", axes[i], rank)
-		}
-		normalizedAxes[i] = a
-		if !xNode.Shape.IsDynamic() {
+	if !xNode.Shape.IsDynamic() {
+		for _, a := range normalizedAxes {
 			normSize *= xNode.Shape.Dimensions[a]
 		}
 	}
@@ -932,10 +994,12 @@ func FusedLayerNormVJP(
 	}
 
 	data := &nodeFusedLayerNormVJP{
-		axes:     normalizedAxes,
-		epsilon:  epsilon,
-		hasGamma: gamma != nil,
-		hasBeta:  beta != nil,
+		axes:        normalizedAxes,
+		epsilon:     config.Epsilon,
+		hasGamma:    gamma != nil,
+		hasBeta:     beta != nil,
+		isRMSNorm:   config.RMSNorm,
+		scaleOffset: config.GammaOffset,
 	}
 	node := f.NewMultiOutputsNode(compute.OpTypeFusedLayerNormVJP, outputShapes, inputs...)
 	node.Data = data
@@ -1016,15 +1080,16 @@ func execFusedLayerNormVJP(
 		dBetaBuf.Zeros()
 	}
 
-	if layerNormVJPSIMDHook != nil && layerNormVJPSIMDHook(backend, data, xBuf, dOutBuf, gammaBuf, dxBuf, dGammaBuf, dBetaBuf) {
+	if !data.isRMSNorm && data.scaleOffset == 0 && layerNormVJPSIMDHook != nil &&
+		layerNormVJPSIMDHook(backend, data, xBuf, dOutBuf, gammaBuf, dxBuf, dGammaBuf, dBetaBuf) {
 		return outputs, nil
 	}
 
 	switch xBuf.RawShape.DType {
 	case dtypes.Float32:
-		layerNormVJP[float32](backend, xBuf, dOutBuf, gammaBuf, dxBuf, dGammaBuf, dBetaBuf, data.axes, data.epsilon)
+		layerNormVJP[float32](backend, xBuf, dOutBuf, gammaBuf, dxBuf, dGammaBuf, dBetaBuf, data.axes, data.epsilon, data.isRMSNorm, data.scaleOffset)
 	case dtypes.Float64:
-		layerNormVJP[float64](backend, xBuf, dOutBuf, gammaBuf, dxBuf, dGammaBuf, dBetaBuf, data.axes, data.epsilon)
+		layerNormVJP[float64](backend, xBuf, dOutBuf, gammaBuf, dxBuf, dGammaBuf, dBetaBuf, data.axes, data.epsilon, data.isRMSNorm, data.scaleOffset)
 	default:
 		for _, b := range outputs {
 			backend.PutBuffer(b)
@@ -1034,12 +1099,14 @@ func execFusedLayerNormVJP(
 	return outputs, nil
 }
 
-// layerNormVJP dispatches LayerNorm backward pass to trailing, strided, or arbitrary axes paths.
+// layerNormVJP dispatches LayerNorm/RMSNorm backward pass to trailing, strided, or arbitrary axes paths.
 func layerNormVJP[T float32 | float64](
 	backend *gobackend.Backend,
 	xBuf, dOutBuf, gammaBuf, dxBuf, dGammaBuf, dBetaBuf *gobackend.Buffer,
 	axes []int,
 	epsilon float64,
+	isRMSNorm bool,
+	gammaOffset float64,
 ) {
 	inData := xBuf.Flat.([]T)
 	dOutData := dOutBuf.Flat.([]T)
@@ -1108,6 +1175,8 @@ func layerNormVJP[T float32 | float64](
 					localDB,
 					normSize,
 					epsilon,
+					isRMSNorm,
+					gammaOffset,
 				)
 				if localDG != nil || localDB != nil {
 					mu.Lock()
@@ -1121,7 +1190,7 @@ func layerNormVJP[T float32 | float64](
 				}
 			})
 		} else {
-			layerNormTrailingAxesVJP(inData, dOutData, gammaData, dxData, dGammaData, dBetaData, normSize, epsilon)
+			layerNormTrailingAxesVJP(inData, dOutData, gammaData, dxData, dGammaData, dBetaData, normSize, epsilon, isRMSNorm, gammaOffset)
 		}
 		return
 	}
@@ -1160,6 +1229,8 @@ func layerNormVJP[T float32 | float64](
 					localDB,
 					aEnd-aStart, bDim, cDim, dDim,
 					epsilon,
+					isRMSNorm,
+					gammaOffset,
 				)
 				if localDG != nil || localDB != nil {
 					mu.Lock()
@@ -1173,18 +1244,20 @@ func layerNormVJP[T float32 | float64](
 				}
 			})
 		} else {
-			layerNormStridedAxesVJP(inData, dOutData, gammaData, dxData, dGammaData, dBetaData, aDim, bDim, cDim, dDim, epsilon)
+			layerNormStridedAxesVJP(inData, dOutData, gammaData, dxData, dGammaData, dBetaData, aDim, bDim, cDim, dDim, epsilon, isRMSNorm, gammaOffset)
 		}
 		return
 	}
 
-	layerNormArbitraryAxesVJP(inData, dOutData, gammaData, dxData, dGammaData, dBetaData, dims, axes, normSize, epsilon)
+	layerNormArbitraryAxesVJP(inData, dOutData, gammaData, dxData, dGammaData, dBetaData, dims, axes, normSize, epsilon, isRMSNorm, gammaOffset)
 }
 
 func layerNormTrailingAxesVJP[T float32 | float64](
 	inData, dOutData, gammaData, dxData, dGammaData, dBetaData []T,
 	normSize int,
 	epsilon float64,
+	isRMSNorm bool,
+	gammaOffset float64,
 ) {
 	normSizeF := T(normSize)
 	invNormSizeF := 1.0 / normSizeF
@@ -1192,6 +1265,7 @@ func layerNormTrailingAxesVJP[T float32 | float64](
 	hasGamma := len(gammaData) >= normSize
 	hasDGamma := len(dGammaData) >= normSize
 	hasDBeta := len(dBetaData) >= normSize
+	gOff := T(gammaOffset)
 
 	for outer := range outerSize {
 		base := outer * normSize
@@ -1199,18 +1273,21 @@ func layerNormTrailingAxesVJP[T float32 | float64](
 		dyRow := dOutData[base : base+normSize]
 		dxRow := dxData[base : base+normSize]
 
-		var sum T
-		for _, v := range inRow {
-			sum += v
+		var mean T
+		if !isRMSNorm {
+			var sum T
+			for _, v := range inRow {
+				sum += v
+			}
+			mean = sum * invNormSizeF
 		}
-		mean := sum * invNormSizeF
 
 		var varSum, sumG, sumGD T
 		if hasGamma {
 			for i, v := range inRow {
 				d := v - mean
 				varSum += d * d
-				g := dyRow[i] * gammaData[i]
+				g := dyRow[i] * (gammaData[i] + gOff)
 				sumG += g
 				sumGD += g * d
 			}
@@ -1224,7 +1301,10 @@ func layerNormTrailingAxesVJP[T float32 | float64](
 			}
 		}
 		invStd := T(1.0 / math.Sqrt(float64(varSum*invNormSizeF)+epsilon))
-		meanG := sumG * invNormSizeF
+		var meanG T
+		if !isRMSNorm {
+			meanG = sumG * invNormSizeF
+		}
 		meanGHat := sumGD * invNormSizeF * invStd
 
 		for i, v := range inRow {
@@ -1232,7 +1312,7 @@ func layerNormTrailingAxesVJP[T float32 | float64](
 			dy := dyRow[i]
 			g := dy
 			if hasGamma {
-				g *= gammaData[i]
+				g *= gammaData[i] + gOff
 			}
 			dxRow[i] = invStd * (g - meanG - xHat*meanGHat)
 			if hasDGamma {
@@ -1249,6 +1329,8 @@ func layerNormStridedAxesVJP[T float32 | float64](
 	inData, dOutData, gammaData, dxData, dGammaData, dBetaData []T,
 	aDim, bDim, cDim, dDim int,
 	epsilon float64,
+	isRMSNorm bool,
+	gammaOffset float64,
 ) {
 	normSize := bDim * dDim
 	if normSize == 0 || aDim == 0 || cDim == 0 {
@@ -1260,6 +1342,7 @@ func layerNormStridedAxesVJP[T float32 | float64](
 	hasGamma := len(gammaData) >= normSize
 	hasDGamma := len(dGammaData) >= normSize
 	hasDBeta := len(dBetaData) >= normSize
+	gOff := T(gammaOffset)
 
 	var stackBuf [4 * 256]T
 	var means, invStds, meanGs, meanGHats []T
@@ -1283,19 +1366,21 @@ func layerNormStridedAxesVJP[T float32 | float64](
 		clear(meanGs)
 		clear(meanGHats)
 
-		for b := range bDim {
-			baseB := baseA + b*strideCD
-			for c := range cDim {
-				row := inData[baseB+c*dDim : baseB+(c+1)*dDim]
-				var s T
-				for _, v := range row {
-					s += v
+		if !isRMSNorm {
+			for b := range bDim {
+				baseB := baseA + b*strideCD
+				for c := range cDim {
+					row := inData[baseB+c*dDim : baseB+(c+1)*dDim]
+					var s T
+					for _, v := range row {
+						s += v
+					}
+					means[c] += s
 				}
-				means[c] += s
 			}
-		}
-		for c := range cDim {
-			means[c] *= invNormSizeF
+			for c := range cDim {
+				means[c] *= invNormSizeF
+			}
 		}
 
 		for b := range bDim {
@@ -1311,7 +1396,7 @@ func layerNormStridedAxesVJP[T float32 | float64](
 					for d, v := range inRow {
 						diff := v - mean
 						vSum += diff * diff
-						g := dyRow[d] * gRow[d]
+						g := dyRow[d] * (gRow[d] + gOff)
 						sG += g
 						sGD += g * diff
 					}
@@ -1332,7 +1417,11 @@ func layerNormStridedAxesVJP[T float32 | float64](
 		for c := range cDim {
 			r := T(1.0 / math.Sqrt(float64(invStds[c]*invNormSizeF)+epsilon))
 			invStds[c] = r
-			meanGs[c] *= invNormSizeF
+			if isRMSNorm {
+				meanGs[c] = 0
+			} else {
+				meanGs[c] *= invNormSizeF
+			}
 			meanGHats[c] = meanGHats[c] * invNormSizeF * r
 		}
 
@@ -1352,7 +1441,7 @@ func layerNormStridedAxesVJP[T float32 | float64](
 					dy := dyRow[d]
 					g := dy
 					if hasGamma {
-						g *= gammaData[gbBase+d]
+						g *= gammaData[gbBase+d] + gOff
 					}
 					dxRow[d] = invStd * (g - mG - xHat*mGH)
 					if hasDGamma {
@@ -1372,12 +1461,15 @@ func layerNormArbitraryAxesVJP[T float32 | float64](
 	dims, axes []int,
 	normSize int,
 	epsilon float64,
+	isRMSNorm bool,
+	gammaOffset float64,
 ) {
 	invNormSizeF := 1.0 / T(normSize)
 	rank := len(dims)
 	hasGamma := len(gammaData) >= normSize
 	hasDGamma := len(dGammaData) >= normSize
 	hasDBeta := len(dBetaData) >= normSize
+	gOff := T(gammaOffset)
 
 	isNormAxis := make([]bool, rank)
 	for _, a := range axes {
@@ -1396,12 +1488,15 @@ func layerNormArbitraryAxesVJP[T float32 | float64](
 	normIndices := make([]int, rank)
 
 	for outerFlatIdx := range shape.IterOnAxes(outerAxes, strides, outerIndices) {
-		var sum T
-		copy(normIndices, outerIndices)
-		for flatIdx := range shape.IterOnAxes(axes, strides, normIndices) {
-			sum += inData[flatIdx]
+		var mean T
+		if !isRMSNorm {
+			var sum T
+			copy(normIndices, outerIndices)
+			for flatIdx := range shape.IterOnAxes(axes, strides, normIndices) {
+				sum += inData[flatIdx]
+			}
+			mean = sum * invNormSizeF
 		}
-		mean := sum * invNormSizeF
 
 		var varSum, sumG, sumGD T
 		normFlatIdx := 0
@@ -1412,14 +1507,17 @@ func layerNormArbitraryAxesVJP[T float32 | float64](
 			dy := dOutData[flatIdx]
 			g := dy
 			if hasGamma {
-				g *= gammaData[normFlatIdx]
+				g *= gammaData[normFlatIdx] + gOff
 			}
 			sumG += g
 			sumGD += g * diff
 			normFlatIdx++
 		}
 		invStd := T(1.0 / math.Sqrt(float64(varSum*invNormSizeF)+epsilon))
-		meanG := sumG * invNormSizeF
+		var meanG T
+		if !isRMSNorm {
+			meanG = sumG * invNormSizeF
+		}
 		meanGHat := sumGD * invNormSizeF * invStd
 
 		normFlatIdx = 0
@@ -1429,7 +1527,7 @@ func layerNormArbitraryAxesVJP[T float32 | float64](
 			dy := dOutData[flatIdx]
 			g := dy
 			if hasGamma {
-				g *= gammaData[normFlatIdx]
+				g *= gammaData[normFlatIdx] + gOff
 			}
 			dxData[flatIdx] = invStd * (g - meanG - xHat*meanGHat)
 			if hasDGamma {

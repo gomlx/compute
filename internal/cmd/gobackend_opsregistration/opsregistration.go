@@ -158,6 +158,8 @@ func normalizeParameterTypes(method *backendparser.Method) {
 				param.Type = "compute.NonZeroConfig"
 			case "FusedTopKConfig":
 				param.Type = "compute.FusedTopKConfig"
+			case "FusedLayerNormConfig":
+				param.Type = "compute.FusedLayerNormConfig"
 			case "DenseLayout":
 				param.Type = "compute.DenseLayout"
 			case "AttentionAxesLayout":

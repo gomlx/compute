@@ -570,7 +570,7 @@ func BenchmarkLayerNorm(b *testing.B, backend compute.Backend) {
 		b.Run(fmt.Sprintf("Fused/%s", sz.name), func(b *testing.B) {
 			fused, err := newBenchExec(backend, allShapes, allDatas,
 				func(f compute.Function, params []compute.Value) (compute.Value, error) {
-					return f.FusedLayerNorm(params[0], []int{axis}, 1e-5, params[1], params[2])
+					return f.FusedLayerNorm(params[0], params[1], params[2], compute.FusedLayerNormConfig{Axes: []int{axis}, Epsilon: 1e-5})
 				})
 			if err != nil {
 				if errors.Is(err, compute.ErrNotImplemented) {
