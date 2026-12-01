@@ -602,6 +602,33 @@ func (c FusedLayerNormConfig) Clone() FusedLayerNormConfig {
 	return c
 }
 
+// FusedRoPEConfig holds configuration parameters for FusedRoPE (Rotary Position Embeddings).
+type FusedRoPEConfig struct {
+	// SeqAxis is the axis index in x corresponding to the sequence dimension.
+	// Negative values count from the end (e.g., -2 for [batch, seq, headDim] or
+	// [batch, heads, seq, headDim]; 1 for [batch, seq, heads, headDim]).
+	// Must not refer to the last axis (the feature/headDim axis).
+	SeqAxis int
+
+	// Interleaved controls how pairs of dimensions along the last axis are formed:
+	//   - false (default, "split-half" / NeoX / Llama / Qwen / Gemma / Mistral):
+	//     pair i consists of (DimStart + i, DimStart + rotaryHalfDim + i).
+	//   - true ("even/odd" / RoFormer / GPT-J / DeepSeek):
+	//     pair i consists of (DimStart + 2*i, DimStart + 2*i + 1).
+	Interleaved bool
+
+	// DimStart is the starting offset (inclusive) along x's last axis where rotary
+	// embeddings are applied (default 0). The rotated slice is
+	// [DimStart : DimStart + 2*rotaryHalfDim], where rotaryHalfDim is the last
+	// dimension of cos and sin. Elements outside this range are copied unchanged.
+	DimStart int
+
+	// Inverse, when true, applies the inverse rotation by -theta (equivalent to
+	// negating sin: y1 = x1*cos + x2*sin, y2 = -x1*sin + x2*cos).
+	// Used by reverse-mode autodiff (VJP) to compute dx in a single fused pass.
+	Inverse bool
+}
+
 // FusedOps defines optional fused operations. Backends may implement these for
 // better performance; the graph layer falls back to decomposed operations when
 // unavailable.
@@ -884,6 +911,34 @@ type FusedOps interface {
 		x, wQKV, biasQ, biasK, biasV Value,
 		queryDim, keyValueDim int) (
 		query, key, value Value, err error)
+
+	// FusedRoPE applies Rotary Position Embeddings (RoPE) to x using pre-computed cos and sin
+	// frequency tables.
+	//
+	// Inputs:
+	//   - x: floating-point tensor (Float32, Float64, Float16, or BFloat16) of rank >= 2,
+	//     shaped [..., seqLen, ..., headDim], where config.SeqAxis identifies the sequence axis
+	//     and the last axis is the feature/head dimension.
+	//   - cos, sin: floating-point tensors with matching shape and dtype equal to x's dtype
+	//     (or Float32 when x is Float16/BFloat16). Supported shapes:
+	//       - 2D: [seqLen, rotaryHalfDim] (broadcast across all batch and head axes of x).
+	//       - (seqAxis+2)D: [b_0, ..., b_{seqAxis-1}, seqLen, rotaryHalfDim] (batched positions).
+	//       - Full rank (x.Rank()): [d_0, ..., d_{rank-2}, rotaryHalfDim] with size-1 broadcast axes.
+	//
+	// Rotation math for each pair (x1, x2) in [config.DimStart : config.DimStart + 2*rotaryHalfDim]:
+	//   - Forward (config.Inverse == false):
+	//       y1 = x1*cos - x2*sin
+	//       y2 = x1*sin + x2*cos
+	//   - Inverse (config.Inverse == true):
+	//       y1 = x1*cos + x2*sin
+	//       y2 = -x1*sin + x2*cos
+	//
+	// Elements outside [config.DimStart : config.DimStart + 2*rotaryHalfDim] along the last axis
+	// are copied through unchanged (partial RoPE). For Float16/BFloat16 inputs, rotation arithmetic
+	// is performed in Float32 before rounding back to x's dtype.
+	//
+	// Output: tensor with the same shape and dtype as x.
+	FusedRoPE(x, cos, sin Value, config FusedRoPEConfig) (Value, error)
 
 	// FusedTopK returns sorted values and Int32 indices of the k largest (or
 	// smallest when cfg.Smallest is true) elements along cfg.Axis. Ties prefer the

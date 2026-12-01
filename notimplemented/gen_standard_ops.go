@@ -518,6 +518,36 @@ func (f Function) FusedQuantizedDense(x compute.Value, weight compute.Value, bia
 	return nil, f.baseErrFn(compute.OpTypeFusedQuantizedDense)
 }
 
+// FusedRoPE applies Rotary Position Embeddings (RoPE) to x using pre-computed cos and sin
+// frequency tables.
+//
+// Inputs:
+//   - x: floating-point tensor (Float32, Float64, Float16, or BFloat16) of rank >= 2,
+//     shaped [..., seqLen, ..., headDim], where config.SeqAxis identifies the sequence axis
+//     and the last axis is the feature/head dimension.
+//   - cos, sin: floating-point tensors with matching shape and dtype equal to x's dtype
+//     (or Float32 when x is Float16/BFloat16). Supported shapes:
+//   - 2D: [seqLen, rotaryHalfDim] (broadcast across all batch and head axes of x).
+//   - (seqAxis+2)D: [b_0, ..., b_{seqAxis-1}, seqLen, rotaryHalfDim] (batched positions).
+//   - Full rank (x.Rank()): [d_0, ..., d_{rank-2}, rotaryHalfDim] with size-1 broadcast axes.
+//
+// Rotation math for each pair (x1, x2) in [config.DimStart : config.DimStart + 2*rotaryHalfDim]:
+//   - Forward (config.Inverse == false):
+//     y1 = x1*cos - x2*sin
+//     y2 = x1*sin + x2*cos
+//   - Inverse (config.Inverse == true):
+//     y1 = x1*cos + x2*sin
+//     y2 = -x1*sin + x2*cos
+//
+// Elements outside [config.DimStart : config.DimStart + 2*rotaryHalfDim] along the last axis
+// are copied through unchanged (partial RoPE). For Float16/BFloat16 inputs, rotation arithmetic
+// is performed in Float32 before rounding back to x's dtype.
+//
+// Output: tensor with the same shape and dtype as x.
+func (f Function) FusedRoPE(x compute.Value, cos compute.Value, sin compute.Value, config compute.FusedRoPEConfig) (compute.Value, error) {
+	return nil, f.baseErrFn(compute.OpTypeFusedRoPE)
+}
+
 // FusedSoftmax computes softmax along the specified axis.
 //
 // Supported dtypes include Float32, Float64, Float16, and BFloat16 (backends that do not

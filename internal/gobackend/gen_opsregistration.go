@@ -425,6 +425,14 @@ func (f *Function) FusedQuantizedDenseVJP(x compute.Value, weight compute.Value,
 	return RegisterFusedQuantizedDenseVJP.Fn(f, x, weight, bias, y, dOutput, options)
 }
 
+func (f *Function) FusedRoPE(x compute.Value, cos compute.Value, sin compute.Value, config compute.FusedRoPEConfig) (compute.Value, error) {
+	if RegisterFusedRoPE.Fn == nil {
+		// Operation not registered, fallback to notimplemented.Function, which will return the appropriate error.
+		return f.Function.FusedRoPE(x, cos, sin, config)
+	}
+	return RegisterFusedRoPE.Fn(f, x, cos, sin, config)
+}
+
 func (f *Function) FusedScaledDotProductAttention(query compute.Value, key compute.Value, value compute.Value, axesLayout compute.AttentionAxesLayout, options *compute.ScaledDotProductAttentionConfig) (output compute.Value, statesForVJP []compute.Value, err error) {
 	if RegisterFusedScaledDotProductAttention.Fn == nil {
 		// Operation not registered, fallback to notimplemented.Function, which will return the appropriate error.
@@ -1174,6 +1182,9 @@ var (
 	}
 	RegisterFusedQuantizedDenseVJP = OpHandlerRegistration[func(f *Function, x compute.Value, weight compute.Value, bias compute.Value, y compute.Value, dOutput compute.Value, options compute.FusedQuantizedDenseConfig) (dx compute.Value, dBias compute.Value, err error)]{
 		Method: "FusedQuantizedDenseVJP",
+	}
+	RegisterFusedRoPE = OpHandlerRegistration[func(f *Function, x compute.Value, cos compute.Value, sin compute.Value, config compute.FusedRoPEConfig) (compute.Value, error)]{
+		Method: "FusedRoPE",
 	}
 	RegisterFusedScaledDotProductAttention = OpHandlerRegistration[func(f *Function, query compute.Value, key compute.Value, value compute.Value, axesLayout compute.AttentionAxesLayout, options *compute.ScaledDotProductAttentionConfig) (output compute.Value, statesForVJP []compute.Value, err error)]{
 		Method: "FusedScaledDotProductAttention",

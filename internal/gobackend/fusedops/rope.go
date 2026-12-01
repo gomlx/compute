@@ -1,0 +1,433 @@
+// Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package fusedops
+
+import (
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
+	"github.com/gomlx/compute/internal/gobackend"
+	"github.com/gomlx/compute/shapeinference"
+	"github.com/pkg/errors"
+)
+
+func init() {
+	gobackend.RegisterFusedRoPE.Register(FusedRoPE, gobackend.PriorityGeneric)
+	gobackend.SetNodeExecutor(compute.OpTypeFusedRoPE, gobackend.PriorityTyped, execFusedRoPE)
+}
+
+type nodeFusedRoPE struct {
+	seqAxis     int
+	interleaved bool
+	dimStart    int
+	inverse     bool
+}
+
+func (d *nodeFusedRoPE) EqualNodeData(other gobackend.NodeDataComparable) bool {
+	o := other.(*nodeFusedRoPE)
+	return d.seqAxis == o.seqAxis && d.interleaved == o.interleaved &&
+		d.dimStart == o.dimStart && d.inverse == o.inverse
+}
+
+// FusedRoPE builds a fused Rotary Position Embedding node in gobackend.
+func FusedRoPE(f *gobackend.Function, x, cos, sin compute.Value, config compute.FusedRoPEConfig) (compute.Value, error) {
+	inputs, err := f.VerifyAndCastValues("FusedRoPE", x, cos, sin)
+	if err != nil {
+		return nil, err
+	}
+	xNode, cosNode, sinNode := inputs[0], inputs[1], inputs[2]
+	outShape, err := shapeinference.FusedRoPE(xNode.Shape, cosNode.Shape, sinNode.Shape, config)
+	if err != nil {
+		return nil, err
+	}
+	seqAxis := config.SeqAxis
+	if seqAxis < 0 {
+		seqAxis += xNode.Shape.Rank()
+	}
+	data := &nodeFusedRoPE{
+		seqAxis:     seqAxis,
+		interleaved: config.Interleaved,
+		dimStart:    config.DimStart,
+		inverse:     config.Inverse,
+	}
+	node, _ := f.GetOrCreateNode(compute.OpTypeFusedRoPE, outShape, inputs, data)
+	return node, nil
+}
+
+// computeRoPECosRowStrides maps each axis d in [0, rank-1) of x to the row-stride
+// (in units of rotaryHalfDim rows) inside the flat cos/sin table.
+func computeRoPECosRowStrides(xDims, cosDims []int, seqAxis int) ([]int, error) {
+	rank := len(xDims)
+	cosRank := len(cosDims)
+	numOuterAxes := rank - 1
+
+	// Row strides in cos (excluding its last rotaryHalfDim axis).
+	cosRowDims := cosDims[:cosRank-1]
+	cosStrides := make([]int, len(cosRowDims))
+	stride := 1
+	for d := len(cosRowDims) - 1; d >= 0; d-- {
+		cosStrides[d] = stride
+		stride *= cosRowDims[d]
+	}
+
+	xToCos := make([]int, numOuterAxes)
+	switch {
+	case cosRank == 2:
+		if cosDims[0] != 1 && cosDims[0] != xDims[seqAxis] {
+			return nil, errors.Errorf("FusedRoPE: runtime cos seq dim %d != x seq dim %d", cosDims[0], xDims[seqAxis])
+		}
+		if cosDims[0] > 1 {
+			xToCos[seqAxis] = cosStrides[0]
+		}
+	case cosRank == seqAxis+2:
+		for d := range seqAxis + 1 {
+			if cosDims[d] != 1 && cosDims[d] != xDims[d] {
+				return nil, errors.Errorf("FusedRoPE: runtime cos dim[%d]=%d != x dim[%d]=%d", d, cosDims[d], d, xDims[d])
+			}
+			if cosDims[d] > 1 {
+				xToCos[d] = cosStrides[d]
+			}
+		}
+	case cosRank == rank:
+		for d := range numOuterAxes {
+			if cosDims[d] != 1 && cosDims[d] != xDims[d] {
+				return nil, errors.Errorf("FusedRoPE: runtime cos dim[%d]=%d != x dim[%d]=%d", d, cosDims[d], d, xDims[d])
+			}
+			if cosDims[d] > 1 {
+				xToCos[d] = cosStrides[d]
+			}
+		}
+	default:
+		return nil, errors.Errorf("FusedRoPE: unsupported cos rank %d for x rank %d", cosRank, rank)
+	}
+	return xToCos, nil
+}
+
+// cosRowIndex computes the flat row index into cos/sin for a given flat row index of x.
+func cosRowIndex(row int, outerDims, xToCosStrides []int) int {
+	rem := row
+	cosRow := 0
+	for d := len(outerDims) - 1; d >= 0; d-- {
+		dim := outerDims[d]
+		coord := rem % dim
+		rem /= dim
+		cosRow += coord * xToCosStrides[d]
+	}
+	return cosRow
+}
+
+func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
+	data := node.Data.(*nodeFusedRoPE)
+	xBuf, cosBuf, sinBuf := inputs[0], inputs[1], inputs[2]
+	xShape := xBuf.RawShape
+	cosShape := cosBuf.RawShape
+
+	var outBuf *gobackend.Buffer
+	var err error
+	if len(inputsOwned) > 0 && inputsOwned[0] && xShape.Equal(xBuf.RawShape) {
+		outBuf = xBuf
+		inputs[0] = nil
+	} else {
+		outBuf, err = backend.GetBuffer(xShape)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if backend.NoOps || xShape.IsZeroSize() {
+		return outBuf, nil
+	}
+
+	rank := xShape.Rank()
+	headDim := xShape.Dimensions[rank-1]
+	rotaryHalfDim := cosShape.Dimensions[cosShape.Rank()-1]
+	rotaryDim := 2 * rotaryHalfDim
+	if data.dimStart+rotaryDim > headDim {
+		return nil, errors.Errorf("FusedRoPE: DimStart(%d) + 2*rotaryHalfDim(%d) exceeds runtime headDim %d",
+			data.dimStart, rotaryHalfDim, headDim)
+	}
+
+	outerDims := xShape.Dimensions[:rank-1]
+	xToCosStrides, err := computeRoPECosRowStrides(xShape.Dimensions, cosShape.Dimensions, data.seqAxis)
+	if err != nil {
+		return nil, err
+	}
+	totalRows := xShape.Size() / headDim
+
+	runRows := func(fn func(rStart, rEnd int)) {
+		if totalRows >= 64 {
+			minChunk := max(1, 4096/max(1, headDim))
+			backend.Scheduler.ParallelizeChunks(totalRows, minChunk, fn)
+		} else {
+			fn(0, totalRows)
+		}
+	}
+
+	switch xShape.DType {
+	case dtypes.Float32:
+		xFlat := xBuf.Flat.([]float32)
+		outFlat := outBuf.Flat.([]float32)
+		cosFlat := cosBuf.Flat.([]float32)
+		sinFlat := sinBuf.Flat.([]float32)
+		runRows(func(rStart, rEnd int) {
+			ropeRowsFloat(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+				headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
+		})
+	case dtypes.Float64:
+		xFlat := xBuf.Flat.([]float64)
+		outFlat := outBuf.Flat.([]float64)
+		cosFlat := cosBuf.Flat.([]float64)
+		sinFlat := sinBuf.Flat.([]float64)
+		runRows(func(rStart, rEnd int) {
+			ropeRowsFloat(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+				headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
+		})
+	case dtypes.Float16:
+		xFlat := xBuf.Flat.([]float16.Float16)
+		outFlat := outBuf.Flat.([]float16.Float16)
+		if cosShape.DType == dtypes.Float32 {
+			cosFlat := cosBuf.Flat.([]float32)
+			sinFlat := sinBuf.Flat.([]float32)
+			runRows(func(rStart, rEnd int) {
+				ropeRowsF16F32Tables(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
+			})
+		} else {
+			cosFlat := cosBuf.Flat.([]float16.Float16)
+			sinFlat := sinBuf.Flat.([]float16.Float16)
+			runRows(func(rStart, rEnd int) {
+				ropeRowsF16(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
+			})
+		}
+	case dtypes.BFloat16:
+		xFlat := xBuf.Flat.([]bfloat16.BFloat16)
+		outFlat := outBuf.Flat.([]bfloat16.BFloat16)
+		if cosShape.DType == dtypes.Float32 {
+			cosFlat := cosBuf.Flat.([]float32)
+			sinFlat := sinBuf.Flat.([]float32)
+			runRows(func(rStart, rEnd int) {
+				ropeRowsBF16F32Tables(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
+			})
+		} else {
+			cosFlat := cosBuf.Flat.([]bfloat16.BFloat16)
+			sinFlat := sinBuf.Flat.([]bfloat16.BFloat16)
+			runRows(func(rStart, rEnd int) {
+				ropeRowsBF16(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
+			})
+		}
+	default:
+		return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedRoPE: unsupported dtype %s", xShape.DType)
+	}
+	return outBuf, nil
+}
+
+func ropeRowsFloat[T float32 | float64](
+	x, cos, sin, out []T,
+	rStart, rEnd int,
+	outerDims, xToCosStrides []int,
+	headDim, dimStart, halfDim int,
+	interleaved, inverse bool,
+) {
+	inPlace := &x[0] == &out[0]
+	rotEnd := dimStart + 2*halfDim
+	for r := rStart; r < rEnd; r++ {
+		xBase := r * headDim
+		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		if !inPlace {
+			if dimStart > 0 {
+				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+			}
+			if rotEnd < headDim {
+				copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+			}
+		}
+		if interleaved {
+			for i := range halfDim {
+				idx1 := xBase + dimStart + 2*i
+				idx2 := idx1 + 1
+				x1, x2 := x[idx1], x[idx2]
+				c, s := cos[cBase+i], sin[cBase+i]
+				if inverse {
+					s = -s
+				}
+				out[idx1] = x1*c - x2*s
+				out[idx2] = x1*s + x2*c
+			}
+		} else {
+			for i := range halfDim {
+				idx1 := xBase + dimStart + i
+				idx2 := idx1 + halfDim
+				x1, x2 := x[idx1], x[idx2]
+				c, s := cos[cBase+i], sin[cBase+i]
+				if inverse {
+					s = -s
+				}
+				out[idx1] = x1*c - x2*s
+				out[idx2] = x1*s + x2*c
+			}
+		}
+	}
+}
+
+func ropeRowsF16(
+	x, cos, sin, out []float16.Float16,
+	rStart, rEnd int,
+	outerDims, xToCosStrides []int,
+	headDim, dimStart, halfDim int,
+	interleaved, inverse bool,
+) {
+	inPlace := &x[0] == &out[0]
+	rotEnd := dimStart + 2*halfDim
+	for r := rStart; r < rEnd; r++ {
+		xBase := r * headDim
+		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		if !inPlace {
+			if dimStart > 0 {
+				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+			}
+			if rotEnd < headDim {
+				copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+			}
+		}
+		for i := range halfDim {
+			var idx1, idx2 int
+			if interleaved {
+				idx1 = xBase + dimStart + 2*i
+				idx2 = idx1 + 1
+			} else {
+				idx1 = xBase + dimStart + i
+				idx2 = idx1 + halfDim
+			}
+			x1, x2 := x[idx1].Float32(), x[idx2].Float32()
+			c, s := cos[cBase+i].Float32(), sin[cBase+i].Float32()
+			if inverse {
+				s = -s
+			}
+			out[idx1] = float16.FromFloat32(x1*c - x2*s)
+			out[idx2] = float16.FromFloat32(x1*s + x2*c)
+		}
+	}
+}
+
+func ropeRowsF16F32Tables(
+	x []float16.Float16, cos, sin []float32, out []float16.Float16,
+	rStart, rEnd int,
+	outerDims, xToCosStrides []int,
+	headDim, dimStart, halfDim int,
+	interleaved, inverse bool,
+) {
+	inPlace := &x[0] == &out[0]
+	rotEnd := dimStart + 2*halfDim
+	for r := rStart; r < rEnd; r++ {
+		xBase := r * headDim
+		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		if !inPlace {
+			if dimStart > 0 {
+				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+			}
+			if rotEnd < headDim {
+				copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+			}
+		}
+		for i := range halfDim {
+			var idx1, idx2 int
+			if interleaved {
+				idx1 = xBase + dimStart + 2*i
+				idx2 = idx1 + 1
+			} else {
+				idx1 = xBase + dimStart + i
+				idx2 = idx1 + halfDim
+			}
+			x1, x2 := x[idx1].Float32(), x[idx2].Float32()
+			c, s := cos[cBase+i], sin[cBase+i]
+			if inverse {
+				s = -s
+			}
+			out[idx1] = float16.FromFloat32(x1*c - x2*s)
+			out[idx2] = float16.FromFloat32(x1*s + x2*c)
+		}
+	}
+}
+
+func ropeRowsBF16(
+	x, cos, sin, out []bfloat16.BFloat16,
+	rStart, rEnd int,
+	outerDims, xToCosStrides []int,
+	headDim, dimStart, halfDim int,
+	interleaved, inverse bool,
+) {
+	inPlace := &x[0] == &out[0]
+	rotEnd := dimStart + 2*halfDim
+	for r := rStart; r < rEnd; r++ {
+		xBase := r * headDim
+		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		if !inPlace {
+			if dimStart > 0 {
+				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+			}
+			if rotEnd < headDim {
+				copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+			}
+		}
+		for i := range halfDim {
+			var idx1, idx2 int
+			if interleaved {
+				idx1 = xBase + dimStart + 2*i
+				idx2 = idx1 + 1
+			} else {
+				idx1 = xBase + dimStart + i
+				idx2 = idx1 + halfDim
+			}
+			x1, x2 := x[idx1].Float32(), x[idx2].Float32()
+			c, s := cos[cBase+i].Float32(), sin[cBase+i].Float32()
+			if inverse {
+				s = -s
+			}
+			out[idx1] = bfloat16.FromFloat32(x1*c - x2*s)
+			out[idx2] = bfloat16.FromFloat32(x1*s + x2*c)
+		}
+	}
+}
+
+func ropeRowsBF16F32Tables(
+	x []bfloat16.BFloat16, cos, sin []float32, out []bfloat16.BFloat16,
+	rStart, rEnd int,
+	outerDims, xToCosStrides []int,
+	headDim, dimStart, halfDim int,
+	interleaved, inverse bool,
+) {
+	inPlace := &x[0] == &out[0]
+	rotEnd := dimStart + 2*halfDim
+	for r := rStart; r < rEnd; r++ {
+		xBase := r * headDim
+		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		if !inPlace {
+			if dimStart > 0 {
+				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+			}
+			if rotEnd < headDim {
+				copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+			}
+		}
+		for i := range halfDim {
+			var idx1, idx2 int
+			if interleaved {
+				idx1 = xBase + dimStart + 2*i
+				idx2 = idx1 + 1
+			} else {
+				idx1 = xBase + dimStart + i
+				idx2 = idx1 + halfDim
+			}
+			x1, x2 := x[idx1].Float32(), x[idx2].Float32()
+			c, s := cos[cBase+i], sin[cBase+i]
+			if inverse {
+				s = -s
+			}
+			out[idx1] = bfloat16.FromFloat32(x1*c - x2*s)
+			out[idx2] = bfloat16.FromFloat32(x1*s + x2*c)
+		}
+	}
+}

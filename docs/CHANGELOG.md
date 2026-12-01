@@ -1,6 +1,10 @@
 ## v0.1.37 - 2026-12-01
 
 - 2026-12-01:
+  - Added `OpTypeFusedRoPE` and `FusedOps.FusedRoPE(x, cos, sin, config FusedRoPEConfig)` (`optype.go`, `ops_fused.go`, `shapeinference/rope.go`, `internal/gobackend/fusedops/rope.go`, `support/backendtest/fused_rope.go`, `support/backendtest/benchmarks.go`):
+    - Extensible `FusedRoPEConfig` struct (`SeqAxis`, `Interleaved`, `DimStart`, `Inverse`) supporting split-half (Llama/Gemma/Qwen/GPT-NeoX) and interleaved (GPT-J/Whisper) pairings, partial rotary dimensions (`DimStart` + pass-through), inverse rotation (single-kernel VJP), 2D / batched / full-rank broadcast `cos`/`sin` tables, and `Float32` `cos`/`sin` tables with `Float16`/`BFloat16` activations.
+    - Implemented parallelized `"go"` backend `FusedRoPE` kernel supporting `Float32`, `Float64`, `Float16`, `BFloat16`, dynamic shapes, and in-place reuse (`3.2×–6.0×` faster than decomposed RoPE on `BenchmarkRoPE`).
+    - Added compliance tests (`TestFusedOps/FusedRoPE`) and `BenchmarkRoPE` (`Fused` vs `Decomposed`) in `support/backendtest`.
   - Refactored `FusedOps.FusedLayerNorm` and `FusedOps.FusedLayerNormVJP` (`ops_fused.go`, `notimplemented`, `internal/gobackend/fusedops`, `support/backendtest`) to take an extensible `FusedLayerNormConfig` struct (`Axes`, `Epsilon`, `RMSNorm`, `GammaOffset`, `NormalizationDType`) instead of positional `(axes, epsilon)` arguments:
     - Enables first-class fused RMS normalization (`RMSNorm: true`, optional `GammaOffset` for zero-centered architectures like Gemma 1/2/3 & Qwen 3.5, and `NormalizationDType`) through the existing `OpTypeFusedLayerNorm` / `OpTypeFusedLayerNormVJP` ops.
     - Updated `"go"` backend `FusedLayerNorm` and `FusedLayerNormVJP` to handle `FusedLayerNormConfig` including `RMSNorm` and `GammaOffset`.

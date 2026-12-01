@@ -34,6 +34,9 @@ func RunAllBenchmarks(b *testing.B, backend compute.Backend) {
 	b.Run("LayerNorm", func(b *testing.B) {
 		BenchmarkLayerNorm(b, backend)
 	})
+	b.Run("RoPE", func(b *testing.B) {
+		BenchmarkRoPE(b, backend)
+	})
 	b.Run("Dense", func(b *testing.B) {
 		BenchmarkDense(b, backend)
 	})
@@ -988,6 +991,104 @@ func BenchmarkQuantizedDense(b *testing.B, backend compute.Backend) {
 				b.Fatalf("Failed to create Float32Dense benchmark: %+v", err)
 			}
 			f32Dense.run(b)
+		})
+	}
+}
+
+// --- RoPE Benchmarks ---
+
+func BenchmarkRoPE(b *testing.B, backend compute.Backend) {
+	cases := []struct {
+		name    string
+		dtype   dtypes.DType
+		xDims   []int
+		seqAxis int
+	}{
+		{"BSHD_16x64x8x128_F32", dtypes.Float32, []int{16, 64, 8, 128}, 1},
+		{"BSHD_64x64x8x256_BF16", dtypes.BFloat16, []int{64, 64, 8, 256}, 1},
+		{"BHSD_16x8x64x128_F32", dtypes.Float32, []int{16, 8, 64, 128}, 2},
+	}
+
+	for _, tc := range cases {
+		seqLen := tc.xDims[tc.seqAxis]
+		headDim := tc.xDims[len(tc.xDims)-1]
+		halfDim := headDim / 2
+		xShape := shapes.Make(tc.dtype, tc.xDims...)
+		cosShape := shapes.Make(tc.dtype, seqLen, halfDim)
+
+		var xData, cosData, sinData any
+		switch tc.dtype {
+		case dtypes.Float32:
+			xData = randomFloat32(xShape.Size())
+			cosData = randomFloat32(cosShape.Size())
+			sinData = randomFloat32(cosShape.Size())
+		case dtypes.BFloat16:
+			xData = randomBFloat16(xShape.Size())
+			cosData = randomBFloat16(cosShape.Size())
+			sinData = randomBFloat16(cosShape.Size())
+		}
+
+		b.Run(tc.name+"/Fused", func(b *testing.B) {
+			if !backend.Capabilities().DTypes[tc.dtype] {
+				b.Skipf("Backend does not support dtype %s", tc.dtype)
+			}
+			be, err := newBenchExec(backend, []shapes.Shape{xShape, cosShape, cosShape}, []any{xData, cosData, sinData},
+				func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedRoPE(params[0], params[1], params[2], compute.FusedRoPEConfig{
+						SeqAxis: tc.seqAxis,
+					})
+				})
+			if err != nil {
+				if errors.Is(err, compute.ErrNotImplemented) {
+					b.Skipf("Skipping FusedRoPE benchmark: %+v", err)
+				}
+				b.Fatalf("Failed to create FusedRoPE benchmark: %+v", err)
+			}
+			defer be.exec.Finalize()
+			be.run(b)
+		})
+
+		b.Run(tc.name+"/Decomposed", func(b *testing.B) {
+			if !backend.Capabilities().DTypes[tc.dtype] {
+				b.Skipf("Backend does not support dtype %s", tc.dtype)
+			}
+			halfDims := make([]int, len(tc.xDims))
+			copy(halfDims, tc.xDims)
+			halfDims[len(halfDims)-1] = halfDim
+			halfShape := shapes.Make(tc.dtype, halfDims...)
+			starts1 := make([]int, len(tc.xDims))
+			limits1 := make([]int, len(tc.xDims))
+			copy(limits1, tc.xDims)
+			limits1[len(limits1)-1] = halfDim
+			starts2 := make([]int, len(tc.xDims))
+			starts2[len(starts2)-1] = halfDim
+			limits2 := make([]int, len(tc.xDims))
+			copy(limits2, tc.xDims)
+			strides := make([]int, len(tc.xDims))
+			for i := range strides {
+				strides[i] = 1
+			}
+			lastAxis := len(tc.xDims) - 1
+
+			be, err := newBenchExec(backend, []shapes.Shape{xShape, cosShape, cosShape}, []any{xData, cosData, sinData},
+				func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					x, cos, sin := params[0], params[1], params[2]
+					x1 := benchMust(f.Slice(x, starts1, limits1, strides))
+					x2 := benchMust(f.Slice(x, starts2, limits2, strides))
+					cosB := benchMust(f.BroadcastInDim(cos, halfShape, []int{tc.seqAxis, lastAxis}))
+					sinB := benchMust(f.BroadcastInDim(sin, halfShape, []int{tc.seqAxis, lastAxis}))
+					y1 := benchMust(f.Sub(benchMust(f.Mul(x1, cosB)), benchMust(f.Mul(x2, sinB))))
+					y2 := benchMust(f.Add(benchMust(f.Mul(x2, cosB)), benchMust(f.Mul(x1, sinB))))
+					return f.Concatenate(lastAxis, y1, y2)
+				})
+			if err != nil {
+				if errors.Is(err, compute.ErrNotImplemented) {
+					b.Skipf("Skipping Decomposed RoPE benchmark: %+v", err)
+				}
+				b.Fatalf("Failed to create Decomposed RoPE benchmark: %+v", err)
+			}
+			defer be.exec.Finalize()
+			be.run(b)
 		})
 	}
 }

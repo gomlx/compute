@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-const _OpTypeName = "InvalidParameterConstantIdentityReduceWindowRNGBitGeneratorBatchNormForInferenceBatchNormForTrainingBatchNormGradientBitCountAbsAddArgMinMaxAtan2BitcastBitwiseAndBitwiseNotBitwiseOrBitwiseXorBroadcastInDimDynamicBroadcastInDimCallClampCeilClzComplexConcatenateConjConvGeneralConvertDTypeCosCumMaxCumSumDivDotDotGeneralDynamicSliceDynamicUpdateSliceDynamicDimensionSizeDynamicShapeEqualEqualTotalOrderErfExpExpm1FFTFloorGatherGreaterOrEqualGreaterOrEqualTotalOrderGreaterThanGreaterThanTotalOrderImagIotaDynamicIotaIsFiniteIsNaNLessOrEqualLessOrEqualTotalOrderLessThanLessThanTotalOrderLogLog1pLogicalAndLogicalNotLogicalOrLogicalXorLogisticMaxMinMulNegNotEqualNotEqualTotalOrderPadDynamicPadPowRealReduceBitwiseAndReduceBitwiseOrReduceBitwiseXorReduceLogicalAndReduceLogicalOrReduceLogicalXorReduceMaxReduceMinReduceProductReduceSumRemReshapeDynamicReshapeReverseRoundRsqrtScatterMaxScatterMinScatterSumSelectAndScatterMaxSelectAndScatterMinSelectAndScatterSumShiftLeftShiftRightArithmeticShiftRightLogicalSignSinSliceSqrtSubTanhTransposeWhereOptimizationBarrierSchedulingBarrierSortWhileIfCapturedValueAllReduceCollectiveBroadcastAllGatherBlockForDotGeneralFusedActivationFusedActivationVJPFusedSoftmaxFusedLayerNormFusedLayerNormVJPFusedGeluFusedDenseFusedDenseVJPFusedScaledDotProductAttentionFusedScaledDotProductAttentionVJPFusedAttentionQKVProjectionFusedQuantizedDenseFusedQuantizedDenseVJPQuantizedGatherNonZeroFusedTopKLast"
+const _OpTypeName = "InvalidParameterConstantIdentityReduceWindowRNGBitGeneratorBatchNormForInferenceBatchNormForTrainingBatchNormGradientBitCountAbsAddArgMinMaxAtan2BitcastBitwiseAndBitwiseNotBitwiseOrBitwiseXorBroadcastInDimDynamicBroadcastInDimCallClampCeilClzComplexConcatenateConjConvGeneralConvertDTypeCosCumMaxCumSumDivDotDotGeneralDynamicSliceDynamicUpdateSliceDynamicDimensionSizeDynamicShapeEqualEqualTotalOrderErfExpExpm1FFTFloorGatherGreaterOrEqualGreaterOrEqualTotalOrderGreaterThanGreaterThanTotalOrderImagIotaDynamicIotaIsFiniteIsNaNLessOrEqualLessOrEqualTotalOrderLessThanLessThanTotalOrderLogLog1pLogicalAndLogicalNotLogicalOrLogicalXorLogisticMaxMinMulNegNotEqualNotEqualTotalOrderPadDynamicPadPowRealReduceBitwiseAndReduceBitwiseOrReduceBitwiseXorReduceLogicalAndReduceLogicalOrReduceLogicalXorReduceMaxReduceMinReduceProductReduceSumRemReshapeDynamicReshapeReverseRoundRsqrtScatterMaxScatterMinScatterSumSelectAndScatterMaxSelectAndScatterMinSelectAndScatterSumShiftLeftShiftRightArithmeticShiftRightLogicalSignSinSliceSqrtSubTanhTransposeWhereOptimizationBarrierSchedulingBarrierSortWhileIfCapturedValueAllReduceCollectiveBroadcastAllGatherBlockForDotGeneralFusedActivationFusedActivationVJPFusedSoftmaxFusedLayerNormFusedLayerNormVJPFusedGeluFusedDenseFusedDenseVJPFusedScaledDotProductAttentionFusedScaledDotProductAttentionVJPFusedAttentionQKVProjectionFusedRoPEFusedQuantizedDenseFusedQuantizedDenseVJPQuantizedGatherNonZeroFusedTopKLast"
 
-var _OpTypeIndex = [...]uint16{0, 7, 16, 24, 32, 44, 59, 80, 100, 117, 125, 128, 131, 140, 145, 152, 162, 172, 181, 191, 205, 226, 230, 235, 239, 242, 249, 260, 264, 275, 287, 290, 296, 302, 305, 308, 318, 330, 348, 368, 380, 385, 400, 403, 406, 411, 414, 419, 425, 439, 463, 474, 495, 499, 503, 514, 522, 527, 538, 559, 567, 585, 588, 593, 603, 613, 622, 632, 640, 643, 646, 649, 652, 660, 678, 681, 691, 694, 698, 714, 729, 745, 761, 776, 792, 801, 810, 823, 832, 835, 842, 856, 863, 868, 873, 883, 893, 903, 922, 941, 960, 969, 989, 1006, 1010, 1013, 1018, 1022, 1025, 1029, 1038, 1043, 1062, 1079, 1083, 1088, 1090, 1103, 1112, 1131, 1140, 1158, 1173, 1191, 1203, 1217, 1234, 1243, 1253, 1266, 1296, 1329, 1356, 1375, 1397, 1412, 1419, 1428, 1432}
+var _OpTypeIndex = [...]uint16{0, 7, 16, 24, 32, 44, 59, 80, 100, 117, 125, 128, 131, 140, 145, 152, 162, 172, 181, 191, 205, 226, 230, 235, 239, 242, 249, 260, 264, 275, 287, 290, 296, 302, 305, 308, 318, 330, 348, 368, 380, 385, 400, 403, 406, 411, 414, 419, 425, 439, 463, 474, 495, 499, 503, 514, 522, 527, 538, 559, 567, 585, 588, 593, 603, 613, 622, 632, 640, 643, 646, 649, 652, 660, 678, 681, 691, 694, 698, 714, 729, 745, 761, 776, 792, 801, 810, 823, 832, 835, 842, 856, 863, 868, 873, 883, 893, 903, 922, 941, 960, 969, 989, 1006, 1010, 1013, 1018, 1022, 1025, 1029, 1038, 1043, 1062, 1079, 1083, 1088, 1090, 1103, 1112, 1131, 1140, 1158, 1173, 1191, 1203, 1217, 1234, 1243, 1253, 1266, 1296, 1329, 1356, 1365, 1384, 1406, 1421, 1428, 1437, 1441}
 
-const _OpTypeLowerName = "invalidparameterconstantidentityreducewindowrngbitgeneratorbatchnormforinferencebatchnormfortrainingbatchnormgradientbitcountabsaddargminmaxatan2bitcastbitwiseandbitwisenotbitwiseorbitwisexorbroadcastindimdynamicbroadcastindimcallclampceilclzcomplexconcatenateconjconvgeneralconvertdtypecoscummaxcumsumdivdotdotgeneraldynamicslicedynamicupdateslicedynamicdimensionsizedynamicshapeequalequaltotalordererfexpexpm1fftfloorgathergreaterorequalgreaterorequaltotalordergreaterthangreaterthantotalorderimagiotadynamiciotaisfiniteisnanlessorequallessorequaltotalorderlessthanlessthantotalorderloglog1plogicalandlogicalnotlogicalorlogicalxorlogisticmaxminmulnegnotequalnotequaltotalorderpaddynamicpadpowrealreducebitwiseandreducebitwiseorreducebitwisexorreducelogicalandreducelogicalorreducelogicalxorreducemaxreduceminreduceproductreducesumremreshapedynamicreshapereverseroundrsqrtscattermaxscatterminscattersumselectandscattermaxselectandscatterminselectandscattersumshiftleftshiftrightarithmeticshiftrightlogicalsignsinslicesqrtsubtanhtransposewhereoptimizationbarrierschedulingbarriersortwhileifcapturedvalueallreducecollectivebroadcastallgatherblockfordotgeneralfusedactivationfusedactivationvjpfusedsoftmaxfusedlayernormfusedlayernormvjpfusedgelufuseddensefuseddensevjpfusedscaleddotproductattentionfusedscaleddotproductattentionvjpfusedattentionqkvprojectionfusedquantizeddensefusedquantizeddensevjpquantizedgathernonzerofusedtopklast"
+const _OpTypeLowerName = "invalidparameterconstantidentityreducewindowrngbitgeneratorbatchnormforinferencebatchnormfortrainingbatchnormgradientbitcountabsaddargminmaxatan2bitcastbitwiseandbitwisenotbitwiseorbitwisexorbroadcastindimdynamicbroadcastindimcallclampceilclzcomplexconcatenateconjconvgeneralconvertdtypecoscummaxcumsumdivdotdotgeneraldynamicslicedynamicupdateslicedynamicdimensionsizedynamicshapeequalequaltotalordererfexpexpm1fftfloorgathergreaterorequalgreaterorequaltotalordergreaterthangreaterthantotalorderimagiotadynamiciotaisfiniteisnanlessorequallessorequaltotalorderlessthanlessthantotalorderloglog1plogicalandlogicalnotlogicalorlogicalxorlogisticmaxminmulnegnotequalnotequaltotalorderpaddynamicpadpowrealreducebitwiseandreducebitwiseorreducebitwisexorreducelogicalandreducelogicalorreducelogicalxorreducemaxreduceminreduceproductreducesumremreshapedynamicreshapereverseroundrsqrtscattermaxscatterminscattersumselectandscattermaxselectandscatterminselectandscattersumshiftleftshiftrightarithmeticshiftrightlogicalsignsinslicesqrtsubtanhtransposewhereoptimizationbarrierschedulingbarriersortwhileifcapturedvalueallreducecollectivebroadcastallgatherblockfordotgeneralfusedactivationfusedactivationvjpfusedsoftmaxfusedlayernormfusedlayernormvjpfusedgelufuseddensefuseddensevjpfusedscaleddotproductattentionfusedscaleddotproductattentionvjpfusedattentionqkvprojectionfusedropefusedquantizeddensefusedquantizeddensevjpquantizedgathernonzerofusedtopklast"
 
 func (i OpType) String() string {
 	if i < 0 || i >= OpType(len(_OpTypeIndex)-1) {
@@ -156,15 +156,16 @@ func _OpTypeNoOp() {
 	_ = x[OpTypeFusedScaledDotProductAttention-(129)]
 	_ = x[OpTypeFusedScaledDotProductAttentionVJP-(130)]
 	_ = x[OpTypeFusedAttentionQKVProjection-(131)]
-	_ = x[OpTypeFusedQuantizedDense-(132)]
-	_ = x[OpTypeFusedQuantizedDenseVJP-(133)]
-	_ = x[OpTypeQuantizedGather-(134)]
-	_ = x[OpTypeNonZero-(135)]
-	_ = x[OpTypeFusedTopK-(136)]
-	_ = x[OpTypeLast-(137)]
+	_ = x[OpTypeFusedRoPE-(132)]
+	_ = x[OpTypeFusedQuantizedDense-(133)]
+	_ = x[OpTypeFusedQuantizedDenseVJP-(134)]
+	_ = x[OpTypeQuantizedGather-(135)]
+	_ = x[OpTypeNonZero-(136)]
+	_ = x[OpTypeFusedTopK-(137)]
+	_ = x[OpTypeLast-(138)]
 }
 
-var _OpTypeValues = []OpType{OpTypeInvalid, OpTypeParameter, OpTypeConstant, OpTypeIdentity, OpTypeReduceWindow, OpTypeRNGBitGenerator, OpTypeBatchNormForInference, OpTypeBatchNormForTraining, OpTypeBatchNormGradient, OpTypeBitCount, OpTypeAbs, OpTypeAdd, OpTypeArgMinMax, OpTypeAtan2, OpTypeBitcast, OpTypeBitwiseAnd, OpTypeBitwiseNot, OpTypeBitwiseOr, OpTypeBitwiseXor, OpTypeBroadcastInDim, OpTypeDynamicBroadcastInDim, OpTypeCall, OpTypeClamp, OpTypeCeil, OpTypeClz, OpTypeComplex, OpTypeConcatenate, OpTypeConj, OpTypeConvGeneral, OpTypeConvertDType, OpTypeCos, OpTypeCumMax, OpTypeCumSum, OpTypeDiv, OpTypeDot, OpTypeDotGeneral, OpTypeDynamicSlice, OpTypeDynamicUpdateSlice, OpTypeDynamicDimensionSize, OpTypeDynamicShape, OpTypeEqual, OpTypeEqualTotalOrder, OpTypeErf, OpTypeExp, OpTypeExpm1, OpTypeFFT, OpTypeFloor, OpTypeGather, OpTypeGreaterOrEqual, OpTypeGreaterOrEqualTotalOrder, OpTypeGreaterThan, OpTypeGreaterThanTotalOrder, OpTypeImag, OpTypeIota, OpTypeDynamicIota, OpTypeIsFinite, OpTypeIsNaN, OpTypeLessOrEqual, OpTypeLessOrEqualTotalOrder, OpTypeLessThan, OpTypeLessThanTotalOrder, OpTypeLog, OpTypeLog1p, OpTypeLogicalAnd, OpTypeLogicalNot, OpTypeLogicalOr, OpTypeLogicalXor, OpTypeLogistic, OpTypeMax, OpTypeMin, OpTypeMul, OpTypeNeg, OpTypeNotEqual, OpTypeNotEqualTotalOrder, OpTypePad, OpTypeDynamicPad, OpTypePow, OpTypeReal, OpTypeReduceBitwiseAnd, OpTypeReduceBitwiseOr, OpTypeReduceBitwiseXor, OpTypeReduceLogicalAnd, OpTypeReduceLogicalOr, OpTypeReduceLogicalXor, OpTypeReduceMax, OpTypeReduceMin, OpTypeReduceProduct, OpTypeReduceSum, OpTypeRem, OpTypeReshape, OpTypeDynamicReshape, OpTypeReverse, OpTypeRound, OpTypeRsqrt, OpTypeScatterMax, OpTypeScatterMin, OpTypeScatterSum, OpTypeSelectAndScatterMax, OpTypeSelectAndScatterMin, OpTypeSelectAndScatterSum, OpTypeShiftLeft, OpTypeShiftRightArithmetic, OpTypeShiftRightLogical, OpTypeSign, OpTypeSin, OpTypeSlice, OpTypeSqrt, OpTypeSub, OpTypeTanh, OpTypeTranspose, OpTypeWhere, OpTypeOptimizationBarrier, OpTypeSchedulingBarrier, OpTypeSort, OpTypeWhile, OpTypeIf, OpTypeCapturedValue, OpTypeAllReduce, OpTypeCollectiveBroadcast, OpTypeAllGather, OpTypeBlockForDotGeneral, OpTypeFusedActivation, OpTypeFusedActivationVJP, OpTypeFusedSoftmax, OpTypeFusedLayerNorm, OpTypeFusedLayerNormVJP, OpTypeFusedGelu, OpTypeFusedDense, OpTypeFusedDenseVJP, OpTypeFusedScaledDotProductAttention, OpTypeFusedScaledDotProductAttentionVJP, OpTypeFusedAttentionQKVProjection, OpTypeFusedQuantizedDense, OpTypeFusedQuantizedDenseVJP, OpTypeQuantizedGather, OpTypeNonZero, OpTypeFusedTopK, OpTypeLast}
+var _OpTypeValues = []OpType{OpTypeInvalid, OpTypeParameter, OpTypeConstant, OpTypeIdentity, OpTypeReduceWindow, OpTypeRNGBitGenerator, OpTypeBatchNormForInference, OpTypeBatchNormForTraining, OpTypeBatchNormGradient, OpTypeBitCount, OpTypeAbs, OpTypeAdd, OpTypeArgMinMax, OpTypeAtan2, OpTypeBitcast, OpTypeBitwiseAnd, OpTypeBitwiseNot, OpTypeBitwiseOr, OpTypeBitwiseXor, OpTypeBroadcastInDim, OpTypeDynamicBroadcastInDim, OpTypeCall, OpTypeClamp, OpTypeCeil, OpTypeClz, OpTypeComplex, OpTypeConcatenate, OpTypeConj, OpTypeConvGeneral, OpTypeConvertDType, OpTypeCos, OpTypeCumMax, OpTypeCumSum, OpTypeDiv, OpTypeDot, OpTypeDotGeneral, OpTypeDynamicSlice, OpTypeDynamicUpdateSlice, OpTypeDynamicDimensionSize, OpTypeDynamicShape, OpTypeEqual, OpTypeEqualTotalOrder, OpTypeErf, OpTypeExp, OpTypeExpm1, OpTypeFFT, OpTypeFloor, OpTypeGather, OpTypeGreaterOrEqual, OpTypeGreaterOrEqualTotalOrder, OpTypeGreaterThan, OpTypeGreaterThanTotalOrder, OpTypeImag, OpTypeIota, OpTypeDynamicIota, OpTypeIsFinite, OpTypeIsNaN, OpTypeLessOrEqual, OpTypeLessOrEqualTotalOrder, OpTypeLessThan, OpTypeLessThanTotalOrder, OpTypeLog, OpTypeLog1p, OpTypeLogicalAnd, OpTypeLogicalNot, OpTypeLogicalOr, OpTypeLogicalXor, OpTypeLogistic, OpTypeMax, OpTypeMin, OpTypeMul, OpTypeNeg, OpTypeNotEqual, OpTypeNotEqualTotalOrder, OpTypePad, OpTypeDynamicPad, OpTypePow, OpTypeReal, OpTypeReduceBitwiseAnd, OpTypeReduceBitwiseOr, OpTypeReduceBitwiseXor, OpTypeReduceLogicalAnd, OpTypeReduceLogicalOr, OpTypeReduceLogicalXor, OpTypeReduceMax, OpTypeReduceMin, OpTypeReduceProduct, OpTypeReduceSum, OpTypeRem, OpTypeReshape, OpTypeDynamicReshape, OpTypeReverse, OpTypeRound, OpTypeRsqrt, OpTypeScatterMax, OpTypeScatterMin, OpTypeScatterSum, OpTypeSelectAndScatterMax, OpTypeSelectAndScatterMin, OpTypeSelectAndScatterSum, OpTypeShiftLeft, OpTypeShiftRightArithmetic, OpTypeShiftRightLogical, OpTypeSign, OpTypeSin, OpTypeSlice, OpTypeSqrt, OpTypeSub, OpTypeTanh, OpTypeTranspose, OpTypeWhere, OpTypeOptimizationBarrier, OpTypeSchedulingBarrier, OpTypeSort, OpTypeWhile, OpTypeIf, OpTypeCapturedValue, OpTypeAllReduce, OpTypeCollectiveBroadcast, OpTypeAllGather, OpTypeBlockForDotGeneral, OpTypeFusedActivation, OpTypeFusedActivationVJP, OpTypeFusedSoftmax, OpTypeFusedLayerNorm, OpTypeFusedLayerNormVJP, OpTypeFusedGelu, OpTypeFusedDense, OpTypeFusedDenseVJP, OpTypeFusedScaledDotProductAttention, OpTypeFusedScaledDotProductAttentionVJP, OpTypeFusedAttentionQKVProjection, OpTypeFusedRoPE, OpTypeFusedQuantizedDense, OpTypeFusedQuantizedDenseVJP, OpTypeQuantizedGather, OpTypeNonZero, OpTypeFusedTopK, OpTypeLast}
 
 var _OpTypeNameToValueMap = map[string]OpType{
 	_OpTypeName[0:7]:            OpTypeInvalid,
@@ -431,18 +432,20 @@ var _OpTypeNameToValueMap = map[string]OpType{
 	_OpTypeLowerName[1296:1329]: OpTypeFusedScaledDotProductAttentionVJP,
 	_OpTypeName[1329:1356]:      OpTypeFusedAttentionQKVProjection,
 	_OpTypeLowerName[1329:1356]: OpTypeFusedAttentionQKVProjection,
-	_OpTypeName[1356:1375]:      OpTypeFusedQuantizedDense,
-	_OpTypeLowerName[1356:1375]: OpTypeFusedQuantizedDense,
-	_OpTypeName[1375:1397]:      OpTypeFusedQuantizedDenseVJP,
-	_OpTypeLowerName[1375:1397]: OpTypeFusedQuantizedDenseVJP,
-	_OpTypeName[1397:1412]:      OpTypeQuantizedGather,
-	_OpTypeLowerName[1397:1412]: OpTypeQuantizedGather,
-	_OpTypeName[1412:1419]:      OpTypeNonZero,
-	_OpTypeLowerName[1412:1419]: OpTypeNonZero,
-	_OpTypeName[1419:1428]:      OpTypeFusedTopK,
-	_OpTypeLowerName[1419:1428]: OpTypeFusedTopK,
-	_OpTypeName[1428:1432]:      OpTypeLast,
-	_OpTypeLowerName[1428:1432]: OpTypeLast,
+	_OpTypeName[1356:1365]:      OpTypeFusedRoPE,
+	_OpTypeLowerName[1356:1365]: OpTypeFusedRoPE,
+	_OpTypeName[1365:1384]:      OpTypeFusedQuantizedDense,
+	_OpTypeLowerName[1365:1384]: OpTypeFusedQuantizedDense,
+	_OpTypeName[1384:1406]:      OpTypeFusedQuantizedDenseVJP,
+	_OpTypeLowerName[1384:1406]: OpTypeFusedQuantizedDenseVJP,
+	_OpTypeName[1406:1421]:      OpTypeQuantizedGather,
+	_OpTypeLowerName[1406:1421]: OpTypeQuantizedGather,
+	_OpTypeName[1421:1428]:      OpTypeNonZero,
+	_OpTypeLowerName[1421:1428]: OpTypeNonZero,
+	_OpTypeName[1428:1437]:      OpTypeFusedTopK,
+	_OpTypeLowerName[1428:1437]: OpTypeFusedTopK,
+	_OpTypeName[1437:1441]:      OpTypeLast,
+	_OpTypeLowerName[1437:1441]: OpTypeLast,
 }
 
 var _OpTypeNames = []string{
@@ -578,12 +581,13 @@ var _OpTypeNames = []string{
 	_OpTypeName[1266:1296],
 	_OpTypeName[1296:1329],
 	_OpTypeName[1329:1356],
-	_OpTypeName[1356:1375],
-	_OpTypeName[1375:1397],
-	_OpTypeName[1397:1412],
-	_OpTypeName[1412:1419],
-	_OpTypeName[1419:1428],
-	_OpTypeName[1428:1432],
+	_OpTypeName[1356:1365],
+	_OpTypeName[1365:1384],
+	_OpTypeName[1384:1406],
+	_OpTypeName[1406:1421],
+	_OpTypeName[1421:1428],
+	_OpTypeName[1428:1437],
+	_OpTypeName[1437:1441],
 }
 
 // OpTypeString retrieves an enum value from the enum constants string name.

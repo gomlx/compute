@@ -115,7 +115,7 @@ Whenever printing an error, use `"%+v"` format so the full stack is printed.
 - Use the locally defined `support/testutil` for test utilities for equality (or InDelta or InRelativeDelta comparisons of buffers, etc.).
 - **Standard Benchmarks**:
   - `support/backendtest` also provides a standard benchmark suite (call `backendtest.RunAllBenchmarks(b *testing.B, backend compute.Backend)` in `support/backendtest/benchmarks.go`).
-  - Includes benchmarks for standard operations (`BenchmarkDotGeneral`, `BenchmarkConvGeneral`, `BenchmarkDense`, `BenchmarkQuantizedDense`, `BenchmarkSoftmax`, `BenchmarkGelu`, `BenchmarkLayerNorm`).
+  - Includes benchmarks for standard operations (`BenchmarkDotGeneral`, `BenchmarkConvGeneral`, `BenchmarkDense`, `BenchmarkQuantizedDense`, `BenchmarkSoftmax`, `BenchmarkGelu`, `BenchmarkLayerNorm`, `BenchmarkRoPE`).
   - **How to run**: `support/backendtest` is backend-agnostic and does not instantiate a backend directly. Run benchmarks via a concrete backend package (e.g. `gobackend`), for example:
     ```bash
     # Run all benchmarks on the Go backend:
@@ -262,7 +262,7 @@ The `compute` backend defines operations across four interfaces in `./ops*.go`:
 | **Activations & Normalization** | `FusedSoftmax`, `FusedActivation`, `FusedActivationVJP`, `FusedLayerNorm`, `FusedLayerNormVJP` |
 | **Selection** | `FusedTopK` |
 | **Dense & Projections** | `FusedDense`, `FusedDenseVJP`, `FusedAttentionQKVProjection` |
-| **Attention** | `FusedScaledDotProductAttention`, `FusedScaledDotProductAttentionVJP` |
+| **Attention & Positional Encoding** | `FusedScaledDotProductAttention`, `FusedScaledDotProductAttentionVJP`, `FusedRoPE` |
 | **Quantized Operations** | `QuantizedGather`, `FusedQuantizedDense`, `FusedQuantizedDenseVJP` |
 
 #### 4. Collective Operations (`CollectiveOps` in [ops_collective.go](./ops_collective.go))
