@@ -1,5 +1,7 @@
 ## v0.1.37 - 2026-12-01
 
+## v0.1.37 - 2026-12-01
+
 - 2026-12-01:
   - Added `OpTypeFusedRoPE` and `FusedOps.FusedRoPE(x, cos, sin, config FusedRoPEConfig)` (`optype.go`, `ops_fused.go`, `shapeinference/rope.go`, `internal/gobackend/fusedops/rope.go`, `support/backendtest/fused_rope.go`, `support/backendtest/benchmarks.go`):
     - Extensible `FusedRoPEConfig` struct (`SeqAxis`, `Interleaved`, `DimStart`, `Inverse`) supporting split-half (Llama/Gemma/Qwen/GPT-NeoX) and interleaved (GPT-J/Whisper) pairings, partial rotary dimensions (`DimStart` + pass-through), inverse rotation (single-kernel VJP), 2D / batched / full-rank broadcast `cos`/`sin` tables, and `Float32` `cos`/`sin` tables with `Float16`/`BFloat16` activations.
