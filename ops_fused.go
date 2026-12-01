@@ -558,6 +558,50 @@ type FusedTopKConfig struct {
 	Smallest bool
 }
 
+// FusedLayerNormConfig configures FusedLayerNorm and FusedLayerNormVJP.
+type FusedLayerNormConfig struct {
+	// Axes specifies the axes over which to normalize (negative indices are allowed, e.g. -1).
+	// If empty, defaults to []int{-1} (the last axis).
+	Axes []int
+
+	// Epsilon is the numerical stability constant added inside sqrt (typically 1e-5 or 1e-6).
+	Epsilon float64
+
+	// RMSNorm disables mean-centering, computing Root Mean Square (RMS) normalization:
+	//
+	//	y = x / sqrt(mean(x^2) + Epsilon) * (gamma + GammaOffset) + beta
+	//
+	// instead of standard LayerNorm:
+	//
+	//	y = (x - mean(x)) / sqrt(var(x) + Epsilon) * (gamma + GammaOffset) + beta
+	RMSNorm bool
+
+	// GammaOffset is an optional constant added to gamma before scaling:
+	//
+	//	scale = gamma + GammaOffset
+	//
+	// Used by architectures with zero-centered scale weights such as Gemma 1/2/3 and Qwen 3.5
+	// (GammaOffset = 1.0), vs standard scale weights (GammaOffset = 0.0, e.g. Llama, Gemma 4).
+	// Ignored when gamma is nil.
+	GammaOffset float64
+
+	// NormalizationDType optionally specifies the floating-point dtype used for internal
+	// reduction/normalization statistics (e.g. Float32 when x is Float16/BFloat16).
+	// When InvalidDType (the zero value), backends default to Float32 for 16-bit floats
+	// (Float16/BFloat16) and x's dtype otherwise.
+	NormalizationDType dtypes.DType
+}
+
+// Clone returns a deep copy of FusedLayerNormConfig (cloning the Axes slice).
+func (c FusedLayerNormConfig) Clone() FusedLayerNormConfig {
+	if c.Axes != nil {
+		axesCopy := make([]int, len(c.Axes))
+		copy(axesCopy, c.Axes)
+		c.Axes = axesCopy
+	}
+	return c
+}
+
 // FusedOps defines optional fused operations. Backends may implement these for
 // better performance; the graph layer falls back to decomposed operations when
 // unavailable.
@@ -592,10 +636,12 @@ type FusedOps interface {
 	// normalizes negative indices before calling).
 	FusedSoftmax(x Value, axis int) (Value, error)
 
-	// FusedLayerNorm applies layer normalization over specified axes.
-	// gamma and beta can be nil if no learned scale/offset.
-	// epsilon: numerical stability constant (typically 1e-5).
-	FusedLayerNorm(x Value, axes []int, epsilon float64, gamma, beta Value) (Value, error)
+	// FusedLayerNorm applies layer normalization or RMS normalization over the axes specified in config.
+	// gamma and beta can be nil if no learned scale/offset is needed.
+	// See FusedLayerNormConfig for options (Axes, Epsilon, RMSNorm, GammaOffset, NormalizationDType).
+	// Backends that do not support a given option combination (e.g. RMSNorm, GammaOffset != 0,
+	// or a specific NormalizationDType) return ErrNotImplemented so callers can fall back cleanly.
+	FusedLayerNorm(x, gamma, beta Value, config FusedLayerNormConfig) (Value, error)
 
 	// FusedLayerNormVJP computes the vector-jacobian product (gradients) of FusedLayerNorm
 	// with respect to its inputs (x, gamma, and beta).
@@ -603,16 +649,15 @@ type FusedOps interface {
 	// Parameters:
 	//   - x: original input tensor to FusedLayerNorm.
 	//   - dOutput: incoming adjoint gradient with respect to the output of FusedLayerNorm (same shape as x).
-	//   - axes: normalization axes passed to the forward FusedLayerNorm call.
-	//   - epsilon: numerical stability constant passed to the forward FusedLayerNorm call.
 	//   - gamma: scale tensor passed to FusedLayerNorm (can be nil if FusedLayerNorm was called without gamma).
 	//   - beta: offset tensor passed to FusedLayerNorm (can be nil if FusedLayerNorm was called without beta).
+	//   - config: configuration passed to the forward FusedLayerNorm call.
 	//
 	// Outputs:
 	//   - dx: gradient with respect to x (same shape as x).
 	//   - dGamma: gradient with respect to gamma (same shape as gamma, or nil if gamma was nil).
 	//   - dBeta: gradient with respect to beta (same shape as beta, or nil if beta was nil).
-	FusedLayerNormVJP(x, dOutput Value, axes []int, epsilon float64, gamma, beta Value) (dx, dGamma, dBeta Value, err error)
+	FusedLayerNormVJP(x, dOutput, gamma, beta Value, config FusedLayerNormConfig) (dx, dGamma, dBeta Value, err error)
 
 	// FusedDense performs fused matmul + optional bias + optional activation.
 	//

@@ -143,7 +143,7 @@ func (f Function) FusedQuantizedDenseVJP(x, weight, bias, y, dOutput compute.Val
 	return nil, nil, f.baseErrFn(compute.OpTypeFusedQuantizedDenseVJP)
 }
 
-func (f Function) FusedLayerNormVJP(x, dOutput compute.Value, axes []int, epsilon float64, gamma, beta compute.Value) (dx, dGamma, dBeta compute.Value, err error) {
+func (f Function) FusedLayerNormVJP(x, dOutput, gamma, beta compute.Value, config compute.FusedLayerNormConfig) (dx, dGamma, dBeta compute.Value, err error) {
 	return nil, nil, nil, f.baseErrFn(compute.OpTypeFusedLayerNormVJP)
 }
 

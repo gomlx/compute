@@ -461,10 +461,12 @@ func (f Function) FusedDense(x compute.Value, weight compute.Value, bias compute
 	return nil, f.baseErrFn(compute.OpTypeFusedDense)
 }
 
-// FusedLayerNorm applies layer normalization over specified axes.
-// gamma and beta can be nil if no learned scale/offset.
-// epsilon: numerical stability constant (typically 1e-5).
-func (f Function) FusedLayerNorm(x compute.Value, axes []int, epsilon float64, gamma compute.Value, beta compute.Value) (compute.Value, error) {
+// FusedLayerNorm applies layer normalization or RMS normalization over the axes specified in config.
+// gamma and beta can be nil if no learned scale/offset is needed.
+// See FusedLayerNormConfig for options (Axes, Epsilon, RMSNorm, GammaOffset, NormalizationDType).
+// Backends that do not support a given option combination (e.g. RMSNorm, GammaOffset != 0,
+// or a specific NormalizationDType) return ErrNotImplemented so callers can fall back cleanly.
+func (f Function) FusedLayerNorm(x compute.Value, gamma compute.Value, beta compute.Value, config compute.FusedLayerNormConfig) (compute.Value, error) {
 	return nil, f.baseErrFn(compute.OpTypeFusedLayerNorm)
 }
 

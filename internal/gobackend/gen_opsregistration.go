@@ -393,20 +393,20 @@ func (f *Function) FusedDenseVJP(x compute.Value, weight compute.Value, bias com
 	return RegisterFusedDenseVJP.Fn(f, x, weight, bias, y, dOutput, options)
 }
 
-func (f *Function) FusedLayerNorm(x compute.Value, axes []int, epsilon float64, gamma compute.Value, beta compute.Value) (compute.Value, error) {
+func (f *Function) FusedLayerNorm(x compute.Value, gamma compute.Value, beta compute.Value, config compute.FusedLayerNormConfig) (compute.Value, error) {
 	if RegisterFusedLayerNorm.Fn == nil {
 		// Operation not registered, fallback to notimplemented.Function, which will return the appropriate error.
-		return f.Function.FusedLayerNorm(x, axes, epsilon, gamma, beta)
+		return f.Function.FusedLayerNorm(x, gamma, beta, config)
 	}
-	return RegisterFusedLayerNorm.Fn(f, x, axes, epsilon, gamma, beta)
+	return RegisterFusedLayerNorm.Fn(f, x, gamma, beta, config)
 }
 
-func (f *Function) FusedLayerNormVJP(x compute.Value, dOutput compute.Value, axes []int, epsilon float64, gamma compute.Value, beta compute.Value) (dx compute.Value, dGamma compute.Value, dBeta compute.Value, err error) {
+func (f *Function) FusedLayerNormVJP(x compute.Value, dOutput compute.Value, gamma compute.Value, beta compute.Value, config compute.FusedLayerNormConfig) (dx compute.Value, dGamma compute.Value, dBeta compute.Value, err error) {
 	if RegisterFusedLayerNormVJP.Fn == nil {
 		// Operation not registered, fallback to notimplemented.Function, which will return the appropriate error.
-		return f.Function.FusedLayerNormVJP(x, dOutput, axes, epsilon, gamma, beta)
+		return f.Function.FusedLayerNormVJP(x, dOutput, gamma, beta, config)
 	}
-	return RegisterFusedLayerNormVJP.Fn(f, x, dOutput, axes, epsilon, gamma, beta)
+	return RegisterFusedLayerNormVJP.Fn(f, x, dOutput, gamma, beta, config)
 }
 
 func (f *Function) FusedQuantizedDense(x compute.Value, weight compute.Value, bias compute.Value, options compute.FusedQuantizedDenseConfig) (compute.Value, error) {
@@ -1163,10 +1163,10 @@ var (
 	RegisterFusedDenseVJP = OpHandlerRegistration[func(f *Function, x compute.Value, weight compute.Value, bias compute.Value, y compute.Value, dOutput compute.Value, options compute.DenseConfig) (dx compute.Value, dWeight compute.Value, dBias compute.Value, err error)]{
 		Method: "FusedDenseVJP",
 	}
-	RegisterFusedLayerNorm = OpHandlerRegistration[func(f *Function, x compute.Value, axes []int, epsilon float64, gamma compute.Value, beta compute.Value) (compute.Value, error)]{
+	RegisterFusedLayerNorm = OpHandlerRegistration[func(f *Function, x compute.Value, gamma compute.Value, beta compute.Value, config compute.FusedLayerNormConfig) (compute.Value, error)]{
 		Method: "FusedLayerNorm",
 	}
-	RegisterFusedLayerNormVJP = OpHandlerRegistration[func(f *Function, x compute.Value, dOutput compute.Value, axes []int, epsilon float64, gamma compute.Value, beta compute.Value) (dx compute.Value, dGamma compute.Value, dBeta compute.Value, err error)]{
+	RegisterFusedLayerNormVJP = OpHandlerRegistration[func(f *Function, x compute.Value, dOutput compute.Value, gamma compute.Value, beta compute.Value, config compute.FusedLayerNormConfig) (dx compute.Value, dGamma compute.Value, dBeta compute.Value, err error)]{
 		Method: "FusedLayerNormVJP",
 	}
 	RegisterFusedQuantizedDense = OpHandlerRegistration[func(f *Function, x compute.Value, weight compute.Value, bias compute.Value, options compute.FusedQuantizedDenseConfig) (compute.Value, error)]{
