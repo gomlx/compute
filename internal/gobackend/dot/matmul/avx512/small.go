@@ -32,9 +32,11 @@ func avx512SmallFloat32Parallel( //alt:f32
 	//alt:f64 output []float64) {
 
 	// Split work by batch items.
-	// For small matrices, we only parallelize along the batch dimension if it's large enough.
+	// For small matrices, parallelize along the batch dimension once either compute FLOPs
+	// or streamed operand memory traffic (important for M=1 batched GEMV) justifies workers.
 	flopsPerMatrix := max(1, lhsCrossSize*rhsCrossSize*contractingSize)
-	matricesPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+flopsPerMatrix-1)/flopsPerMatrix)
+	workPerMatrix := max(flopsPerMatrix, 4*(lhsCrossSize*contractingSize+rhsCrossSize*contractingSize))
+	matricesPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+workPerMatrix-1)/workPerMatrix)
 
 	if backend.Scheduler == nil || !backend.Scheduler.IsEnabled() || batchSize <= matricesPerWorker {
 		if layout == dot.LayoutNonTransposed {

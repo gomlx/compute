@@ -152,6 +152,21 @@ func init() {
 	// Manually register float16 x bfloat16 conversion functions.
 	ConvertDTypePairMap.Register(dtypes.Float16, dtypes.BFloat16, gobackend.PriorityTyped, execConvertDTypeFloat16ToBFloat16)
 	ConvertDTypePairMap.Register(dtypes.BFloat16, dtypes.Float16, gobackend.PriorityTyped, execConvertDTypeBFloat16ToFloat16)
+
+	// Route Float16/BFloat16 <-> Float32 through ActiveHalfSliceConverters so AVX-512, AVX2,
+	// and NEON vectorized slice converters are used on all architectures.
+	ConvertDTypePairMap.Register(dtypes.Float16, dtypes.Float32, gobackend.PriorityTyped, func(operand, output *gobackend.Buffer) {
+		gobackend.ActiveHalfSliceConverters().Float16ToFloat32(output.Flat.([]float32), operand.Flat.([]float16.Float16))
+	})
+	ConvertDTypePairMap.Register(dtypes.Float32, dtypes.Float16, gobackend.PriorityTyped, func(operand, output *gobackend.Buffer) {
+		gobackend.ActiveHalfSliceConverters().Float32ToFloat16(output.Flat.([]float16.Float16), operand.Flat.([]float32))
+	})
+	ConvertDTypePairMap.Register(dtypes.BFloat16, dtypes.Float32, gobackend.PriorityTyped, func(operand, output *gobackend.Buffer) {
+		gobackend.ActiveHalfSliceConverters().BFloat16ToFloat32(output.Flat.([]float32), operand.Flat.([]bfloat16.BFloat16))
+	})
+	ConvertDTypePairMap.Register(dtypes.Float32, dtypes.BFloat16, gobackend.PriorityTyped, func(operand, output *gobackend.Buffer) {
+		gobackend.ActiveHalfSliceConverters().Float32ToBFloat16(output.Flat.([]bfloat16.BFloat16), operand.Flat.([]float32))
+	})
 }
 
 func execConvertDTypeGeneric[FromT gobackend.PODNumericConstraints, ToT gobackend.PODNumericConstraints](operand, output *gobackend.Buffer) {

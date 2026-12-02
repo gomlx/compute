@@ -180,53 +180,7 @@ func padWithConcreteConfig(backend *gobackend.Backend, operand, fillValue *gobac
 		return nil, err
 	}
 
-	output, err := backend.GetBuffer(outShape)
-	if err != nil {
-		return nil, err
-	}
-	if backend.NoOps {
-		return output, nil
-	}
-
-	operandBytes, err := operand.MutableBytes()
-	if err != nil {
-		return nil, err
-	}
-	outputBytes, err := output.MutableBytes()
-	if err != nil {
-		return nil, err
-	}
-	fillValueBytes, err := fillValue.MutableBytes()
-	if err != nil {
-		return nil, err
-	}
-
-	// Fill output buffer
-	// Check if fillValue is all zeroes
-	isZero := true
-	for _, b := range fillValueBytes {
-		if b != 0 {
-			isZero = false
-			break
-		}
-	}
-
-	if isZero {
-		// Fast path: just zero the output buffer
-		output.Zeros()
-	} else if len(outputBytes) > 0 {
-		// Fill output buffer with the repeated fill value
-		copy(outputBytes, fillValueBytes)
-		for i := len(fillValueBytes); i < len(outputBytes); i *= 2 {
-			copy(outputBytes[i:], outputBytes[:i])
-		}
-	}
-
-	if len(outputBytes) == 0 || len(operandBytes) == 0 {
-		return output, nil // Nothing to copy
-	}
-
-	// Merge consecutive untouched axes
+	// Merge consecutive untouched axes first so we can detect no-op padding and fast contiguous paths.
 	type mergedAxis struct {
 		operandDim int
 		outputDim  int
@@ -241,7 +195,6 @@ func padWithConcreteConfig(backend *gobackend.Backend, operand, fillValue *gobac
 	rank := operand.RawShape.Rank()
 	for i := 0; i < rank; {
 		if i >= len(axesConfig) || isUntouched(axesConfig[i]) {
-			// Find how many consecutive untouched axes there are
 			operandDim := operand.RawShape.Dimensions[i]
 			j := i + 1
 			for j < rank && (j >= len(axesConfig) || isUntouched(axesConfig[j])) {
@@ -275,6 +228,105 @@ func padWithConcreteConfig(backend *gobackend.Backend, operand, fillValue *gobac
 		virtualElementSize *= mergedAxes[numMerged-1].operandDim
 		mergedAxes = mergedAxes[:numMerged-1]
 		numMerged--
+	}
+
+	// Fast path: all axes untouched (zero padding everywhere) -> zero-copy view.
+	if numMerged == 0 && !backend.NoOps && operand.RawShape.EqualDimensions(outShape) {
+		return operand.NewView(outShape), nil
+	}
+
+	output, err := backend.GetBuffer(outShape)
+	if err != nil {
+		return nil, err
+	}
+	if backend.NoOps {
+		return output, nil
+	}
+
+	operandBytes, err := operand.MutableBytes()
+	if err != nil {
+		return nil, err
+	}
+	outputBytes, err := output.MutableBytes()
+	if err != nil {
+		return nil, err
+	}
+	fillValueBytes, err := fillValue.MutableBytes()
+	if err != nil {
+		return nil, err
+	}
+
+	// Check if fillValue is all zeroes.
+	isZero := true
+	for _, b := range fillValueBytes {
+		if b != 0 {
+			isZero = false
+			break
+		}
+	}
+
+	// Fast path for zero-fill padding on a single interior-free axis (with optional outer untouched axis):
+	// avoids clearing bytes that will immediately be overwritten by operand, and parallelizes across outer slices.
+	if isZero && len(outputBytes) > 0 && len(operandBytes) > 0 &&
+		((numMerged == 1 && mergedAxes[0].config.Interior == 0) ||
+			(numMerged == 2 && isUntouched(mergedAxes[0].config) && mergedAxes[1].config.Interior == 0)) {
+		outerDim := 1
+		padAxis := mergedAxes[0]
+		if numMerged == 2 {
+			outerDim = mergedAxes[0].operandDim
+			padAxis = mergedAxes[1]
+		}
+		startI := max(0, -padAxis.config.Start)
+		endI := min(padAxis.operandDim, padAxis.outputDim-padAxis.config.Start)
+		outRowBytes := padAxis.outputDim * virtualElementSize
+		opRowBytes := padAxis.operandDim * virtualElementSize
+		if startI >= endI {
+			clear(outputBytes)
+			return output, nil
+		}
+		copyStartOut := (padAxis.config.Start + startI) * virtualElementSize
+		copyStartOp := startI * virtualElementSize
+		copyBytes := (endI - startI) * virtualElementSize
+		copyEndOut := copyStartOut + copyBytes
+
+		runOuter := func(oStart, oEnd int) {
+			for o := oStart; o < oEnd; o++ {
+				outBase := o * outRowBytes
+				opBase := o * opRowBytes
+				if copyStartOut > 0 {
+					clear(outputBytes[outBase : outBase+copyStartOut])
+				}
+				copy(outputBytes[outBase+copyStartOut:outBase+copyEndOut],
+					operandBytes[opBase+copyStartOp:opBase+copyStartOp+copyBytes])
+				if copyEndOut < outRowBytes {
+					clear(outputBytes[outBase+copyEndOut : outBase+outRowBytes])
+				}
+			}
+		}
+		const minPadParallelBytes = 256 * 1024
+		if outerDim > 1 && len(outputBytes) >= minPadParallelBytes &&
+			backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			minOuter := max(1, (128*1024)/max(1, outRowBytes))
+			backend.Scheduler.ParallelizeChunks(outerDim, minOuter, runOuter)
+		} else {
+			runOuter(0, outerDim)
+		}
+		return output, nil
+	}
+
+	if isZero {
+		// Fast path: clear raw bytes directly (uses runtime SIMD memclr).
+		clear(outputBytes)
+	} else if len(outputBytes) > 0 {
+		// Fill output buffer with the repeated fill value
+		copy(outputBytes, fillValueBytes)
+		for i := len(fillValueBytes); i < len(outputBytes); i *= 2 {
+			copy(outputBytes[i:], outputBytes[:i])
+		}
+	}
+
+	if len(outputBytes) == 0 || len(operandBytes) == 0 {
+		return output, nil // Nothing to copy
 	}
 
 	// Compute strides for operand and output

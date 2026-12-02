@@ -179,6 +179,11 @@ func execSlice(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobac
 			return nil, errors.Wrap(err, "resolving runtime Slice output shape")
 		}
 	}
+	if !backend.NoOps && outputShape.Size() > 0 && !outputShape.DType.IsPacked() {
+		if baseOffset, ok := sliceContiguousOffset(operand.RawShape.Dimensions, outputShape.Dimensions, runtimeParams); ok {
+			return operand.NewSubView(outputShape, baseOffset), nil
+		}
+	}
 	output, err := backend.GetBuffer(outputShape)
 	if err != nil {
 		return nil, err
@@ -191,6 +196,32 @@ func execSlice(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobac
 		return nil, err
 	}
 	return output, nil
+}
+
+// sliceContiguousOffset reports whether slicing operandDims with params produces a single
+// contiguous element range in row-major order, and if so returns its starting element offset.
+func sliceContiguousOffset(operandDims, outputDims []int, params *sliceNode) (int, bool) {
+	rank := len(operandDims)
+	if rank == 0 {
+		return 0, true
+	}
+	baseOffset := 0
+	stride := 1
+	seenPartial := false
+	for axis := rank - 1; axis >= 0; axis-- {
+		outDim := outputDims[axis]
+		if outDim > 1 {
+			if params.strides[axis] != 1 || seenPartial {
+				return 0, false
+			}
+		}
+		baseOffset += params.starts[axis] * stride
+		if params.starts[axis] != 0 || outDim != operandDims[axis] || params.strides[axis] != 1 {
+			seenPartial = true
+		}
+		stride *= operandDims[axis]
+	}
+	return baseOffset, true
 }
 
 //gobackend:dtypemap execSliceGeneric ints,uints,floats,half,bool

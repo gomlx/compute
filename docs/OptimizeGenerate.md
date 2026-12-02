@@ -513,6 +513,77 @@ To guarantee ~100% deterministic 2 MiB Transparent Huge Page backing for pre-pac
 - **~100% Huge Page Promotion + Higher Speed**: `AnonHugePages` rose from `3.37 GiB` → **`4.89–4.93 GiB`**, driving warm prefill to **`597.71 tok/s`** (**`+24.0%` faster than Ollama**, peaking at **`891.0 tok/s`** on Ex #10) and warm decode to **`11.72 tok/s`** avg (peaking at **`11.93 tok/s`**, within **`1.2%`** of Ollama while using **`27%` fewer CPU cores**).
 - **Safe Default**: Enabled by default (`UseConstantArena = true`, `ConstantArenaGCThresholdBytes = 64 MiB`), with full `Builder`/`Executable` reference-counted `munmap` cleanup verified under `-race` on both Zen 5 (`linux/amd64`) and Apple M6 (`darwin/arm64`).
 
+---
+
+## 12. Round 2 — Graph-Level Attention / KVCache / RoPE / Linear-Attention & General `gobackend` Hot Paths
+
+In Round 2 we expanded profiling beyond Gemma 4 E2B (`kv_heads=1`) to multi-KV-head GQA and hybrid linear-attention models (**Gemma 4 E4B** with `kv_heads=2`, 42 layers, and **Qwen3.5-4B** with 24 Gated DeltaNet `linear_attn` + 8 gated GQA `kv_heads=4` layers), using both `go-huggingface/examples/dolly/browse` and `go-huggingface/modeltests`.
+
+### Root Causes Identified by Profiling
+1. **Disabled Zero-Copy `WithSeqLens` Decode on HuggingFace Models**: `kvcache.NewKVCache()` defaulted `SinkPositions: 4`, while `transformer.buildCachedAttention` required `SinkPositions == 0` for `WithSeqLens` decode. Because `go-huggingface` left `SinkPositions` at `4`, all HF models emitted dense `(Bool)[1, 1, 1, cacheLen]` attention masks every decode step instead of zero-copy `WithSeqLens` decode.
+2. **Full-Cache `Transpose` on GQA Models (`BHSD` vs `BSHD`)**: `KVCache` stored keys/values in `BHSD` (`[B, kvHeads, cacheLen, headDim]`) while `MultiHeadAttention` projected and consumed `BSHD`, forcing full-cache `TransposeAllDims(0, 2, 1, 3)` on every decode step (`5.7 ms/tok` on Qwen3.5-4B, `4.2 ms/tok` on Gemma 4 E4B) plus `40` no-op `Slice([1, 2, 1, 256])` ops on Gemma 4 E4B.
+3. **Redundant Per-Layer Graph Work**:
+   - RoPE recomputed `inv_freq` (`Iota`/`Pow`/`Reciprocal`/`Pad`) and `Cos`/`Sin` independently in every layer (`35` pairs = `17.3 ms` on Gemma 4 E2B prefill, `8` pairs on Qwen3.5-4B) and rotated `k` even on KV-shared layers whose `k` was discarded.
+   - Per-Layer Embeddings (PLE) sliced `[B, S, L, D]` along axis 2 (`35` non-contiguous strided `Slice` ops = `3.7 ms` on Gemma 4 E2B prefill).
+   - `CausalDepthwiseConv1D` (Qwen3.5 Gated DeltaNet) materialized `K=4` shifted taps via `Gather` + `ConvertDType` + `Mul` + `Add` (~`236 MB/layer` = `5.66 GB` RAM traffic across 24 layers, `~164 ms` of op time in prefill).
+4. **Backend Hot Paths Exposed Across Models**:
+   - `ConvertDType` `BF16/F16 <-> F32` only registered `ActiveHalfSliceConverters()` on `arm64`, leaving `amd64` on scalar Go loops (`162.8 ms` on Qwen3.5-4B prefill, `2.0 ms/tok` on decode).
+   - Contiguous `Slice` and 2D row `Gather` allocated and copied buffers instead of returning zero-copy sub-views (`48.1 ms` `Gather` on Qwen3.5-4B prefill, `3.7 ms` `Slice` on Gemma 4 E2B prefill).
+   - `Pad` / `DynamicPad` zeroed the entire output buffer via scalar `fillBufferGeneric` before overwriting 90%+ of it single-threaded (`71.3 ms` on Qwen3.5-4B prefill).
+   - Pure-constant subgraphs outside `DotGeneral`/`FusedDense` weights (e.g., `ConvertDType(Transpose(conv1d_weight))`, `Exp(A_log)`) re-executed on every decode step (`1.9 ms/tok` on Qwen3.5-4B).
+   - `DotGeneral` batched `M=1` small matmuls (`[1, 32, 128] × [1, 32, 128, 128]` in DeltaNet) sized workers purely by FLOPs, starving memory-bound GEMV to 5 of 16 cores (`5.4 ms/tok`).
+   - `FusedScaledDotProductAttention` decoded with `numKVHeads` tasks (`1–4` cores out of 16), converted full pre-allocated KV capacity on `BSHD` half-precision prefill, and dispatched causal Q-blocks in ascending order (tail imbalance).
+   - `FusedRoPE` ran scalar loops and per-row axis-modulo indexing (`5.4 ms` on Gemma 4 E2B prefill).
+
+### Changes Implemented
+
+#### A. GoMLX & HuggingFace Graph / KVCache Optimizations
+1. **Native `LayoutBSHD` KVCache & Zero-Copy `WithSeqLens` Decode** ([`kvcache.go`](file:///home/janpf/Projects/gomlx/gomlx/ml/layers/attention/kvcache/kvcache.go), [`transformer.go`](file:///home/janpf/Projects/gomlx/gomlx/ml/zoo/transformer/transformer.go), [`go-huggingface/models/transformer/model.go`](file:///home/janpf/Projects/gomlx/go-huggingface/models/transformer/model.go)):
+   - Added `Layout attention.AxesLayout` + `WithLayout(...)` to `kvcache.KVCache` (keeping `LayoutBHSD` default in `kvcache.NewKVCache()` for backwards compatibility, and defaulting `transformer.Model` and `go-huggingface` to `LayoutBSHD` + `WithSinkPositions(0)`).
+   - Skipped full-cache `TransposeAllDims` on both cache update and read when `Layout == LayoutBSHD`, skipped no-op `Slice` when `updateSeqLen == 1`, added zero-alloc fast path in `PadTensors`, and added O(1) exact-match fast path in `GetLayerType`.
+2. **Shared Precomputed RoPE, PLE Axis-0 Hoist, and `ConvGeneral` Depthwise Conv1D** ([`rope.go`](file:///home/janpf/Projects/gomlx/gomlx/ml/layers/attention/pos/rope.go), [`transformer.go`](file:///home/janpf/Projects/gomlx/gomlx/ml/zoo/transformer/transformer.go), [`gated_deltanet.go`](file:///home/janpf/Projects/gomlx/gomlx/ml/zoo/transformer/gated_deltanet.go), [`linear/ops.go`](file:///home/janpf/Projects/gomlx/gomlx/ml/layers/attention/linear/ops.go)):
+   - Precomputed RoPE `inv_freq` in Go (`math.Pow`) and added `(*RoPE).Precompute(...) *RoPEWithCosSin`; `AllLayers` caches `(posIndices, cos, sin)` per unique `(headDim, ropeConfig)` across all layers (`35 → 2` `Cos`/`Sin` calls on Gemma 4, `8 → 1` on Qwen3.5) and skips unused `k` rotation on KV-shared layers.
+   - Transposed `perLayerInputs` `[B, S, L, D] → [L, B, S, D]` once when `seqLen != 1` so per-layer PLE slices are contiguous axis-0 views.
+   - Replaced the `K`-tap `Gather`/`Mul`/`Add` loop in `CausalDepthwiseConv1D` (`seqDim != 1`) with a single `Convolve(...).ChannelsAxis(images.ChannelsLast).ChannelGroupCount(convDim)` op (preserving symbolic `seqSpec` via `DynamicReshape`).
+
+#### B. `gobackend` Hot-Path & Kernel Optimizations
+3. **Vectorized Half-Precision `ConvertDType` on All Architectures** ([`ops/convertdtype.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/ops/convertdtype.go)):
+   - Registered `ActiveHalfSliceConverters()` (`Float16/BFloat16 <-> Float32`) at `PriorityTyped` across all architectures (AVX-512, AVX2, NEON), cutting Qwen3.5-4B `ConvertDType` by `2.7×` in prefill (`162.8 → 59.6 ms`) and `4.3×` in decode (`2.0 ms → 464 µs`).
+4. **Zero-Copy Contiguous `NewSubView` for `Slice` and 2D Row `Gather`** ([`buffers.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/buffers.go), [`ops/slice.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/ops/slice.go), [`ops/gather.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/ops/gather.go)):
+   - Added `Buffer.NewSubView(targetShape, elemOffset)` and fixed `NewView` chaining over sub-views to preserve the parent sub-slice offset.
+   - Enabled zero-copy sub-views for contiguous `Slice` (`3.7 ms → 95 µs`, `39×` on Gemma 4 E2B PLE) and contiguous 2D row `Gather` (`48.1 → 0.62 ms`, `78×` on Qwen3.5-4B prefill).
+5. **Fast Zero-Fill & Parallel `Pad` / `DynamicPad`** ([`ops/pad.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/ops/pad.go)):
+   - Replaced scalar `output.Zeros()` with `clear(outputBytes)` (SIMD `memclr`), returned zero-copy `NewView` on no-op padding, and added a parallel single-pass copy path for interior-free zero-padding that only clears the padded margins — cutting Qwen3.5-4B `DynamicPad` from `71.3 → 28.0 ms` (`2.55×`).
+6. **SIMD 1D Depthwise `ConvGeneral` Fast Path** ([`ops/convgeneral_depthwise.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/ops/convgeneral_depthwise.go), [`ops/convgeneral_depthwise_simd.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/ops/convgeneral_depthwise_simd.go)):
+   - Added parallel portable Go SIMD 1D channels-last depthwise conv (`channelGroupCount == C`, specialized unrolled `K == 4` + general `K`), cutting Qwen3.5-4B `CausalDepthwiseConv1D` from `~164 ms` of op time to **`8.8 ms`** (`18.6×` faster, `10×` less DRAM traffic).
+7. **General Folded-Constant Subgraph Caching** ([`folded_constants.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/folded_constants.go), [`executable.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/executable.go), [`exec.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/exec.go)):
+   - Lazily caches frontier outputs of pure-constant non-trivial subgraphs (up to `4 MiB`/frontier, `64 MiB`/executable) on first execution and skips interior nodes on subsequent runs, with atomic CAS concurrency safety and `FunctionExecutable.Finalize()` cleanup in `Executable.Finalize()`. Eliminates Qwen3.5's `1.9 ms/tok` repeated `conv1d_weight`/`A_log`/`dt_bias`/`norm_weight` transforms.
+8. **Memory-Aware Worker Sizing for Batched Small MatMul** ([`avx512/small.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/dot/matmul/avx512/small.go), [`avx2/small.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/dot/matmul/avx2/small.go), [`neon/small.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/dot/matmul/neon/small.go)):
+   - Accounted for streamed operand memory (`workPerMatrix = max(flopsPerMatrix, 4*(M*K + N*K))`) when sizing `matricesPerWorker`, scaling Qwen3.5 DeltaNet `DotGeneral([1, 32, 128], [1, 32, 128, 128])` from 5 → 16 workers (`5.4 → 4.0 ms/tok`).
+9. **Portable SIMD `FusedRoPE` + Fast `ropeCosIndexer`** ([`fusedops/rope.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/fusedops/rope.go), [`fusedops/rope_simd.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/fusedops/rope_simd.go)):
+   - Added constant/single-axis `ropeCosIndexer`, portable SIMD split-half float32 rotation, and stack-buffered `ActiveHalfSliceConverters()` conversion for `BF16`/`F16` (`5.4 → 4.0 ms` on Gemma 4 E2B prefill).
+10. **SDPA Prefill LPT Scheduling, Active-Prefix Half Conversion, 4-Head GQA Decode & Split-KV FlashDecoding** ([`fusedops/sdpa.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/fusedops/sdpa.go), [`fusedops/sdpa_decode_split.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/fusedops/sdpa_decode_split.go), [`fusedops/sdpa_decode_split_simd.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/fusedops/sdpa_decode_split_simd.go), [`avx512/sdpa.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/fusedops/avx512/sdpa.go), [`avx2/sdpa.go`](file:///home/janpf/Projects/gomlx/compute/internal/gobackend/fusedops/avx2/sdpa.go)):
+    - Dispatched causal prefill Q-blocks in reverse (LPT) order and converted only the active `keyValueSeqLen[0]` prefix on `BSHD` / single-KV-head half-precision prefill (`18.8 → 15.6 ms` on Gemma 4 E2B prefill).
+    - Added 4-head GQA microkernel batching in AVX-512/AVX2 decode (`4×` fewer K/V loads) and Split-KV FlashDecoding for `seqLen == 1` `WithSeqLens` decode when `kvLimit >= 128` and `numKVHeads < parallelism` (cutting Gemma 4 E4B decode SDPA at 356 tokens by `26%`, `5.3 → 3.9 ms/tok`, and scaling to all 16 cores at long contexts).
+
+### Before / After Benchmark Results (`linux/amd64`, Ryzen 9 9950X3D, `par=16`, `GOEXPERIMENT=simd`, `GOMLX_BACKEND=go`)
+
+| Model & Benchmark | Metric | Round 2 Baseline | **Round 2 After** | Improvement |
+| :--- | :--- | ---: | ---: | :--- |
+| **Gemma 4 E2B** (Ex #5, 356 tok) | Prefill Non-Dense Ops (#5+#6 avg) | 81.1 ms | **58.3 ms** | **-28.1%** (`Cos`/`Sin` `4.7×`, `Slice` `39×`, `SDPA` `-17%`) |
+| **Gemma 4 E2B** (Ex #5, 356 tok) | Decode Throughput / MaxRSS | 11.12 tok/s (`11.6 GiB`) | **11.36 tok/s (`11.0 GiB`)** | **+2.2%**, `-0.6 GiB` RSS |
+| **Gemma 4 E2B** (9 warm ex #2–#10 vs Ollama) | Prefill / Decode | 556.82 / 10.94 tok/s | **560.98 / 10.97 tok/s** | **+13.7% faster prefill than Ollama (`493.37 tok/s`)**, 9/10 exact matches |
+| **Gemma 4 E4B** (Ex #5, 356 tok) | Prefill Throughput | 425.42 tok/s | **433.36 tok/s** | **+1.9%** |
+| **Gemma 4 E4B** (Ex #5, 356 tok) | Decode Throughput | 5.43 tok/s | **5.69 tok/s** | **+4.8%** (`Transpose` `4.2 → 0 ms`, `FusedDense` now **98.0%** of decode ops) |
+| **Qwen3.5-4B** (Ex #5, 360 tok) | Prefill Throughput / Op Sum (#5+#6) | 289.16 tok/s (`1.45 s`) | **311.59 tok/s (`1.20 s`)** | **+7.8%** (`Conv1D` `18.6×`, `Gather` `78×`, `ConvertDType` `2.7×`, `DynamicPad` `2.55×`) |
+| **Qwen3.5-4B** (Ex #5, 360 tok) | Decode Throughput | 5.71 tok/s | **6.00 tok/s** | **+5.1%** (`Transpose` `6.7 → 0 ms`, `ConvertDType` `4.3×`, `DotGeneral` `-26%`, `FusedDense` now **92.9%** of decode ops) |
+
+### Verification
+- **`compute`**: `GOEXPERIMENT=simd go test -race -count=1` passed across `internal/gobackend`, `fusedops/...`, `ops/...`, `dot/matmul/...`; full `./gobackend` compliance suite passed with and without `GOEXPERIMENT=simd`; `GOOS=darwin GOARCH=arm64` cross-compiled cleanly (both SIMD and non-SIMD).
+- **`gomlx`**: `GOEXPERIMENT=simd GOMLX_BACKEND=go go test -p 1 ./ml/layers/attention/... ./ml/zoo/transformer/...` passed (including new `TestKVCacheBSHD`).
+- **`go-huggingface`**: `./models/...` unit tests and `./modeltests -modeltests -tag=generate -warmup=1 -cached_only` passed with full parity (`gemma4-e4b`: `271/274` exact top-1 tokens, `cos >= 0.99988`; `qwen3.5-4b`: `287/288` exact top-1 tokens).
+
+
 
 
 

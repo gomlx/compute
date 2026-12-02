@@ -862,6 +862,7 @@ func computeSDPALayout(backend *gobackend.Backend, query, key *gobackend.Buffer,
 func runSDPATasks[W any](
 	backend *gobackend.Backend,
 	info sdpaLayoutInfo,
+	reverseQBlocks bool,
 	initWorker func() W,
 	cleanupWorker func(W),
 	runTask func(worker W, batchIdx, kvHeadIdx, qStart, qEnd int),
@@ -917,6 +918,11 @@ func runSDPATasks[W any](
 				}
 				headTaskIdx := taskIdx / info.numQBlocks
 				qBlockIdx := taskIdx % info.numQBlocks
+				if reverseQBlocks {
+					// Longest-Processing-Time-First for causal attention: dispatch the heaviest
+					// (largest qIdx) query blocks first to minimize parallel tail imbalance.
+					qBlockIdx = info.numQBlocks - 1 - qBlockIdx
+				}
 				batchIdx := headTaskIdx / info.numKVHeads
 				kvHeadIdx := headTaskIdx % info.numKVHeads
 				qStart := qBlockIdx * info.qBlockSize
@@ -1020,6 +1026,11 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 	}
 
 	info := computeSDPALayout(backend, query, key, data, query.RawShape.DType == dtypes.Float32)
+	if query.RawShape.DType == dtypes.Float32 {
+		if trySDPADecodeSplitFloat32(backend, query, key, value, mask, bias, output, data, info, querySeqLen, keyValueSeqLen) {
+			return
+		}
+	}
 	scale := T(data.scale)
 	causal := data.causal
 	archFn := gobackend.GetSDPAArchDispatcher()
@@ -1033,6 +1044,7 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 	runSDPATasks(
 		backend,
 		info,
+		causal && info.numQBlocks > 1,
 		func() genericWorker {
 			if backend != nil {
 				if scoreBuf, err := backend.GetBuffer(scratchShape); err == nil && scoreBuf != nil {
@@ -1223,6 +1235,11 @@ func sdpaMultiHeadHalf[T any](
 	fromF32 func([]T, []float32),
 ) error {
 	info := computeSDPALayout(backend, query, key, data, true)
+	if handled, err := trySDPADecodeSplitHalf(backend, query, key, value, mask, bias, output, data, info, querySeqLen, keyValueSeqLen, toF32, fromF32); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
 	localQOut := !data.causal || info.numQBlocks == 1
 	// Keep K/V conversion inside each worker's L1/L2 scratch when a single Q-block
 	// covers the head, or when each KV head fits comfortably in L1/L2 (<= 128 KB F32)
@@ -1264,9 +1281,30 @@ func sdpaMultiHeadHalf[T any](
 		}
 		defer backend.PutBuffer(vF32)
 
+		kDst := kF32.Flat.([]float32)
+		kSrc := key.Flat.([]T)
+		vDst := vF32.Flat.([]float32)
+		vSrc := value.Flat.([]T)
+		// When batchSize == 1 and keyValueSeqLen limits the active KV prefix on a contiguous
+		// sequence layout (BSHD or BHSD with numKVHeads == 1), convert only the active prefix
+		// instead of the full pre-allocated KV cache capacity.
+		if info.batchSize == 1 && len(keyValueSeqLen) > 0 &&
+			(data.axesLayout == compute.AttentionAxesLayoutBSHD || info.numKVHeads == 1) {
+			activeKV := max(0, min(int(keyValueSeqLen[0]), info.kvLen))
+			if data.causal && info.seqLen < activeKV {
+				activeKV = info.seqLen
+			}
+			activeElems := activeKV * info.kvSeqStride
+			if activeElems < len(kSrc) {
+				kDst = kDst[:activeElems]
+				kSrc = kSrc[:activeElems]
+				vDst = vDst[:activeElems]
+				vSrc = vSrc[:activeElems]
+			}
+		}
 		pairs = append(pairs,
-			sdpaHalfToF32Pair[T]{dst: kF32.Flat.([]float32), src: key.Flat.([]T)},
-			sdpaHalfToF32Pair[T]{dst: vF32.Flat.([]float32), src: value.Flat.([]T)},
+			sdpaHalfToF32Pair[T]{dst: kDst, src: kSrc},
+			sdpaHalfToF32Pair[T]{dst: vDst, src: vSrc},
 		)
 	}
 
@@ -1355,6 +1393,7 @@ func sdpaMultiHeadHalf[T any](
 	runSDPATasks(
 		backend,
 		info,
+		causal && info.numQBlocks > 1,
 		func() halfWorker {
 			var buf *gobackend.Buffer
 			var flat []float32

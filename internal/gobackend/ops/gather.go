@@ -144,6 +144,11 @@ func execGather(backend *gobackend.Backend, node *gobackend.Node, inputs []*goba
 			return nil, errors.Wrapf(err, "runtime gather shapes: operand=%s indices=%s params=%+v", operand.RawShape, startIndices.RawShape, gatherParams)
 		}
 	}
+	if !backend.NoOps && outputShape.Size() > 0 && !outputShape.DType.IsPacked() {
+		if baseOffset, ok := gatherContiguousRowOffset(operand.RawShape, startIndices, outputShape, gatherParams); ok {
+			return operand.NewSubView(outputShape, baseOffset), nil
+		}
+	}
 	output, err := backend.GetBuffer(outputShape)
 	if err != nil {
 		return nil, err
@@ -241,6 +246,55 @@ func execGather(backend *gobackend.Backend, node *gobackend.Node, inputs []*goba
 		operandShape.Dimensions,
 	)
 	return output, nil
+}
+
+// gatherContiguousRowOffset detects 2D row-gather ops whose runtime startIndices form a
+// contiguous in-bounds ascending run [start, start+1, ..., start+N-1] along axis 0 (e.g.
+// shifted conv1d taps or last-token Gather), returning the starting element offset for a
+// zero-copy sub-view.
+func gatherContiguousRowOffset(operandShape shapes.Shape, startIndices *gobackend.Buffer, outputShape shapes.Shape, params *gatherNode) (int, bool) {
+	if operandShape.Rank() != 2 ||
+		len(params.startIndexMap) != 1 || params.startIndexMap[0] != 0 ||
+		len(params.collapsedSlicesAxes) != 1 || params.collapsedSlicesAxes[0] != 0 ||
+		len(params.offsetOutputAxes) != 1 || params.offsetOutputAxes[0] != outputShape.Rank()-1 ||
+		len(params.sliceSizes) != 2 || params.sliceSizes[0] != 1 {
+		return 0, false
+	}
+	rowLen := operandShape.Dimensions[1]
+	if params.sliceSizes[1] != rowLen && params.sliceSizes[1] != shapes.DynamicDim {
+		return 0, false
+	}
+	numRows := operandShape.Dimensions[0]
+	idxCount := startIndices.RawShape.Size()
+	if idxCount <= 0 || outputShape.Size() != idxCount*rowLen {
+		return 0, false
+	}
+	switch idxFlat := startIndices.Flat.(type) {
+	case []int32:
+		first := int(idxFlat[0])
+		if first < 0 || first+idxCount > numRows {
+			return 0, false
+		}
+		for i := 1; i < idxCount; i++ {
+			if int(idxFlat[i]) != first+i {
+				return 0, false
+			}
+		}
+		return first * rowLen, true
+	case []int64:
+		first := int(idxFlat[0])
+		if first < 0 || first+idxCount > numRows {
+			return 0, false
+		}
+		for i := 1; i < idxCount; i++ {
+			if int(idxFlat[i]) != first+i {
+				return 0, false
+			}
+		}
+		return first * rowLen, true
+	default:
+		return 0, false
+	}
 }
 
 const gatherMinParallelBytes = 65536
