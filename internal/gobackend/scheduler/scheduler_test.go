@@ -3,6 +3,7 @@
 package scheduler
 
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -370,5 +371,192 @@ func TestScheduler_WholeChipGate(t *testing.T) {
 	}
 	if sched.IsWholeChipHeld() {
 		t.Fatalf("expected IsWholeChipHeld() == false after all callers released gate")
+	}
+}
+
+func TestScheduler_SpinTightWaves(t *testing.T) {
+	s := New().WithSpinPool(true)
+	s.SetMaxParallelism(8)
+	defer s.Close()
+
+	exit := s.EnterExecution()
+	defer exit()
+
+	const numWaves = 200
+	const itemsPerWave = 64
+	counts := make([]atomic.Int32, itemsPerWave)
+
+	for wave := range numWaves {
+		for i := range counts {
+			counts[i].Store(0)
+		}
+		var next atomic.Int32
+		s.SaturateUpTo(8, func() {
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= itemsPerWave {
+					return
+				}
+				counts[idx].Add(1)
+			}
+		})
+		for i := range counts {
+			if got := counts[i].Load(); got != 1 {
+				t.Fatalf("wave %d item %d: executed %d times, want 1", wave, i, got)
+			}
+		}
+	}
+}
+
+func TestScheduler_SpinParkAndWake(t *testing.T) {
+	// Exercise Phase 3 parking (numActiveCalls == 0 -> shouldSpin == false) followed by cold
+	// wakeups to verify Dekker ordering prevents missed wakeups.
+	s := New().WithSpinPool(true)
+	s.SetMaxParallelism(4)
+	defer s.Close()
+
+	for wave := range 50 {
+		var done atomic.Int32
+		var next atomic.Int32
+		const total = 16
+		s.SaturateUpTo(4, func() {
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= total {
+					return
+				}
+				done.Add(1)
+			}
+		})
+		if got := done.Load(); got != total {
+			t.Fatalf("wave %d: got %d completed items, want %d", wave, got, total)
+		}
+		if wave%10 == 0 {
+			// Give workers time to settle into Phase 3 parking.
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+func TestScheduler_SpinConcurrentOverlap(t *testing.T) {
+	// Multiple concurrent callers exercising SaturateUpTo, ParallelizeChunks, and RunIntraOpTasks
+	// simultaneously with spinning enabled.
+	s := New().WithSpinPool(true)
+	s.SetMaxParallelism(8)
+	defer s.Close()
+
+	const numCallers = 6
+	const iters = 30
+	var wg sync.WaitGroup
+	wg.Add(numCallers)
+	for c := range numCallers {
+		go func(callerID int) {
+			defer wg.Done()
+			exit := s.EnterExecution()
+			defer exit()
+			for iter := range iters {
+				switch (callerID + iter) % 3 {
+				case 0:
+					var sum atomic.Int64
+					s.ParallelizeChunks(64, 4, func(start, end int) {
+						for i := start; i < end; i++ {
+							sum.Add(int64(i))
+						}
+					})
+					const want = 64 * 63 / 2
+					if got := sum.Load(); got != want {
+						t.Errorf("caller %d iter %d ParallelizeChunks sum=%d, want %d", callerID, iter, got, want)
+					}
+				case 1:
+					var sum atomic.Int64
+					tasks := make([]func(), 16)
+					for i := range tasks {
+						v := int64(i + 1)
+						tasks[i] = func() { sum.Add(v) }
+					}
+					s.RunIntraOpTasks(tasks)
+					const want = 16 * 17 / 2
+					if got := sum.Load(); got != want {
+						t.Errorf("caller %d iter %d RunIntraOpTasks sum=%d, want %d", callerID, iter, got, want)
+					}
+				case 2:
+					var next atomic.Int32
+					var sum atomic.Int64
+					s.SaturateUpTo(4, func() {
+						for {
+							idx := int(next.Add(1) - 1)
+							if idx >= 32 {
+								return
+							}
+							sum.Add(int64(idx))
+						}
+					})
+					const want = 32 * 31 / 2
+					if got := sum.Load(); got != want {
+						t.Errorf("caller %d iter %d SaturateUpTo sum=%d, want %d", callerID, iter, got, want)
+					}
+				}
+			}
+		}(c)
+	}
+	wg.Wait()
+}
+
+func TestScheduler_CloseIdempotent(t *testing.T) {
+	s := New().WithSpinPool(true)
+	s.SetMaxParallelism(4)
+
+	exit := s.EnterExecution()
+	var ran atomic.Int32
+	s.SaturateUpTo(4, func() {
+		ran.Add(1)
+	})
+	exit()
+	if ran.Load() == 0 {
+		t.Fatalf("expected SaturateUpTo to run at least once")
+	}
+
+	s.Close()
+	s.Close() // idempotent
+
+	// Even after Close, SaturateUpTo falls back cleanly to inline execution without panicking.
+	ran.Store(0)
+	s.SaturateUpTo(4, func() {
+		ran.Add(1)
+	})
+	if ran.Load() == 0 {
+		t.Fatalf("expected post-Close SaturateUpTo fallback to run")
+	}
+}
+
+func BenchmarkScheduler_SaturateDispatch(b *testing.B) {
+	p := DefaultPhysicalParallelism()
+	for _, useSpin := range []bool{false, true} {
+		name := fmt.Sprintf("P%d_spin=%v", p, useSpin)
+		b.Run(name, func(b *testing.B) {
+			s := New().WithSpinPool(useSpin)
+			s.SetMaxParallelism(p)
+			defer s.Close()
+
+			exit := s.EnterExecution()
+			defer exit()
+
+			// Warm up workers.
+			for range 10 {
+				var c atomic.Int32
+				s.SaturateUpTo(p, func() {
+					for c.Add(1) <= int32(p*4) {
+					}
+				})
+			}
+
+			for b.Loop() {
+				var c atomic.Int32
+				s.SaturateUpTo(p, func() {
+					for c.Add(1) <= int32(p*4) {
+					}
+				})
+			}
+		})
 	}
 }
