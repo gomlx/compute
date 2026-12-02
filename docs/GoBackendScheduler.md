@@ -202,11 +202,110 @@ func (s *Scheduler) SaturateUpTo(maxWorkers int, workerFn func())
 // if an idle worker is available and no intra-op tasks are waiting. Returns false if the caller
 // should execute the task later via its local ready queue.
 func (s *Scheduler) SubmitInterOp(task func()) bool
+
+// IsSpinPoolEnabled / WithSpinPool control whether adaptive spin-waiting is enabled
+// on intraOpQueue (xsync.SpinChan) for single-stream intra-op fan-out (GOMLX_GO_SPIN_POOL).
+func (s *Scheduler) IsSpinPoolEnabled() bool
+func (s *Scheduler) WithSpinPool(enabled bool) *Scheduler
+
+// Close shuts down the persistent intra-op worker goroutines (called by Backend.Finalize).
+func (s *Scheduler) Close()
 ```
 
 ---
 
-## 7. Implementation Summary
+## 7. Adaptive Spin-Wait Queue (`xsync.SpinChan`)
+
+### Motivation
+
+During autoregressive LLM decode on multi-core CPUs, a single generated token executes 200+ parallel waves (`FusedDense`, `FusedLayerNorm`, `FusedScaledDotProductAttention`, etc.) separated by short 10–40 µs single-threaded or narrow ops (RoPE, LayerNorm, residual adds). With a standard Go `chan func()` + `sync.WaitGroup` worker pool, workers park on OS futexes between waves (~15–25 µs wakeup/dispatch overhead per wave) and Go's FIFO channel wakeup cycles through cold cores on partial-width waves.
+
+### Design (`support/xsync/spinchan.go` & `internal/gobackend/scheduler/scheduler.go`)
+
+`scheduler.Scheduler` uses a single unified `intraOpQueue *xsync.SpinChan[func() bool]` (replacing both the previous `chan func()` and an initial separate `spinPool` prototype). `xsync.SpinChan[T]` is a general-purpose, bounded, lock-free Vyukov MPMC ring buffer with Builder-pattern configuration:
+
+```go
+q := xsync.NewSpinChan[func() bool](capacity).
+    WithPauseIters(iters).   // defaults to xsync.DefaultSpinPauseIters
+    WithYieldIters(iters).   // defaults to xsync.DefaultSpinYieldIters
+    WithShouldSpin(pred).    // optional predicate (skip spin when false)
+    WithCancel(cancelCh)     // optional external cancellation channel
+```
+
+Key design mechanisms:
+
+1. **Lock-Free Vyukov Ring Buffer with `TrySendMany` & Linearizable `Close()`**:
+   - Cache-line-isolated `tail`, `head`, and per-slot sequence counters (`paddedAtomicUint64`) eliminate false sharing across concurrently popping workers.
+   - `TrySendMany(value, count)` reserves up to `count` contiguous slots in **one** `tail` CAS and performs **one** receiver wake check.
+   - `Close()` sets `closedBit` (bit 63 of `tail`) via `tail.Or(closedBit)` — zero extra atomics on `Send`, completely safe against concurrent `Send`/`Close`, and lets receivers drain the exact final tail position before observing EOF.
+2. **Three-Phase Adaptive Wait** (per receiver):
+   - **Phase 1 — Tight Hardware-Hinted Spin** (`pauseIters` iterations of `xsync.CPUPause()`):
+     - Polls only `tail` (a single shared read-only cache line while empty) so hot workers observe new waves in ~100–300 ns with zero mutexes and zero syscalls.
+     - `amd64` ([`pause_amd64.s`](../support/xsync/pause_amd64.s)): `PAUSE`, `DefaultSpinPauseIters = 8000` (~40–60 µs on Zen 5).
+     - `arm64` ([`pause_arm64.s`](../support/xsync/pause_arm64.s)): `ISB $15` (~15–18 ns on Apple Silicon, matching Go's `runtime.procyieldAsm`, because `YIELD` is a 1-cycle NOP on Apple Silicon), `DefaultSpinPauseIters = 2500` (~40–45 µs).
+     - Other architectures ([`pause_other.go`](../support/xsync/pause_other.go)): `DefaultSpinPauseIters = 0` (skips tight spinning, falls through to `runtime.Gosched()`).
+     - If a partial wave arrives and is already claimed by other workers (`curTail != initTail && head >= curTail`), spinning workers exit Phase 1 immediately and park so unneeded workers do not burn power/SMT headroom.
+   - **Phase 2 — Cooperative Yield** (`yieldIters` iterations of `runtime.Gosched()`): lets Go GC or inter-op branches make progress before parking.
+   - **Phase 3 — LIFO Channel-Based Park** (0% CPU):
+     - Parks on a pooled 1-buffered channel (`waitChPool`, zero heap allocations) registered in `recvWaiters` with Dekker ordering against `wakeReceivers` (zero missed wakeups; mutex completely skipped when `parkedRecv == 0`).
+     - **LIFO wakeup order**: `wakeReceivers(n)` wakes the most-recently-active workers first, keeping the warmest P-cores/L2 caches busy on partial-width waves instead of FIFO-cycling across cold/efficiency cores.
+     - Supports both channel-wide (`WithCancel`) and per-call (`ReceiveWithCancel` / `SendWithCancel`) external cancellation channels without spawning helper goroutines, forwarding any racing wakeup to another parked waiter so items are never stranded.
+3. **Participation Gating & Dekker Join Barrier (`Scheduler.fanOut`)**:
+   - The intra-op pool is sized strictly to `max(maxInterCallParallelism()-1, 1)` helpers (growing dynamically if `SetMaxParallelism` increases the limit), avoiding excess parked SMT goroutines.
+   - `workerLoop` tracks `participated := task()`: only workers that actually ran work spin (`Receive()`); workers that received a cancelled helper park immediately (`ReceiveWithSpin(0, 0, nil)`).
+   - When spinning is enabled and a single `Execute()` call is active, `fanOut` uses a lock-free Dekker `active`/`cancelled` barrier (`active.Add(1) -> cancelled.Load()` paired with `cancelled.Store(true) -> active.Load()`), avoiding CAS retry loops and coordinator futex sleeps.
+
+### Empirical Findings & Per-Architecture Defaults
+
+#### 1. AMD Ryzen 9 9950X3D (`linux/amd64`, AVX-512, homogeneous 16 physical cores, `par=16`, `PAUSE × 8000`)
+
+**Microbenchmark (`BenchmarkSiblingFusedMultiDense`, `BFloat16`, cached weights)**:
+
+| Workload | Previous `chan func()` (Step 5) | `SpinChan` (`SPIN_POOL=0`) | **`SpinChan` (`SPIN_POOL=1`)** | Speedup vs `chan func()` |
+| :--- | :---: | :---: | :---: | :---: |
+| `M1_GateUp_6144/Unfused_Seq` | 149.7 µs | 174.7 µs | **110.9 µs** | **1.35×** |
+| `M1_GateUp_6144/Fused_Seq` | 105.8 µs | 113.3 µs | **79.4 µs** | **1.33×** |
+| `M1_QKV/Unfused_Seq` | 70.5 µs | 81.2 µs | **53.4 µs** | **1.32×** |
+| `M1_QKV/Fused_Seq` | 44.8 µs | 48.7 µs | **21.0 µs** | **2.13×** |
+
+**End-to-End LLM Generation (`dolly/browse`)**:
+- Initial `spinPool` prototype A/B (`SPIN_POOL=0` vs `1`):
+  - **Gemma 4 E2B** (Ex #5, 356 tok): Prefill `796.0 → 903.7 tok/s` (`+13.5%`), Decode `11.23 → 11.60 tok/s` (`+3.3%`).
+  - **Gemma 4 E2B** (9 warm ex, `gen=64`): Prefill `595.5 → 606.7 tok/s` (`+1.9%`), Decode `11.40 → 11.46 tok/s`.
+  - **Gemma 4 E4B** (Ex #5, 356 tok): Prefill `424.3 → 443.6 tok/s` (`+4.5%`), Decode `5.66 → 5.74 tok/s` (`+1.4%`).
+  - **Qwen3.5-4B** (Ex #5, 360 tok): Decode `6.00 → 6.15 tok/s` (`+2.5%`).
+- Unified **`xsync.SpinChan`** A/B (`SPIN_POOL=0` vs `1`):
+  - **Gemma 4 E2B** (warm Ex #5, 356 tok): Prefill `837.9 → 898.4 tok/s` (`+7.2%`), matching the dedicated `spinPool` prototype with zero separate worker pool.
+  - **Gemma 4 E2B** (9 warm ex, `gen=64`): Prefill `577.4 → 595.0 tok/s` (`+3.0%`), Decode `10.98 → 11.06 tok/s`.
+
+*Notes on tuning on Zen 5*:
+- Without participation gating, partial-width waves caused `-2.4%` to `-6.0%` prefill regressions from unneeded workers spinning.
+- Sizing the pool strictly to `maxInterCallParallelism()-1` (15 helpers instead of `GOMAXPROCS=32`) and avoiding a contended `spinningRecv` counter recovered `+4.5%` prefill on `SpinChan` by keeping `parkedRecv == 0` on full-width waves and never waking idle SMT threads.
+- `DefaultSpinPauseIters = 1000` (~5 µs) was too short to bridge LayerNorm/RoPE/SDPA gaps; `8000` (~45–60 µs) consistently won across all tested models.
+
+#### 2. Apple M6 Mac Mini (`darwin/arm64`, NEON+SME, heterogeneous 12 cores, `par=12`)
+
+| Model / Workload | Implementation & Mode | Prefill (tok/s) | Decode (tok/s) | Avg Cores | Total Time |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`Qwen/Qwen3-0.6B`** (4 warm ex, `gen=64`, `-donate_store=false`) | Previous `chan func()` (`SPIN=0`) | **458.07** | 23.42 | 3.67 | 11.7s |
+| | Previous `spinPool` (`YIELD × 8000`) | 429.72 (`-6.2%`) | 23.24 (`-0.8%`) | 4.14 | 11.8s |
+| | Previous `spinPool` (`ISB × 2500`) | 426.65 (`-6.9%`) | 22.80 (`-2.6%`) | 4.40 | 12.1s |
+| | **`xsync.SpinChan` (`SPIN=0`, M6 default)** | 437.04 | **25.17 (`+7.5%`)** | **3.63** | **11.0s** |
+| | `xsync.SpinChan` (`SPIN=1`, `ISB × 2500`) | 444.79 | 24.74 (`+5.6%`) | 4.55 | 11.1s |
+| **`google/gemma-2-2b-it`** (Ex #5, 359 tok, `gen=32`) | Previous `chan func()` (`SPIN=0`) | 147.34 | 10.15 | 8.57 | 5.1s |
+| | Previous `spinPool` (`ISB × 2500`) | 135.74 (`-7.9%`) | 10.09 (`-0.6%`) | 9.61 | 5.3s |
+| | **`xsync.SpinChan` (`SPIN=0`, M6 default)** | 100.80 *(cold)* | **10.66 (`+5.0%`)** | **7.66** | 6.1s *(cold)* |
+| | `xsync.SpinChan` (`SPIN=1`, `ISB × 2500`) | 100.15 *(cold)* | 10.18 | 8.45 | 6.2s *(cold)* |
+
+*(Even with spinning disabled (`SPIN=0`), `xsync.SpinChan` beat Go's built-in `chan func()` on Apple M6 decode by **`+5.0%` to `+7.5%`** while using **`-10.6%` fewer cores** on `gemma-2-2b-it`, because LIFO receiver waking keeps partial waves pinned to the hottest P-cores instead of FIFO-cycling through cold E-cores.)*
+
+#### Decision: Per-Architecture Default (`xsync.DefaultSpinEnabled`)
+- **Why spinning diverges by architecture**: On homogeneous `amd64` (Zen 5), `PAUSE` spinning bridges inter-op gaps without stealing headroom from active cores (`1.3×–2.1×` on M=1 `FusedDense` microbenchmarks, `+2%–13%` prefill and `+1%–3%` decode). On heterogeneous Apple Silicon (`darwin/arm64`, P-cores + E-cores + 2 shared SME clusters), spinning helpers keep E-cores awake (`avg_cores` rises by `+0.8` to `+0.9`), draw unified SoC power/thermal headroom away from P-cores/SME units, and regress decode compared to LIFO-parked `SpinChan` (`SPIN=0`).
+- **Default**: `xsync.DefaultSpinEnabled` is **`true` on `amd64`** and **`false` on `arm64` and other architectures**, always overridable via `GOMLX_GO_SPIN_POOL=0/1` (`envutil.GoBackendSpinPool`) or `Scheduler.WithSpinPool(...)`.
+
+---
+
+## 8. Implementation Summary
 
 ### Step 1: `scheduler.Scheduler` (`internal/gobackend/scheduler`)
 - Default `maxParallelism` in `scheduler.New()` is `runtime.GOMAXPROCS(0)`.

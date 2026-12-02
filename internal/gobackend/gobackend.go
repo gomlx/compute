@@ -407,6 +407,9 @@ func (b *Backend) Finalize() {
 		if b.constantArena != nil {
 			b.constantArena.Finalize()
 		}
+		if b.Scheduler != nil {
+			b.Scheduler.Close()
+		}
 	})
 }
 

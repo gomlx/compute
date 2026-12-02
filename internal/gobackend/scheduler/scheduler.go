@@ -20,6 +20,9 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/gomlx/compute/support/envutil"
+	"github.com/gomlx/compute/support/xsync"
 )
 
 const defaultQueueSize = 1024
@@ -64,9 +67,11 @@ type Scheduler struct {
 	// execGateMu / execGateCond / activeExecs throttle concurrent top-level Executable.Execute()
 	// calls to UnscaledParallelism() when maxParallelism > 0, preventing oversubscription when
 	// callers spawn more concurrent requests than available physical cores.
-	execGateMu   sync.Mutex
-	execGateCond *sync.Cond
-	activeExecs  int
+	// execGateMu also guards spawnedIntraWorkers when SetMaxParallelism grows the pool dynamically.
+	execGateMu          sync.Mutex
+	execGateCond        *sync.Cond
+	activeExecs         int
+	spawnedIntraWorkers int
 
 	// maxInterOpWorkers tracks the maximum number of persistent background workers that
 	// may concurrently execute inter-op tasks, reserving at least 1 persistent worker
@@ -80,8 +85,17 @@ type Scheduler struct {
 	// wholeChipHeld tracks whether a large operation currently holds the whole-chip gate.
 	wholeChipHeld atomic.Int32
 
+	// activeIntraOp tracks the number of intra-op fan-outs currently in flight so
+	// SubmitInterOp avoids launching concurrent inter-op branches mid-wave.
+	activeIntraOp atomic.Int32
+
+	// spinPoolEnabled controls whether adaptive spin-waiting is enabled on intraOpQueue
+	// (configured at creation via GOMLX_GO_SPIN_POOL or WithSpinPool; defaults to
+	// xsync.DefaultSpinEnabled: true on amd64, false on arm64/other).
+	spinPoolEnabled bool
+
 	initOnce      sync.Once
-	intraOpQueue  chan func()
+	intraOpQueue  *xsync.SpinChan[func() bool]
 	interOpQueue  chan func()
 	wholeChipGate chan struct{}
 }
@@ -89,11 +103,36 @@ type Scheduler struct {
 // New returns a new Scheduler with the default parallelism set to runtime.GOMAXPROCS(0).
 func New() *Scheduler {
 	procs := max(runtime.GOMAXPROCS(0), 1)
-	s := &Scheduler{}
+	s := &Scheduler{
+		spinPoolEnabled: envutil.MustReadBool(envutil.GoBackendSpinPool, xsync.DefaultSpinEnabled),
+	}
 	s.maxParallelism.Store(int32(procs))
 	s.gomaxprocs.Store(int32(procs))
 	s.execGateCond = sync.NewCond(&s.execGateMu)
 	return s
+}
+
+// IsSpinPoolEnabled reports whether adaptive spin-waiting is enabled on the intra-op queue.
+func (s *Scheduler) IsSpinPoolEnabled() bool {
+	return s.spinPoolEnabled
+}
+
+// WithSpinPool configures whether adaptive spin-waiting is enabled on the intra-op queue
+// and returns s for chaining. Must be called at creation time before workers start executing.
+func (s *Scheduler) WithSpinPool(enabled bool) *Scheduler {
+	s.spinPoolEnabled = enabled
+	return s
+}
+
+// Close shuts down the persistent intra-op worker goroutines cleanly. Safe to call multiple
+// times after all in-flight executions have drained.
+func (s *Scheduler) Close() {
+	if s == nil {
+		return
+	}
+	if s.intraOpQueue != nil {
+		s.intraOpQueue.Close()
+	}
 }
 
 func (s *Scheduler) cachedGOMAXPROCS() int {
@@ -108,30 +147,55 @@ func (s *Scheduler) cachedGOMAXPROCS() int {
 // ensureWorkersStarted lazily starts the persistent worker goroutines on first parallel use.
 func (s *Scheduler) ensureWorkersStarted() {
 	s.initOnce.Do(func() {
-		s.intraOpQueue = make(chan func(), defaultQueueSize)
+		q := xsync.NewSpinChan[func() bool](defaultQueueSize).
+			WithShouldSpin(func() bool {
+				return s.numActiveCalls.Load() == 1
+			})
+		if !s.spinPoolEnabled {
+			q.WithPauseIters(0).WithYieldIters(0)
+		}
+		s.intraOpQueue = q
 		s.interOpQueue = make(chan func(), defaultQueueSize)
 		s.wholeChipGate = make(chan struct{}, 1)
-		numWorkers := max(s.cachedGOMAXPROCS(), int(s.maxParallelism.Load()), 1)
-		if numWorkers > 1 {
-			s.maxInterOpWorkers = int32(numWorkers - 1)
-		} else {
-			s.maxInterOpWorkers = 1
-		}
-		for range numWorkers {
+		// Size the intra-op pool strictly to maxInterCallParallelism()-1 helpers (the calling
+		// goroutine is 1 worker itself) so we never keep excess parked goroutines on SMT sibling
+		// threads. If SetMaxParallelism later increases the limit, additional helpers are spawned
+		// on demand.
+		numIntra := max(s.maxInterCallParallelism()-1, 1)
+		numInter := max(s.cachedGOMAXPROCS()-1, 1)
+		s.maxInterOpWorkers = int32(numInter)
+		s.execGateMu.Lock()
+		s.spawnedIntraWorkers = numIntra
+		s.execGateMu.Unlock()
+		for range numIntra {
 			go s.workerLoop()
 		}
-		for range s.maxInterOpWorkers {
+		for range numInter {
 			go s.interOpWorkerLoop()
 		}
 	})
 }
 
 // workerLoop is the main loop of each persistent intra-op worker goroutine.
-// Using a single channel receive on intraOpQueue enables Go's direct channel handoff fast-path
-// and avoids runtime.selectgo / runtime.sellock contention on the critical intra-op path.
+// Workers only spin between waves when they actually participated in the previous task
+// (task() returned true); workers that received a cancelled helper park immediately so
+// unneeded workers on partial-width waves do not burn CPU/power headroom.
 func (s *Scheduler) workerLoop() {
-	for task := range s.intraOpQueue {
-		task()
+	participated := false
+	for {
+		var (
+			task func() bool
+			ok   bool
+		)
+		if participated {
+			task, ok = s.intraOpQueue.Receive()
+		} else {
+			task, ok = s.intraOpQueue.ReceiveWithSpin(0, 0, nil)
+		}
+		if !ok {
+			return
+		}
+		participated = task()
 	}
 }
 
@@ -169,6 +233,16 @@ func (s *Scheduler) SetMaxParallelism(maxParallelism int) {
 	s.execGateMu.Lock()
 	s.maxParallelism.Store(int32(maxParallelism))
 	s.gomaxprocs.Store(int32(max(runtime.GOMAXPROCS(0), 1)))
+	if s.intraOpQueue != nil && !s.intraOpQueue.IsClosed() {
+		want := max(s.maxInterCallParallelism()-1, 1)
+		if want > s.spawnedIntraWorkers {
+			extra := want - s.spawnedIntraWorkers
+			s.spawnedIntraWorkers = want
+			for range extra {
+				go s.workerLoop()
+			}
+		}
+	}
 	if s.execGateCond != nil {
 		s.execGateCond.Broadcast()
 	}
@@ -336,43 +410,10 @@ func (s *Scheduler) RunIntraOpTasks(tasks []func()) {
 	s.ensureWorkersStarted()
 
 	var nextIdx atomic.Int32
-	var unstarted atomic.Int32
-	var wg sync.WaitGroup
-
 	// Number of helper workers to recruit (the caller is 1 worker itself).
 	numHelpers := min(n-1, eff-1)
-	unstarted.Store(int32(numHelpers))
-	wg.Add(numHelpers)
 
-	decrementUnstarted := func() bool {
-		for {
-			u := unstarted.Load()
-			if u <= 0 {
-				return false
-			}
-			if unstarted.CompareAndSwap(u, u-1) {
-				return true
-			}
-		}
-	}
-	cancelUnstarted := func() {
-		for {
-			u := unstarted.Load()
-			if u <= 0 {
-				return
-			}
-			if unstarted.CompareAndSwap(u, 0) {
-				wg.Add(-int(u))
-				return
-			}
-		}
-	}
-
-	helperFn := func() {
-		if !decrementUnstarted() {
-			return
-		}
-		defer wg.Done()
+	drainTasks := func() {
 		for {
 			idx := int(nextIdx.Add(1) - 1)
 			if idx >= n {
@@ -381,29 +422,7 @@ func (s *Scheduler) RunIntraOpTasks(tasks []func()) {
 			tasks[idx]()
 		}
 	}
-	for range numHelpers {
-		select {
-		case s.intraOpQueue <- helperFn:
-		default:
-			// Queue full: skip recruiting this helper; the caller and already-queued helpers
-			// will drain all tasks via nextIdx.
-			if decrementUnstarted() {
-				wg.Done()
-			}
-		}
-	}
-
-	// Work-helping: the calling goroutine executes its own op's tasks until none remain.
-	for {
-		idx := int(nextIdx.Add(1) - 1)
-		if idx >= n {
-			break
-		}
-		tasks[idx]()
-	}
-
-	cancelUnstarted()
-	wg.Wait()
+	s.fanOut(numHelpers, drainTasks)
 }
 
 // ParallelizeChunks partitions [0, totalItems) into contiguous, cache-friendly ranges based on
@@ -441,36 +460,7 @@ func (s *Scheduler) ParallelizeChunks(totalItems, minChunkSize int, fn func(star
 	s.ensureWorkersStarted()
 
 	var nextIdx atomic.Int64
-	var unstarted atomic.Int32
-	var wg sync.WaitGroup
-
 	numHelpers := min(maxChunksBySize-1, numWorkers-1)
-	unstarted.Store(int32(numHelpers))
-	wg.Add(numHelpers)
-
-	decrementUnstarted := func() bool {
-		for {
-			u := unstarted.Load()
-			if u <= 0 {
-				return false
-			}
-			if unstarted.CompareAndSwap(u, u-1) {
-				return true
-			}
-		}
-	}
-	cancelUnstarted := func() {
-		for {
-			u := unstarted.Load()
-			if u <= 0 {
-				return
-			}
-			if unstarted.CompareAndSwap(u, 0) {
-				wg.Add(-int(u))
-				return
-			}
-		}
-	}
 
 	// Guided self-scheduling (tapered chunks): early chunks are ~remaining/(2*numWorkers)
 	// for cache locality and low atomic traffic, tapering down to minChunkSize at the tail
@@ -493,11 +483,7 @@ func (s *Scheduler) ParallelizeChunks(totalItems, minChunkSize int, fn func(star
 		}
 	}
 
-	helperFn := func() {
-		if !decrementUnstarted() {
-			return
-		}
-		defer wg.Done()
+	drainChunks := func() {
 		for {
 			start, end, ok := claimChunk()
 			if !ok {
@@ -506,27 +492,7 @@ func (s *Scheduler) ParallelizeChunks(totalItems, minChunkSize int, fn func(star
 			fn(start, end)
 		}
 	}
-	for range numHelpers {
-		select {
-		case s.intraOpQueue <- helperFn:
-		default:
-			if decrementUnstarted() {
-				wg.Done()
-			}
-		}
-	}
-
-	// Work-helping: caller drains chunks alongside helpers.
-	for {
-		start, end, ok := claimChunk()
-		if !ok {
-			break
-		}
-		fn(start, end)
-	}
-
-	cancelUnstarted()
-	wg.Wait()
+	s.fanOut(numHelpers, drainChunks)
 }
 
 // Saturate fans out workerFn across the calling goroutine and up to EffectiveParallelism()-1
@@ -558,11 +524,57 @@ func (s *Scheduler) SaturateUpTo(maxWorkers int, workerFn func()) {
 	}
 
 	s.ensureWorkersStarted()
+	s.fanOut(limit-1, workerFn)
+}
 
+// fanOut dispatches workerFn across the calling goroutine plus up to numHelpers persistent
+// intra-op workers via s.intraOpQueue, cancels any unstarted helper slots once the caller
+// finishes its share, and waits for all active helpers to finish before returning.
+func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
+	if numHelpers <= 0 {
+		workerFn()
+		return
+	}
+	s.activeIntraOp.Add(1)
+	defer s.activeIntraOp.Add(-1)
+
+	if s.spinPoolEnabled && s.numActiveCalls.Load() <= 1 {
+		// Dekker-ordered active/cancelled barrier:
+		//   Helper:      active.Add(1) -> cancelled.Load()
+		//   Coordinator: cancelled.Store(true) -> active.Load()
+		// Guarantees that either the coordinator waits for the helper, or the helper observes
+		// cancelled == true and exits without invoking workerFn (zero CAS retry loops).
+		var active atomic.Int32
+		var cancelled atomic.Bool
+		helperFn := func() bool {
+			active.Add(1)
+			if cancelled.Load() {
+				active.Add(-1)
+				return false
+			}
+			defer active.Add(-1)
+			workerFn()
+			return true
+		}
+		s.intraOpQueue.TrySendMany(helperFn, numHelpers)
+
+		defer func() {
+			cancelled.Store(true)
+			for i := 0; active.Load() != 0; i++ {
+				if i < xsync.DefaultSpinPauseIters {
+					xsync.CPUPause()
+				} else {
+					runtime.Gosched()
+				}
+			}
+		}()
+		workerFn()
+		return
+	}
+
+	// Non-spinning join (sync.WaitGroup) when spinning is disabled or concurrent Execute() calls overlap.
 	var wg sync.WaitGroup
 	var unstarted atomic.Int32
-
-	numHelpers := limit - 1
 	unstarted.Store(int32(numHelpers))
 	wg.Add(numHelpers)
 
@@ -590,28 +602,26 @@ func (s *Scheduler) SaturateUpTo(maxWorkers int, workerFn func()) {
 		}
 	}
 
-	helperFn := func() {
+	helperFn := func() bool {
 		if !decrementUnstarted() {
-			return
+			return false
 		}
 		defer wg.Done()
 		workerFn()
+		return true
 	}
-	for range numHelpers {
-		select {
-		case s.intraOpQueue <- helperFn:
-		default:
-			if decrementUnstarted() {
-				wg.Done()
-			}
+	sent := s.intraOpQueue.TrySendMany(helperFn, numHelpers)
+	for range numHelpers - sent {
+		if decrementUnstarted() {
+			wg.Done()
 		}
 	}
 
-	// The calling goroutine participates directly as one of the workers.
+	defer func() {
+		cancelUnstarted()
+		wg.Wait()
+	}()
 	workerFn()
-
-	cancelUnstarted()
-	wg.Wait()
 }
 
 // SubmitInterOp enqueues a coarse-grained inter-op task (such as a ready branch in executeParallel)
@@ -624,7 +634,7 @@ func (s *Scheduler) SubmitInterOp(task func()) bool {
 		return false
 	}
 	s.ensureWorkersStarted()
-	if len(s.intraOpQueue) > 0 {
+	if s.intraOpQueue.Len() > 0 || s.activeIntraOp.Load() > 0 {
 		return false
 	}
 	maxInterOp := min(s.maxInterOpWorkers, int32(max(s.EffectiveParallelism()-1, 1)))
@@ -661,10 +671,11 @@ func (s *Scheduler) WaitToStart(task func()) {
 		return
 	}
 	s.ensureWorkersStarted()
-	select {
-	case s.intraOpQueue <- task:
-	default:
-		// If the queue is full, run inline on the caller goroutine (work-helping).
+	if !s.intraOpQueue.TrySend(func() bool {
+		task()
+		return true
+	}) {
+		// If the queue is full or closed, run inline on the caller goroutine (work-helping).
 		task()
 	}
 }
