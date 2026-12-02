@@ -36,7 +36,8 @@ func avx2SmallFloat16Parallel( //alt:f16
 	//alt:f64  output []float64) {
 
 	flopsPerMatrix := max(1, lhsCrossSize*rhsCrossSize*contractingSize)
-	matricesPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+flopsPerMatrix-1)/flopsPerMatrix)
+	workPerMatrix := max(flopsPerMatrix, 4*(lhsCrossSize*contractingSize+rhsCrossSize*contractingSize))
+	matricesPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+workPerMatrix-1)/workPerMatrix)
 
 	if backend.Scheduler == nil || !backend.Scheduler.IsEnabled() || batchSize <= matricesPerWorker {
 		if layout == dot.LayoutNonTransposed {

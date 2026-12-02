@@ -48,6 +48,15 @@ type FunctionExecutable struct {
 	// *ConstantData. Once its CachedForm() is populated, executing the intermediate node can be skipped.
 	skipIfCachedConstant []*ConstantData
 
+	// General constant-subgraph folding cache (for top-level FunctionExecutables):
+	// isFoldedFrontier marks frontier constant nodes whose computed result is cached in foldedConstants
+	// on first execution and reused across subsequent executions until Finalize().
+	// skipIfFoldedFrontier maps interior constant-subgraph node indices to their sole frontier index
+	// (or -1 if none); once foldedConstants[frontierIdx] is populated, interior nodes are skipped.
+	isFoldedFrontier     []bool
+	skipIfFoldedFrontier []int32
+	foldedConstants      []atomic.Pointer[Buffer]
+
 	// ExecutionBuffersPool allows reuse of execution buffers.
 	ExecutionBuffersPool sync.Pool
 
@@ -170,6 +179,9 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 	}
 
 	fe.InitSchedule()
+	if fe.Function.RawParent == nil {
+		fe.setupFoldedConstants()
+	}
 
 	if klog.V(1).Enabled() {
 		estMem := fe.EstimatedTemporaryMemory()
@@ -1146,6 +1158,25 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		}
 	}
 
+	// General folded-constant cache: either skip an interior node whose sole frontier is already cached,
+	// or return the cached result directly on a frontier cache hit.
+	if fe.foldedConstants != nil {
+		if frontierIdx := fe.skipIfFoldedFrontier[nodeIdx]; frontierIdx >= 0 && fe.foldedConstants[frontierIdx].Load() != nil {
+			fe.releaseSkippedNodeInputs(backend, node, execBuf)
+			execBuf.owned[nodeIdx] = false
+			execBuf.results[nodeIdx] = nil
+			return nil
+		}
+		if fe.isFoldedFrontier[nodeIdx] {
+			if cached := fe.foldedConstants[nodeIdx].Load(); cached != nil {
+				fe.releaseSkippedNodeInputs(backend, node, execBuf)
+				execBuf.owned[nodeIdx] = false
+				execBuf.results[nodeIdx] = cached
+				return nil
+			}
+		}
+	}
+
 	// Note: OpTypeParameter and OpTypeCapturedValue nodes have their results
 	// set up in Execute() and should never reach executeNode.
 	// We don't check for them here for performance (this is the inner execution loop).
@@ -1343,9 +1374,39 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 			}
 		}
 
-		// Write result to execBuf (single output node), or free it if not needed.
+		// Write result to execBuf (single output node), or cache if this is a folded constant frontier.
 		execBuf.results[nodeIdx] = result
 		execBuf.owned[nodeIdx] = true
+		if fe.foldedConstants != nil && fe.isFoldedFrontier[nodeIdx] && !backend.NoOps {
+			cacheBuf := result
+			cloned := false
+			if result.IsView() || result.HasLiveViews() {
+				var cloneErr error
+				cacheBuf, cloneErr = backend.CloneBuffer(result)
+				if cloneErr == nil {
+					cloned = true
+				} else {
+					cacheBuf = nil
+				}
+			}
+			if cacheBuf != nil {
+				if fe.foldedConstants[nodeIdx].CompareAndSwap(nil, cacheBuf) {
+					if cloned {
+						backend.PutBuffer(result)
+						execBuf.results[nodeIdx] = cacheBuf
+					}
+					execBuf.owned[nodeIdx] = false
+				} else {
+					winner := fe.foldedConstants[nodeIdx].Load()
+					if cloned {
+						backend.PutBuffer(cacheBuf)
+					}
+					backend.PutBuffer(result)
+					execBuf.results[nodeIdx] = winner
+					execBuf.owned[nodeIdx] = false
+				}
+			}
+		}
 	}
 
 	// Update usage counts and free unused buffers.

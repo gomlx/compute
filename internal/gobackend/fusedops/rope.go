@@ -104,17 +104,102 @@ func computeRoPECosRowStrides(xDims, cosDims []int, seqAxis int) ([]int, error) 
 	return xToCos, nil
 }
 
-// cosRowIndex computes the flat row index into cos/sin for a given flat row index of x.
-func cosRowIndex(row int, outerDims, xToCosStrides []int) int {
-	rem := row
-	cosRow := 0
-	for d := len(outerDims) - 1; d >= 0; d-- {
-		dim := outerDims[d]
-		coord := rem % dim
-		rem /= dim
-		cosRow += coord * xToCosStrides[d]
+// ropeSplitHalfFloat32Fn is overridden by rope_simd.go when built with Go SIMD.
+var ropeSplitHalfFloat32Fn func(x, cos, sin, out []float32, halfDim int, inverse bool)
+
+const ropeStackHalfDim = 512
+
+// ropeCosIndexer maps a flat row index of x to the flat row index into cos/sin,
+// with fast paths for constant (decode S=1) and single-active-axis (standard BSHD/BHSD) layouts.
+type ropeCosIndexer struct {
+	mode          int // 0=constant(0), 1=single-axis-no-mod, 2=single-axis-mod, 3=general
+	inner         int
+	dim           int
+	stride        int
+	outerDims     []int
+	xToCosStrides []int
+}
+
+func newRoPECosIndexer(outerDims, xToCosStrides []int) ropeCosIndexer {
+	activeAxis := -1
+	activeCount := 0
+	for d, s := range xToCosStrides {
+		if s != 0 {
+			activeAxis = d
+			activeCount++
+		}
 	}
-	return cosRow
+	if activeCount == 0 {
+		return ropeCosIndexer{mode: 0}
+	}
+	if activeCount == 1 {
+		inner := 1
+		for d := activeAxis + 1; d < len(outerDims); d++ {
+			inner *= outerDims[d]
+		}
+		outer := 1
+		for d := 0; d < activeAxis; d++ {
+			outer *= outerDims[d]
+		}
+		mode := 2
+		if outer == 1 {
+			mode = 1
+		}
+		return ropeCosIndexer{
+			mode:   mode,
+			inner:  inner,
+			dim:    outerDims[activeAxis],
+			stride: xToCosStrides[activeAxis],
+		}
+	}
+	return ropeCosIndexer{
+		mode:          3,
+		outerDims:     outerDims,
+		xToCosStrides: xToCosStrides,
+	}
+}
+
+func (idx *ropeCosIndexer) cosRow(row int) int {
+	switch idx.mode {
+	case 0:
+		return 0
+	case 1:
+		return (row / idx.inner) * idx.stride
+	case 2:
+		return ((row / idx.inner) % idx.dim) * idx.stride
+	default:
+		rem := row
+		cosRow := 0
+		for d := len(idx.outerDims) - 1; d >= 0; d-- {
+			dim := idx.outerDims[d]
+			coord := rem % dim
+			rem /= dim
+			cosRow += coord * idx.xToCosStrides[d]
+		}
+		return cosRow
+	}
+}
+
+func ropeSplitHalfFloat32Scalar(x, cos, sin, out []float32, halfDim int, inverse bool) {
+	x1 := x[:halfDim]
+	x2 := x[halfDim : 2*halfDim]
+	o1 := out[:halfDim]
+	o2 := out[halfDim : 2*halfDim]
+	if !inverse {
+		for i := range halfDim {
+			a, b := x1[i], x2[i]
+			c, s := cos[i], sin[i]
+			o1[i] = a*c - b*s
+			o2[i] = a*s + b*c
+		}
+		return
+	}
+	for i := range halfDim {
+		a, b := x1[i], x2[i]
+		c, s := cos[i], sin[i]
+		o1[i] = a*c + b*s
+		o2[i] = b*c - a*s
+	}
 }
 
 func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
@@ -152,6 +237,7 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	if err != nil {
 		return nil, err
 	}
+	cosIdx := newRoPECosIndexer(outerDims, xToCosStrides)
 	totalRows := xShape.Size() / headDim
 
 	runRows := func(fn func(rStart, rEnd int)) {
@@ -170,7 +256,7 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 		cosFlat := cosBuf.Flat.([]float32)
 		sinFlat := sinBuf.Flat.([]float32)
 		runRows(func(rStart, rEnd int) {
-			ropeRowsFloat(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+			ropeRowsFloat32(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, &cosIdx,
 				headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
 		})
 	case dtypes.Float64:
@@ -179,7 +265,7 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 		cosFlat := cosBuf.Flat.([]float64)
 		sinFlat := sinBuf.Flat.([]float64)
 		runRows(func(rStart, rEnd int) {
-			ropeRowsFloat(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+			ropeRowsFloat64(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, &cosIdx,
 				headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
 		})
 	case dtypes.Float16:
@@ -189,14 +275,14 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 			cosFlat := cosBuf.Flat.([]float32)
 			sinFlat := sinBuf.Flat.([]float32)
 			runRows(func(rStart, rEnd int) {
-				ropeRowsF16F32Tables(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+				ropeRowsF16F32Tables(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, &cosIdx,
 					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
 			})
 		} else {
 			cosFlat := cosBuf.Flat.([]float16.Float16)
 			sinFlat := sinBuf.Flat.([]float16.Float16)
 			runRows(func(rStart, rEnd int) {
-				ropeRowsF16(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+				ropeRowsF16(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, &cosIdx,
 					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
 			})
 		}
@@ -207,14 +293,14 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 			cosFlat := cosBuf.Flat.([]float32)
 			sinFlat := sinBuf.Flat.([]float32)
 			runRows(func(rStart, rEnd int) {
-				ropeRowsBF16F32Tables(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+				ropeRowsBF16F32Tables(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, &cosIdx,
 					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
 			})
 		} else {
 			cosFlat := cosBuf.Flat.([]bfloat16.BFloat16)
 			sinFlat := sinBuf.Flat.([]bfloat16.BFloat16)
 			runRows(func(rStart, rEnd int) {
-				ropeRowsBF16(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, outerDims, xToCosStrides,
+				ropeRowsBF16(xFlat, cosFlat, sinFlat, outFlat, rStart, rEnd, &cosIdx,
 					headDim, data.dimStart, rotaryHalfDim, data.interleaved, data.inverse)
 			})
 		}
@@ -224,10 +310,54 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	return outBuf, nil
 }
 
-func ropeRowsFloat[T float32 | float64](
-	x, cos, sin, out []T,
+func ropeRowsFloat32(
+	x, cos, sin, out []float32,
 	rStart, rEnd int,
-	outerDims, xToCosStrides []int,
+	cosIdx *ropeCosIndexer,
+	headDim, dimStart, halfDim int,
+	interleaved, inverse bool,
+) {
+	inPlace := &x[0] == &out[0]
+	rotDim := 2 * halfDim
+	rotEnd := dimStart + rotDim
+	rotFn := ropeSplitHalfFloat32Fn
+	if rotFn == nil {
+		rotFn = ropeSplitHalfFloat32Scalar
+	}
+	for r := rStart; r < rEnd; r++ {
+		xBase := r * headDim
+		cBase := cosIdx.cosRow(r) * halfDim
+		if !inPlace {
+			if dimStart > 0 {
+				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+			}
+			if rotEnd < headDim {
+				copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+			}
+		}
+		if !interleaved {
+			rotStart := xBase + dimStart
+			rotFn(x[rotStart:rotStart+rotDim], cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], out[rotStart:rotStart+rotDim], halfDim, inverse)
+			continue
+		}
+		for i := range halfDim {
+			idx1 := xBase + dimStart + 2*i
+			idx2 := idx1 + 1
+			x1, x2 := x[idx1], x[idx2]
+			c, s := cos[cBase+i], sin[cBase+i]
+			if inverse {
+				s = -s
+			}
+			out[idx1] = x1*c - x2*s
+			out[idx2] = x1*s + x2*c
+		}
+	}
+}
+
+func ropeRowsFloat64(
+	x, cos, sin, out []float64,
+	rStart, rEnd int,
+	cosIdx *ropeCosIndexer,
 	headDim, dimStart, halfDim int,
 	interleaved, inverse bool,
 ) {
@@ -235,7 +365,7 @@ func ropeRowsFloat[T float32 | float64](
 	rotEnd := dimStart + 2*halfDim
 	for r := rStart; r < rEnd; r++ {
 		xBase := r * headDim
-		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		cBase := cosIdx.cosRow(r) * halfDim
 		if !inPlace {
 			if dimStart > 0 {
 				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
@@ -275,15 +405,48 @@ func ropeRowsFloat[T float32 | float64](
 func ropeRowsF16(
 	x, cos, sin, out []float16.Float16,
 	rStart, rEnd int,
-	outerDims, xToCosStrides []int,
+	cosIdx *ropeCosIndexer,
 	headDim, dimStart, halfDim int,
 	interleaved, inverse bool,
 ) {
 	inPlace := &x[0] == &out[0]
-	rotEnd := dimStart + 2*halfDim
+	rotDim := 2 * halfDim
+	rotEnd := dimStart + rotDim
+	if !interleaved && halfDim <= ropeStackHalfDim {
+		conv := gobackend.ActiveHalfSliceConverters()
+		rotFn := ropeSplitHalfFloat32Fn
+		if rotFn == nil {
+			rotFn = ropeSplitHalfFloat32Scalar
+		}
+		var xBuf [2 * ropeStackHalfDim]float32
+		var cosBuf, sinBuf [ropeStackHalfDim]float32
+		lastCBase := -1
+		for r := rStart; r < rEnd; r++ {
+			xBase := r * headDim
+			cBase := cosIdx.cosRow(r) * halfDim
+			if !inPlace {
+				if dimStart > 0 {
+					copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+				}
+				if rotEnd < headDim {
+					copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+				}
+			}
+			if cBase != lastCBase {
+				conv.Float16ToFloat32(cosBuf[:halfDim], cos[cBase:cBase+halfDim])
+				conv.Float16ToFloat32(sinBuf[:halfDim], sin[cBase:cBase+halfDim])
+				lastCBase = cBase
+			}
+			rotStart := xBase + dimStart
+			conv.Float16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
+			rotFn(xBuf[:rotDim], cosBuf[:halfDim], sinBuf[:halfDim], xBuf[:rotDim], halfDim, inverse)
+			conv.Float32ToFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+		}
+		return
+	}
 	for r := rStart; r < rEnd; r++ {
 		xBase := r * headDim
-		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		cBase := cosIdx.cosRow(r) * halfDim
 		if !inPlace {
 			if dimStart > 0 {
 				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
@@ -315,15 +478,41 @@ func ropeRowsF16(
 func ropeRowsF16F32Tables(
 	x []float16.Float16, cos, sin []float32, out []float16.Float16,
 	rStart, rEnd int,
-	outerDims, xToCosStrides []int,
+	cosIdx *ropeCosIndexer,
 	headDim, dimStart, halfDim int,
 	interleaved, inverse bool,
 ) {
 	inPlace := &x[0] == &out[0]
-	rotEnd := dimStart + 2*halfDim
+	rotDim := 2 * halfDim
+	rotEnd := dimStart + rotDim
+	if !interleaved && halfDim <= ropeStackHalfDim {
+		conv := gobackend.ActiveHalfSliceConverters()
+		rotFn := ropeSplitHalfFloat32Fn
+		if rotFn == nil {
+			rotFn = ropeSplitHalfFloat32Scalar
+		}
+		var xBuf [2 * ropeStackHalfDim]float32
+		for r := rStart; r < rEnd; r++ {
+			xBase := r * headDim
+			cBase := cosIdx.cosRow(r) * halfDim
+			if !inPlace {
+				if dimStart > 0 {
+					copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+				}
+				if rotEnd < headDim {
+					copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+				}
+			}
+			rotStart := xBase + dimStart
+			conv.Float16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
+			rotFn(xBuf[:rotDim], cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], xBuf[:rotDim], halfDim, inverse)
+			conv.Float32ToFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+		}
+		return
+	}
 	for r := rStart; r < rEnd; r++ {
 		xBase := r * headDim
-		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		cBase := cosIdx.cosRow(r) * halfDim
 		if !inPlace {
 			if dimStart > 0 {
 				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
@@ -355,15 +544,48 @@ func ropeRowsF16F32Tables(
 func ropeRowsBF16(
 	x, cos, sin, out []bfloat16.BFloat16,
 	rStart, rEnd int,
-	outerDims, xToCosStrides []int,
+	cosIdx *ropeCosIndexer,
 	headDim, dimStart, halfDim int,
 	interleaved, inverse bool,
 ) {
 	inPlace := &x[0] == &out[0]
-	rotEnd := dimStart + 2*halfDim
+	rotDim := 2 * halfDim
+	rotEnd := dimStart + rotDim
+	if !interleaved && halfDim <= ropeStackHalfDim {
+		conv := gobackend.ActiveHalfSliceConverters()
+		rotFn := ropeSplitHalfFloat32Fn
+		if rotFn == nil {
+			rotFn = ropeSplitHalfFloat32Scalar
+		}
+		var xBuf [2 * ropeStackHalfDim]float32
+		var cosBuf, sinBuf [ropeStackHalfDim]float32
+		lastCBase := -1
+		for r := rStart; r < rEnd; r++ {
+			xBase := r * headDim
+			cBase := cosIdx.cosRow(r) * halfDim
+			if !inPlace {
+				if dimStart > 0 {
+					copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+				}
+				if rotEnd < headDim {
+					copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+				}
+			}
+			if cBase != lastCBase {
+				conv.BFloat16ToFloat32(cosBuf[:halfDim], cos[cBase:cBase+halfDim])
+				conv.BFloat16ToFloat32(sinBuf[:halfDim], sin[cBase:cBase+halfDim])
+				lastCBase = cBase
+			}
+			rotStart := xBase + dimStart
+			conv.BFloat16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
+			rotFn(xBuf[:rotDim], cosBuf[:halfDim], sinBuf[:halfDim], xBuf[:rotDim], halfDim, inverse)
+			conv.Float32ToBFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+		}
+		return
+	}
 	for r := rStart; r < rEnd; r++ {
 		xBase := r * headDim
-		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		cBase := cosIdx.cosRow(r) * halfDim
 		if !inPlace {
 			if dimStart > 0 {
 				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
@@ -395,15 +617,41 @@ func ropeRowsBF16(
 func ropeRowsBF16F32Tables(
 	x []bfloat16.BFloat16, cos, sin []float32, out []bfloat16.BFloat16,
 	rStart, rEnd int,
-	outerDims, xToCosStrides []int,
+	cosIdx *ropeCosIndexer,
 	headDim, dimStart, halfDim int,
 	interleaved, inverse bool,
 ) {
 	inPlace := &x[0] == &out[0]
-	rotEnd := dimStart + 2*halfDim
+	rotDim := 2 * halfDim
+	rotEnd := dimStart + rotDim
+	if !interleaved && halfDim <= ropeStackHalfDim {
+		conv := gobackend.ActiveHalfSliceConverters()
+		rotFn := ropeSplitHalfFloat32Fn
+		if rotFn == nil {
+			rotFn = ropeSplitHalfFloat32Scalar
+		}
+		var xBuf [2 * ropeStackHalfDim]float32
+		for r := rStart; r < rEnd; r++ {
+			xBase := r * headDim
+			cBase := cosIdx.cosRow(r) * halfDim
+			if !inPlace {
+				if dimStart > 0 {
+					copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])
+				}
+				if rotEnd < headDim {
+					copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
+				}
+			}
+			rotStart := xBase + dimStart
+			conv.BFloat16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
+			rotFn(xBuf[:rotDim], cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], xBuf[:rotDim], halfDim, inverse)
+			conv.Float32ToBFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+		}
+		return
+	}
 	for r := rStart; r < rEnd; r++ {
 		xBase := r * headDim
-		cBase := cosRowIndex(r, outerDims, xToCosStrides) * halfDim
+		cBase := cosIdx.cosRow(r) * halfDim
 		if !inPlace {
 			if dimStart > 0 {
 				copy(out[xBase:xBase+dimStart], x[xBase:xBase+dimStart])

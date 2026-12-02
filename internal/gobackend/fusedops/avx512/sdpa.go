@@ -204,8 +204,13 @@ func DispatchSDPAAVX512(
 	// Each row in scoresScratch needs at least kvLen + 16 floats so AVX-512 softmax can pad 16 -Inf lanes
 	// at scores[rowKVLen : rowKVLen+16] without overwriting the next row in the 4-row block.
 	scoresStride := (kvLen + 31) &^ 15
+	// Single-query GQA batching: when qValidCount == 1 and multiple query heads share the same
+	// K/V head with a head-invariant mask/bias (typical LLM decode), batch up to 4 query heads
+	// through the 4-row Q@K^T and P@V microkernels to cut K/V memory reads by 4x.
+	canBatchGQAHeads := qValidCount == 1 && groupSize > 1 && kvLenUnmaskedBase > 0 &&
+		maskGroupStride == 0 && biasGroupStride == 0 && !causal
 	needScratch := 4 * scoresStride
-	if qValidCount <= 1 {
+	if qValidCount <= 1 && !canBatchGQAHeads {
 		needScratch = scoresStride
 	}
 	if len(scoresScratch) < needScratch {
@@ -213,6 +218,32 @@ func DispatchSDPAAVX512(
 	}
 
 	maskSeqStride, biasSeqStride := sdpaMaskBiasSeqStrides(additiveMask, booleanMask, maskGroupStride, additiveBias, biasGroupStride, kvLen)
+
+	if canBatchGQAHeads {
+		maskIdxBase := qStart * maskSeqStride
+		biasIdxBase := qStart * biasSeqStride
+		for gIdx := 0; gIdx < groupSize; {
+			activeHeads := min(4, groupSize-gIdx)
+			sdpaAVX512BlockFloat32(
+				q, k, v, output,
+				0, activeHeads,
+				qOff+gIdx*qGroupStride+qStart*qSeqStride, kvOff, qGroupStride, kvSeqStride,
+				additiveMask, booleanMask, maskIdxBase, 0,
+				additiveBias, biasIdxBase, 0,
+				scoresScratch, scoresStride,
+				kvLenUnmaskedBase, headDim, scale, false,
+			)
+			gIdx += activeHeads
+		}
+		for gIdx := range groupSize {
+			gQOff := qOff + gIdx*qGroupStride
+			for qIdx := qValidEnd; qIdx < qEnd; qIdx++ {
+				outBase := gQOff + qIdx*qSeqStride
+				clear(output[outBase : outBase+headDim])
+			}
+		}
+		return true
+	}
 
 	for gIdx := range groupSize {
 		gQOff := qOff + gIdx*qGroupStride

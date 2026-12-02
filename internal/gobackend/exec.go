@@ -46,11 +46,14 @@ func (e *Executable) Finalize() {
 		return
 	}
 	e.lifecycle.Finalize(func() {
+		if e.mainFn != nil {
+			e.mainFn.Finalize()
+			e.mainFn = nil
+		}
 		if e.builder != nil {
 			e.builder.Finalize()
 			e.builder = nil
 		}
-		e.mainFn = nil
 		e.specializations.Clear()
 	})
 }

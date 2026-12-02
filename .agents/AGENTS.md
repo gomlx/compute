@@ -57,6 +57,14 @@ auto-differentiation, use GoMLX instead.
     and `RunAllBenchmarks(b *testing.B, backend compute.Backend)` from your backend benchmarks.
     Tests/benchmarks check backend capabilities and gracefully skip features returning `ErrNotImplemented`.
 
+## Optimizations
+
+- A large part of this project is making the backend as efficient as possible -- sometimes having to make some trade-off between efficiency, memory, compile-time, maintainability (not making the code too complicated or brittle).
+- Notes on optimizations and benchmarks should go into `docs/Optimizations.md` (previously they were in individual files in `docs/Optimize<....doc`). 
+  When optimizing something always add to the end of it what was done (or discarded), and results on the benchmark used. Even when it doesn't work, it's important to take notes on what was attempted and didn't work.
+- When optimizing a model or a target benchmark, always expand the optimization to cover related cases: different data-types, variations or architectures (AVX-512, AVX2, Neon, Neon+SME) that may be useful for other models/users.
+
+
 ## Coding Style In GoMLX projects, including this one.
 
 ### Minimal External Dependencies (No Testify)
@@ -624,7 +632,3 @@ In multi-head attention with Grouped Query Attention (GQA) or Multi-Query Attent
   - `NewConstantDataFromBuffer` (`internal/gobackend/constants.go`) wraps a shallow-cloned `*Buffer` descriptor over `buf`'s backing slice without copying data (including packed sub-byte dtypes checked by `Buffer.Check`).
   - When `donate == true`, `buf.markDonated()` invalidates the caller's `Buffer` handle while allowing one subsequent `buf.Finalize()` call to succeed as a no-op; `ConstantData.EqualNodeData` fast-paths pointer identity before `bytes.Equal`.
   - `Node.Finalize` (`internal/gobackend/builder.go`) preserves `*ConstantData` on `OpTypeConstant` nodes so shared constants remain usable in new graphs even after the originating `Builder` is finalized (e.g. `CompileStandalone`).
-
-
-
-

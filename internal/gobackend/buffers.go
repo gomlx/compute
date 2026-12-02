@@ -431,10 +431,10 @@ func (buffer *Buffer) NewView(targetShape shapes.Shape) *Buffer {
 	view := &Buffer{
 		RawBackend: root.RawBackend,
 		InUse:      true,
-		RawBytes:   root.RawBytes,
-		Flat:       root.Flat,
-		flatDType:  root.flatDType,
-		flatLen:    root.flatLen,
+		RawBytes:   buffer.RawBytes,
+		Flat:       buffer.Flat,
+		flatDType:  buffer.flatDType,
+		flatLen:    buffer.flatLen,
 		viewOf:     root,
 	}
 	view.RawShape.DType = targetShape.DType
@@ -445,6 +445,37 @@ func (buffer *Buffer) NewView(targetShape shapes.Shape) *Buffer {
 		view.RawShape.Dimensions = make([]int, rank)
 	}
 	copy(view.RawShape.Dimensions, targetShape.Dimensions)
+	return view
+}
+
+// NewSubView creates a zero-copy read-only view of a contiguous sub-slice of buffer starting at
+// element offset elemOffset (same non-packed DType). The view pins the root owning buffer via
+// viewRefCount until released with PutBuffer.
+func (buffer *Buffer) NewSubView(targetShape shapes.Shape, elemOffset int) *Buffer {
+	root := buffer
+	if root.viewOf != nil {
+		root = root.viewOf
+	}
+	elemSize := targetShape.DType.Size()
+	byteOffset := elemOffset * elemSize
+	byteLen := targetShape.Size() * elemSize
+	subBytes := buffer.RawBytes[byteOffset : byteOffset+byteLen : byteOffset+byteLen]
+	root.viewRefCount.Add(1)
+	view := &Buffer{
+		RawBackend: root.RawBackend,
+		InUse:      true,
+		RawBytes:   subBytes,
+		viewOf:     root,
+	}
+	view.RawShape.DType = targetShape.DType
+	rank := len(targetShape.Dimensions)
+	if rank <= len(view.ShapeDimensionsBuffer) {
+		view.RawShape.Dimensions = view.ShapeDimensionsBuffer[:rank]
+	} else {
+		view.RawShape.Dimensions = make([]int, rank)
+	}
+	copy(view.RawShape.Dimensions, targetShape.Dimensions)
+	view.recast(targetShape.DType, targetShape.Size())
 	return view
 }
 
