@@ -128,6 +128,8 @@ func GenerateStandardOpsInterface(methods []backendparser.Method) {
 				pi.Type = "*compute.Quantization"
 			case "*ScaledDotProductAttentionConfig":
 				pi.Type = "*compute.ScaledDotProductAttentionConfig"
+			case "*FusedLinearAttentionConfig":
+				pi.Type = "*compute.FusedLinearAttentionConfig"
 			}
 		}
 		newMethods = append(newMethods, method)

@@ -270,7 +270,7 @@ The `compute` backend defines operations across four interfaces in `./ops*.go`:
 | **Activations & Normalization** | `FusedSoftmax`, `FusedActivation`, `FusedActivationVJP`, `FusedLayerNorm`, `FusedLayerNormVJP` |
 | **Selection** | `FusedTopK` |
 | **Dense & Projections** | `FusedDense`, `FusedDenseVJP`, `FusedAttentionQKVProjection` |
-| **Attention & Positional Encoding** | `FusedScaledDotProductAttention`, `FusedScaledDotProductAttentionVJP`, `FusedRoPE` |
+| **Attention & Positional Encoding** | `FusedScaledDotProductAttention`, `FusedScaledDotProductAttentionVJP`, `FusedLinearAttention`, `FusedRoPE` |
 | **Quantized Operations** | `QuantizedGather`, `FusedQuantizedDense`, `FusedQuantizedDenseVJP` |
 
 #### 4. Collective Operations (`CollectiveOps` in [ops_collective.go](./ops_collective.go))

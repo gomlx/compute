@@ -549,6 +549,74 @@ type ScaledDotProductAttentionConfig struct {
 	Mask Value
 }
 
+// FusedLinearAttentionConfig holds optional parameters and optimization hints for
+// FusedLinearAttention (covering Simple Linear Attention, Mamba-2/SSD, GLA, DeltaNet,
+// Gated DeltaNet, and KDA).
+//
+// A nil *FusedLinearAttentionConfig means defaults (Simple Linear Attention: no decay,
+// no delta erasure rule, zero initial state, no Q/K L2 normalization, QueryScale = 1/sqrt(headKDim),
+// interleaved KV head expansion, finalState not returned).
+//
+// Correctness-affecting fields (LogDecay, Beta, InitialState, UseQKL2Norm, QueryScale,
+// TiledKVHeads, ReturnFinalState): backends that cannot honor them MUST return
+// ErrNotImplemented so the caller falls back to the decomposed path.
+//
+// Pure optimization hints (QuantizedMatmuls): backends that do not support them may
+// silently ignore them and compute a numerically equivalent result in float arithmetic.
+type FusedLinearAttentionConfig struct {
+	// LogDecay (g) is the optional log-space decay factor (values <= 0; state is scaled by exp(g)).
+	// Supported shapes (matching axesLayout):
+	//   - nil: no decay (Simple Linear Attention or un-gated DeltaNet).
+	//   - BSHD: [B, S, numVHeads] (scalar per-head decay: Mamba-2/SSD, Gated DeltaNet)
+	//           or [B, S, numVHeads, headKDim] (channel-wise decay: GLA, KDA).
+	//   - BHSD: [B, numVHeads, S] or [B, numVHeads, S, headKDim].
+	// Must be floating-point (Float32, Float64, Float16, or BFloat16); internally promoted to
+	// Float32 (or Float64 when query is Float64).
+	LogDecay Value
+
+	// Beta is the optional delta-rule update gate (typically in (0, 1)).
+	//   - nil: pure associative write S_t = decay(S_{t-1}) + k_t v_t^T (Simple, Mamba-2/SSD, GLA).
+	//   - non-nil: surgical delta rule S_t = decay(S_{t-1})(I - beta_t k_t k_t^T) + beta_t k_t v_t^T
+	//     (DeltaNet, Gated DeltaNet, KDA).
+	// Shape: [B, S, numVHeads] for BSHD, or [B, numVHeads, S] for BHSD.
+	// Must be floating-point; internally promoted to Float32 (or Float64 when query is Float64).
+	Beta Value
+
+	// InitialState is the optional initial recurrent state shaped [B, numVHeads, headKDim, headVDim].
+	// If nil, starts from an all-zero state. Must be floating-point; internally promoted to
+	// Float32 (or Float64 when query is Float64).
+	InitialState Value
+
+	// UseQKL2Norm applies L2 normalization along headKDim (x * rsqrt(sum(x^2) + eps), eps=1e-6)
+	// to query and key before query scaling and recurrence.
+	UseQKL2Norm bool
+
+	// QueryScale scales queries by this factor before the recurrence.
+	//   - 0 (default): 1 / sqrt(headKDim).
+	//   - < 0: disables query scaling (scale = 1.0).
+	//   - > 0: uses this exact scale factor.
+	QueryScale float64
+
+	// TiledKVHeads controls how Q and K heads map to value heads when numVHeads > numKHeads:
+	//   - false (default, HuggingFace / FLA): interleaved [k0, k0, ..., k1, k1, ...]
+	//     (value head h reads kv head h / (numVHeads / numKHeads)).
+	//   - true (llama.cpp / GGUF): tiled [k0, k1, ..., k0, k1, ...]
+	//     (value head h reads kv head h % numKHeads).
+	TiledKVHeads bool
+
+	// ReturnFinalState, when true, asks the backend to return the updated recurrent state
+	// shaped [B, numVHeads, headKDim, headVDim] (Float64 when query is Float64, Float32 otherwise).
+	// When false, finalState is omitted (returned as nil) so backends can skip writing the final
+	// state matrix to memory.
+	ReturnFinalState bool
+
+	// QuantizedMatmuls is an optional optimization hint analogous to
+	// ScaledDotProductAttentionConfig.QuantizedMatmuls: when true, backends with fast
+	// integer/low-precision dot-product kernels may use dynamic quantized matmuls while keeping
+	// the recurrent state in Float32/Float64. Backends that do not support it ignore this flag.
+	QuantizedMatmuls bool
+}
+
 // FusedTopKConfig configures FusedTopK.
 type FusedTopKConfig struct {
 	// Axis is the axis along which to select the top k elements.
@@ -786,6 +854,39 @@ type FusedOps interface {
 		axesLayout AttentionAxesLayout,
 		options *ScaledDotProductAttentionConfig,
 		output Value, statesForVJP []Value, dOutput Value) (dQuery, dKey, dValue Value, err error)
+
+	// FusedLinearAttention computes multi-head causal linear attention and gated delta-rule
+	// recurrences (Simple Linear Attention, Mamba-2/SSD, GLA, DeltaNet, Gated DeltaNet, KDA).
+	//
+	// Per step t = 0..S-1 and head h = 0..numVHeads-1 (with kv head hk mapped from h):
+	//   - Optional L2 norm on q_t, k_t along headKDim (eps=1e-6), followed by q_t *= queryScale.
+	//   - State decay: S <- S * exp(g_t) (scalar per-head or per-key-dim channel-wise, if LogDecay != nil).
+	//   - Update:
+	//     - If Beta != nil (delta rule): delta = (v_t - k_t^T S) * beta_t; S <- S + k_t delta^T
+	//     - If Beta == nil (associative): S <- S + k_t v_t^T
+	//   - Output: o_t = q_t^T S.
+	//
+	// Inputs:
+	//   - query, key: 4D floating-point tensors (Float32, Float64, Float16, or BFloat16) with
+	//     matching dtype and shape [B, S, numKHeads, headKDim] (BSHD) or [B, numKHeads, S, headKDim] (BHSD).
+	//   - value: 4D floating-point tensor with matching dtype and shape [B, S, numVHeads, headVDim] (BSHD)
+	//     or [B, numVHeads, S, headVDim] (BHSD), where numVHeads is a positive multiple of numKHeads.
+	//   - axesLayout: AttentionAxesLayoutBSHD or AttentionAxesLayoutBHSD.
+	//   - options: optional configuration (nil uses defaults). See FusedLinearAttentionConfig.
+	//
+	// Precision:
+	//   - For Float16, BFloat16, and Float32 inputs, internal L2 normalization, decay, state
+	//     accumulation, and delta updates run in Float32 before rounding output back to query's dtype.
+	//   - For Float64 inputs, recurrence math and finalState run in Float64.
+	//
+	// Outputs:
+	//   - output: same shape and dtype as value.
+	//   - finalState: shaped [B, numVHeads, headKDim, headVDim] in Float32 (or Float64 when query
+	//     is Float64) if options != nil && options.ReturnFinalState; otherwise nil.
+	FusedLinearAttention(
+		query, key, value Value,
+		axesLayout AttentionAxesLayout,
+		options *FusedLinearAttentionConfig) (output, finalState Value, err error)
 
 	// QuantizedGather performs a quantized row gather (embedding lookup) with on-the-fly
 	// unpacking / dequantization.
