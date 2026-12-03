@@ -268,7 +268,7 @@ Key design mechanisms:
 | `M1_QKV/Unfused_Seq` | 70.5 µs | 81.2 µs | **53.4 µs** | **1.32×** |
 | `M1_QKV/Fused_Seq` | 44.8 µs | 48.7 µs | **21.0 µs** | **2.13×** |
 
-**End-to-End LLM Generation (`dolly/browse`)**:
+**End-to-End LLM Generation (`dolly/benchmark_generate`)**:
 - Initial `spinPool` prototype A/B (`SPIN_POOL=0` vs `1`):
   - **Gemma 4 E2B** (Ex #5, 356 tok): Prefill `796.0 → 903.7 tok/s` (`+13.5%`), Decode `11.23 → 11.60 tok/s` (`+3.3%`).
   - **Gemma 4 E2B** (9 warm ex, `gen=64`): Prefill `595.5 → 606.7 tok/s` (`+1.9%`), Decode `11.40 → 11.46 tok/s`.

@@ -40,12 +40,12 @@ Run from `/home/janpf/Projects/gomlx/go-huggingface`:
 
 ```bash
 # Side-by-side 10-example benchmark vs Ollama (BF16 CPU)
-GOEXPERIMENT=simd GOMLX_BACKEND=go go run ./examples/dolly/browse \
+GOEXPERIMENT=simd GOMLX_BACKEND=go go run ./examples/dolly/benchmark_generate \
   -model=google/gemma-4-E2B-it -ex=1 -n=10 -gen_tokens=64 \
   -ollama=gemma4:e2b-it-bf16 -mmap=false
 
 # Single-example focused prefill/decode profiling
-GOEXPERIMENT=simd GOMLX_BACKEND=go go run ./examples/dolly/browse \
+GOEXPERIMENT=simd GOMLX_BACKEND=go go run ./examples/dolly/benchmark_generate \
   -model=google/gemma-4-E2B-it -ex=4 -n=2 -gen_tokens=32 -mmap=false \
   -cpuprof=/tmp/gemma4.prof
 ```
@@ -517,7 +517,7 @@ To guarantee ~100% deterministic 2 MiB Transparent Huge Page backing for pre-pac
 
 ## 12. Round 2 — Graph-Level Attention / KVCache / RoPE / Linear-Attention & General `gobackend` Hot Paths
 
-In Round 2 we expanded profiling beyond Gemma 4 E2B (`kv_heads=1`) to multi-KV-head GQA and hybrid linear-attention models (**Gemma 4 E4B** with `kv_heads=2`, 42 layers, and **Qwen3.5-4B** with 24 Gated DeltaNet `linear_attn` + 8 gated GQA `kv_heads=4` layers), using both `go-huggingface/examples/dolly/browse` and `go-huggingface/modeltests`.
+In Round 2 we expanded profiling beyond Gemma 4 E2B (`kv_heads=1`) to multi-KV-head GQA and hybrid linear-attention models (**Gemma 4 E4B** with `kv_heads=2`, 42 layers, and **Qwen3.5-4B** with 24 Gated DeltaNet `linear_attn` + 8 gated GQA `kv_heads=4` layers), using both `go-huggingface/examples/dolly/benchmark_generate` and `go-huggingface/modeltests`.
 
 ### Root Causes Identified by Profiling
 1. **Disabled Zero-Copy `WithSeqLens` Decode on HuggingFace Models**: `kvcache.NewKVCache()` defaulted `SinkPositions: 4`, while `transformer.buildCachedAttention` required `SinkPositions == 0` for `WithSeqLens` decode. Because `go-huggingface` left `SinkPositions` at `4`, all HF models emitted dense `(Bool)[1, 1, 1, cacheLen]` attention masks every decode step instead of zero-copy `WithSeqLens` decode.
