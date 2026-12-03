@@ -1,4 +1,10 @@
-## v0.1.37 - 2026-12-01
+## Unreleased
+
+- 2026-12-03:
+  - Added `OpTypeFusedLinearAttention` and `FusedOps.FusedLinearAttention(query, key, value, axesLayout, options *FusedLinearAttentionConfig)` (`optype.go`, `ops_fused.go`, `notimplemented/function.go`, `shapeinference/linear_attention.go`, `internal/gobackend/fusedops/linear_attention.go`, `support/backendtest/fused_linear_attention.go`):
+    - Extensible `FusedLinearAttentionConfig` struct (`LogDecay`, `Beta`, `InitialState`, `UseQKL2Norm`, `QueryScale`, `TiledKVHeads`, `ReturnFinalState`, `QuantizedMatmuls`) unifying all 6 linear-attention / state-space variants (standard linear attention, GLA scalar decay, KDA channel-wise decay, DeltaNet, Gated DeltaNet, and KDA DeltaNet), both `AxesLayoutBSHD` and `AxesLayoutBHSD`, Grouped Value Attention (interleaved or tiled), fused Q/K L2 normalization, optional `InitialState` and `FinalState`, dynamic batch/sequence dimensions, and all 4 float dtypes (`Float32`, `Float64`, `Float16`, `BFloat16`, with optional mixed-precision float `LogDecay`/`Beta`/`InitialState`).
+    - Implemented parallelized `"go"` backend `FusedLinearAttention` kernel across all 4 float dtypes and variants.
+    - Added 11 compliance test cases (`TestCompliance/FusedOps/FusedLinearAttention/*`) in `support/backendtest`.
 
 ## v0.1.37 - 2026-12-01
 

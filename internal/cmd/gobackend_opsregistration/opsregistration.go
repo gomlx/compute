@@ -180,6 +180,8 @@ func normalizeParameterTypes(method *backendparser.Method) {
 				param.Type = "*compute.Quantization"
 			case "*ScaledDotProductAttentionConfig":
 				param.Type = "*compute.ScaledDotProductAttentionConfig"
+			case "*FusedLinearAttentionConfig":
+				param.Type = "*compute.FusedLinearAttentionConfig"
 			}
 		}
 	}

@@ -409,6 +409,14 @@ func (f *Function) FusedLayerNormVJP(x compute.Value, dOutput compute.Value, gam
 	return RegisterFusedLayerNormVJP.Fn(f, x, dOutput, gamma, beta, config)
 }
 
+func (f *Function) FusedLinearAttention(query compute.Value, key compute.Value, value compute.Value, axesLayout compute.AttentionAxesLayout, options *compute.FusedLinearAttentionConfig) (output compute.Value, finalState compute.Value, err error) {
+	if RegisterFusedLinearAttention.Fn == nil {
+		// Operation not registered, fallback to notimplemented.Function, which will return the appropriate error.
+		return f.Function.FusedLinearAttention(query, key, value, axesLayout, options)
+	}
+	return RegisterFusedLinearAttention.Fn(f, query, key, value, axesLayout, options)
+}
+
 func (f *Function) FusedQuantizedDense(x compute.Value, weight compute.Value, bias compute.Value, options compute.FusedQuantizedDenseConfig) (compute.Value, error) {
 	if RegisterFusedQuantizedDense.Fn == nil {
 		// Operation not registered, fallback to notimplemented.Function, which will return the appropriate error.
@@ -1176,6 +1184,9 @@ var (
 	}
 	RegisterFusedLayerNormVJP = OpHandlerRegistration[func(f *Function, x compute.Value, dOutput compute.Value, gamma compute.Value, beta compute.Value, config compute.FusedLayerNormConfig) (dx compute.Value, dGamma compute.Value, dBeta compute.Value, err error)]{
 		Method: "FusedLayerNormVJP",
+	}
+	RegisterFusedLinearAttention = OpHandlerRegistration[func(f *Function, query compute.Value, key compute.Value, value compute.Value, axesLayout compute.AttentionAxesLayout, options *compute.FusedLinearAttentionConfig) (output compute.Value, finalState compute.Value, err error)]{
+		Method: "FusedLinearAttention",
 	}
 	RegisterFusedQuantizedDense = OpHandlerRegistration[func(f *Function, x compute.Value, weight compute.Value, bias compute.Value, options compute.FusedQuantizedDenseConfig) (compute.Value, error)]{
 		Method: "FusedQuantizedDense",

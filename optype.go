@@ -162,6 +162,7 @@ const (
 	OpTypeFusedDenseVJP
 	OpTypeFusedScaledDotProductAttention
 	OpTypeFusedScaledDotProductAttentionVJP
+	OpTypeFusedLinearAttention
 	OpTypeFusedAttentionQKVProjection
 	OpTypeFusedRoPE
 	OpTypeFusedQuantizedDense

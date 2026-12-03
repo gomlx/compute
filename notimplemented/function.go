@@ -135,6 +135,10 @@ func (f Function) FusedScaledDotProductAttentionVJP(query, key, value compute.Va
 	return nil, nil, nil, errors.Wrapf(compute.ErrNotImplemented, "FusedScaledDotProductAttentionVJP not implemented by this backend")
 }
 
+func (f Function) FusedLinearAttention(query, key, value compute.Value, axesLayout compute.AttentionAxesLayout, options *compute.FusedLinearAttentionConfig) (output, finalState compute.Value, err error) {
+	return nil, nil, f.baseErrFn(compute.OpTypeFusedLinearAttention)
+}
+
 func (f Function) FusedDenseVJP(x, weight, bias, y, dOutput compute.Value, options compute.DenseConfig) (dx, dWeight, dBias compute.Value, err error) {
 	return nil, nil, nil, f.baseErrFn(compute.OpTypeFusedDenseVJP)
 }
