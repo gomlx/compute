@@ -25,6 +25,9 @@ func RunAllBenchmarks(b *testing.B, backend compute.Backend) {
 	b.Run("ScaledDotProductAttention", func(b *testing.B) {
 		BenchmarkScaledDotProductAttention(b, backend)
 	})
+	b.Run("LinearAttention", func(b *testing.B) {
+		BenchmarkLinearAttention(b, backend)
+	})
 	b.Run("FusedActivation", func(b *testing.B) {
 		BenchmarkFusedActivation(b, backend)
 	})
@@ -1086,6 +1089,126 @@ func BenchmarkRoPE(b *testing.B, backend compute.Backend) {
 					b.Skipf("Skipping Decomposed RoPE benchmark: %+v", err)
 				}
 				b.Fatalf("Failed to create Decomposed RoPE benchmark: %+v", err)
+			}
+			defer be.exec.Finalize()
+			be.run(b)
+		})
+	}
+}
+
+// BenchmarkLinearAttention benchmarks FusedLinearAttention across Qwen3.5 Gated DeltaNet
+// decode, prefill, long-context, BF16, and channel-decay (KDA) shapes.
+func BenchmarkLinearAttention(b *testing.B, backend compute.Backend) {
+	if !backend.Capabilities().Operations[compute.OpTypeFusedLinearAttention] {
+		b.Skip("Backend does not support FusedLinearAttention")
+	}
+
+	type benchCase struct {
+		name             string
+		batch, seq       int
+		numKHeads        int
+		numVHeads        int
+		headKDim         int
+		headVDim         int
+		dtype            dtypes.DType
+		hasDecay         bool
+		channelDecay     bool
+		hasBeta          bool
+		hasInitState     bool
+		returnFinalState bool
+	}
+
+	cases := []benchCase{
+		{"Qwen35_Decode_S1_F32", 1, 1, 16, 32, 128, 128, dtypes.Float32, true, false, true, true, true},
+		{"Qwen35_Prefill_S64_NoState_F32", 1, 64, 16, 32, 128, 128, dtypes.Float32, true, false, true, false, false},
+		{"Qwen35_Prefill_S70_NoState_BF16", 1, 70, 16, 32, 128, 128, dtypes.BFloat16, true, false, true, false, false},
+		{"Qwen35_Prefill_S256_WithState_F32", 1, 256, 16, 32, 128, 128, dtypes.Float32, true, false, true, false, true},
+		{"Qwen35_Prefill_S512_NoState_F32", 1, 512, 16, 32, 128, 128, dtypes.Float32, true, false, true, false, false},
+		{"KDA_ChannelDecay_S64_F32", 1, 64, 16, 16, 64, 64, dtypes.Float32, true, true, true, false, true},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			if !backend.Capabilities().DTypes[tc.dtype] {
+				b.Skipf("Backend does not support dtype %s", tc.dtype)
+			}
+
+			qShape := shapes.Make(tc.dtype, tc.batch, tc.seq, tc.numKHeads, tc.headKDim)
+			vShape := shapes.Make(tc.dtype, tc.batch, tc.seq, tc.numVHeads, tc.headVDim)
+			inShapes := []shapes.Shape{qShape, qShape, vShape}
+
+			var qData, kData, vData any
+			switch tc.dtype {
+			case dtypes.Float32:
+				qData = randomFloat32(qShape.Size())
+				kData = randomFloat32(qShape.Size())
+				vData = randomFloat32(vShape.Size())
+			case dtypes.BFloat16:
+				qData = randomBFloat16(qShape.Size())
+				kData = randomBFloat16(qShape.Size())
+				vData = randomBFloat16(vShape.Size())
+			}
+			inDatas := []any{qData, kData, vData}
+
+			gIdx, betaIdx, stateIdx := -1, -1, -1
+			if tc.hasDecay {
+				var gShape shapes.Shape
+				if tc.channelDecay {
+					gShape = shapes.Make(dtypes.Float32, tc.batch, tc.seq, tc.numVHeads, tc.headKDim)
+				} else {
+					gShape = shapes.Make(dtypes.Float32, tc.batch, tc.seq, tc.numVHeads)
+				}
+				gRaw := randomFloat32(gShape.Size())
+				for i, x := range gRaw {
+					if x > 0 {
+						x = -x
+					}
+					gRaw[i] = x*0.2 - 0.05
+				}
+				gIdx = len(inShapes)
+				inShapes = append(inShapes, gShape)
+				inDatas = append(inDatas, gRaw)
+			}
+			if tc.hasBeta {
+				bShape := shapes.Make(dtypes.Float32, tc.batch, tc.seq, tc.numVHeads)
+				bRaw := randomFloat32(bShape.Size())
+				for i, x := range bRaw {
+					bRaw[i] = 0.5 + 0.4*x
+				}
+				betaIdx = len(inShapes)
+				inShapes = append(inShapes, bShape)
+				inDatas = append(inDatas, bRaw)
+			}
+			if tc.hasInitState {
+				sShape := shapes.Make(dtypes.Float32, tc.batch, tc.numVHeads, tc.headKDim, tc.headVDim)
+				stateIdx = len(inShapes)
+				inShapes = append(inShapes, sShape)
+				inDatas = append(inDatas, randomFloat32(sShape.Size()))
+			}
+
+			be, err := newBenchExec(backend, inShapes, inDatas,
+				func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					cfg := &compute.FusedLinearAttentionConfig{
+						UseQKL2Norm:      true,
+						ReturnFinalState: tc.returnFinalState,
+					}
+					if gIdx >= 0 {
+						cfg.LogDecay = params[gIdx]
+					}
+					if betaIdx >= 0 {
+						cfg.Beta = params[betaIdx]
+					}
+					if stateIdx >= 0 {
+						cfg.InitialState = params[stateIdx]
+					}
+					out, _, err := f.FusedLinearAttention(params[0], params[1], params[2], compute.AttentionAxesLayoutBSHD, cfg)
+					return out, err
+				})
+			if err != nil {
+				if errors.Is(err, compute.ErrNotImplemented) {
+					b.Skipf("Skipping LinearAttention benchmark: %+v", err)
+				}
+				b.Fatalf("Failed to create LinearAttention benchmark: %+v", err)
 			}
 			defer be.exec.Finalize()
 			be.run(b)
