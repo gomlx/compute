@@ -123,7 +123,7 @@ Whenever printing an error, use `"%+v"` format so the full stack is printed.
 - Use the locally defined `support/testutil` for test utilities for equality (or InDelta or InRelativeDelta comparisons of buffers, etc.).
 - **Standard Benchmarks**:
   - `support/backendtest` also provides a standard benchmark suite (call `backendtest.RunAllBenchmarks(b *testing.B, backend compute.Backend)` in `support/backendtest/benchmarks.go`).
-  - Includes benchmarks for standard operations (`BenchmarkDotGeneral`, `BenchmarkConvGeneral`, `BenchmarkDense`, `BenchmarkQuantizedDense`, `BenchmarkSoftmax`, `BenchmarkGelu`, `BenchmarkLayerNorm`, `BenchmarkRoPE`).
+  - Includes benchmarks for standard operations (`BenchmarkDotGeneral`, `BenchmarkConvGeneral`, `BenchmarkDense`, `BenchmarkQuantizedDense`, `BenchmarkSoftmax`, `BenchmarkGelu`, `BenchmarkLayerNorm`, `BenchmarkLinearAttention`, `BenchmarkRoPE`).
   - **How to run**: `support/backendtest` is backend-agnostic and does not instantiate a backend directly. Run benchmarks via a concrete backend package (e.g. `gobackend`), for example:
     ```bash
     # Run all benchmarks on the Go backend:
