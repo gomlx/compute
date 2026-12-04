@@ -1118,10 +1118,16 @@ func TestQuantizedCacheBalancedPolicy(t *testing.T) {
 	}
 
 	t.Run("RatioCap_Q2K_ModeB", func(t *testing.T) {
-		// Q2_K (+3.57x extra) exceeds 2.0x ratio: skipped in balanced, cached in always.
-		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 256, 32, true, true, false, false)
-		checkGGML(t, "quantized_cache=always", compute.GGMLQ2_K, 256, 32, true, true, true, true)
+		// Q2_K in compact Uint4F16 is 2.29x raw:
+		// - non-donated (+2.29x extra > 2.0x): skipped in balanced, cached (raw kept) in always.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 256, 32, true, false, false, false)
+		checkGGML(t, "quantized_cache=always", compute.GGMLQ2_K, 256, 32, true, false, true, false)
 		checkGGML(t, "quantized_cache=never", compute.GGMLQ2_K, 256, 32, true, true, false, false)
+		// - small donated (+1.29x extra <= 2.0x and <= 4 MiB): cached and raw released in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 256, 32, true, true, true, true)
+		// - large donated (K=1024, N=8192 -> 6.0 MiB > 4 MiB and +1.29x extra > 0.5x compact threshold): skipped in balanced, cached in always.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 1024, 8192, true, true, false, false)
+		checkGGML(t, "quantized_cache=always", compute.GGMLQ2_K, 1024, 8192, true, true, true, true)
 	})
 
 	t.Run("RatioCap_ModeA_Float32", func(t *testing.T) {
@@ -1131,20 +1137,27 @@ func TestQuantizedCacheBalancedPolicy(t *testing.T) {
 		checkGGML(t, "quantized_cache=never", compute.GGMLQ4_K, 256, 32, false, true, false, false)
 	})
 
-	t.Run("PerWeightSizeCap_4MiB", func(t *testing.T) {
-		// Q8_0 with K=1024, N=3584 -> 224 strips * 32 subblocks * 640 B = 4,587,520 B (> 4 MiB),
-		// even though net extra ratio is only +0.18x!
-		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 1024, 3584, true, true, false, false)
-		checkGGML(t, "quantized_cache=always", compute.GGMLQ8_0, 1024, 3584, true, true, true, true)
+	t.Run("CompactLargeDonatedVsNonDonated", func(t *testing.T) {
+		// Large donated Q8_0 (K=1024, N=4608 -> ~5.0 MiB > 4 MiB) is 1.00x raw in Uint8F16Sym (<= 1.75x):
+		// cached and raw released in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 1024, 4608, true, true, true, true)
+		// Large donated Q4_K (K=1024, N=8192 -> ~5.2 MiB > 4 MiB) is 1.11x raw in Uint4F16 (<= 1.75x):
+		// cached and raw released in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_K, 1024, 8192, true, true, true, true)
+		// Large non-donated Q4_K (e.g. tied token_embd/lm_head, 1.11x raw <= 1.75x):
+		// cached (raw kept for gather) in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_K, 1024, 8192, true, false, true, false)
+		// Large non-donated Q8_0 (1.00x raw <= 1.75x): cached (raw kept) in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 1024, 4608, true, false, true, false)
+		checkGGML(t, "quantized_cache=never", compute.GGMLQ8_0, 1024, 4608, true, false, false, false)
 	})
 
 	t.Run("DonatedVsNonDonated", func(t *testing.T) {
-		// Q4_0 donated: +1.22x extra <= 2.0x -> cached and raw released in balanced.
+		// Small Q4_0 donated (+0.11x extra): cached and raw released in balanced.
 		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_0, 64, 32, true, true, true, true)
-		// Q4_0 non-donated: raw not freed -> +2.22x extra > 2.0x -> skipped in balanced, cached (raw kept) in always.
-		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_0, 64, 32, true, false, false, false)
-		checkGGML(t, "quantized_cache=always", compute.GGMLQ4_0, 64, 32, true, false, true, false)
-		// Q8_0 non-donated: +1.18x extra <= 2.0x -> cached (raw kept!) in balanced.
+		// Small Q4_0 non-donated (+1.11x extra <= 2.0x and <= 4 MiB): cached (raw kept) in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_0, 64, 32, true, false, true, false)
+		// Small Q8_0 non-donated (+1.00x extra <= 2.0x and <= 4 MiB): cached (raw kept) in balanced.
 		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 64, 32, true, false, true, false)
 	})
 }

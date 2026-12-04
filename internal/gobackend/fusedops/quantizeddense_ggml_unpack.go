@@ -45,22 +45,35 @@ func init() {
 	}
 }
 
-func ggmlPanelSpec(wType compute.GGMLQuantType) (subBlockSize int, wideUnsigned bool, ok bool) {
+func ggmlPanelSpec(wType compute.GGMLQuantType, K int) (subBlockSize int, format gobackend.QuantizedPanelFormat, symOffset float32, wideUnsigned bool, ok bool) {
 	switch wType {
-	case compute.GGMLQ4_0, compute.GGMLQ4_1, compute.GGMLQ5_0, compute.GGMLQ5_1,
-		compute.GGMLQ4_K, compute.GGMLQ5_K:
-		return 32, false, true
-	case compute.GGMLQ8_0, compute.GGMLIQ4NL, compute.GGMLQ8_K:
-		return 32, true, true
-	case compute.GGMLQ2_K, compute.GGMLQ3_K, compute.GGMLQ6_K:
-		return 16, false, true
+	case compute.GGMLQ4_0, compute.GGMLQ4_1, compute.GGMLQ4_K:
+		return 32, gobackend.QuantizedPanelUint4F16, 0, false, true
+	case compute.GGMLQ2_K, compute.GGMLQ3_K:
+		return 16, gobackend.QuantizedPanelUint4F16, 0, false, true
+	case compute.GGMLQ5_0:
+		if (K/32)%2 == 0 {
+			return 32, gobackend.QuantizedPanelUint8F16Sym, -16.0, false, true
+		}
+		return 32, gobackend.QuantizedPanelUint8F16, 0, false, true
+	case compute.GGMLQ5_1, compute.GGMLQ5_K:
+		return 32, gobackend.QuantizedPanelUint8F16, 0, false, true
+	case compute.GGMLQ6_K:
+		return 16, gobackend.QuantizedPanelUint8F16Sym, -32.0, false, true
+	case compute.GGMLQ8_0, compute.GGMLIQ4NL:
+		if (K/32)%2 == 0 {
+			return 32, gobackend.QuantizedPanelUint8F16Sym, -128.0, true, true
+		}
+		return 32, gobackend.QuantizedPanelUint8F16, 0, true, true
+	case compute.GGMLQ8_K:
+		return 32, gobackend.QuantizedPanelUint8F16Sym, -128.0, true, true
 	default:
-		return 0, false, false
+		return 0, gobackend.QuantizedPanelUint8F32, 0, false, false
 	}
 }
 
 func canCacheGGMLPanel(wType compute.GGMLQuantType, K, N int) bool {
-	subBlockSize, _, ok := ggmlPanelSpec(wType)
+	subBlockSize, _, _, _, ok := ggmlPanelSpec(wType, K)
 	return ok && K > 0 && N > 0 && K%subBlockSize == 0
 }
 
@@ -82,15 +95,14 @@ func execQuantizedDenseGGMLPanel(
 	if M < quantizedPanelMinM || K == 0 || N == 0 {
 		return false, nil
 	}
-	subBlockSize, wideUnsigned, ok := ggmlPanelSpec(wType)
+	subBlockSize, panelFmt, symOffset, wideUnsigned, ok := ggmlPanelSpec(wType, K)
 	if !ok || K%subBlockSize != 0 {
 		return false, nil
 	}
 
 	numSubBlocks := K / subBlockSize
 	quadsPerSubBlk := subBlockSize / 4
-	subBlkBytes := QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
-	stripBytes := numSubBlocks * subBlkBytes
+	stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, quadsPerSubBlk)
 	q8KSuperBlocks := wType.ValuesPerBlock() == 256
 
 	var (
@@ -145,8 +157,8 @@ func execQuantizedDenseGGMLPanel(
 			bytesPerRowW := wBuf.RawShape.Dimensions[1]
 			p := backend.AllocConstantBytes(wConstantData, totalStrips*stripBytes)
 			unpackGGMLWeightStrips(
-				backend, weights, bytesPerRowW, wType,
-				0, N, numSubBlocks, subBlkBytes, p,
+				backend, weights, bytesPerRowW, wType, panelFmt,
+				0, N, stripBytes, p,
 			)
 			return p
 		})
@@ -168,6 +180,8 @@ func execQuantizedDenseGGMLPanel(
 			KPadded:        K,
 			NumSubBlocks:   numSubBlocks,
 			QuadsPerSubBlk: quadsPerSubBlk,
+			Format:         panelFmt,
+			SymOffset:      symOffset,
 			WideUnsigned:   wideUnsigned,
 			ActFn:          inTileAct,
 		}
@@ -175,7 +189,7 @@ func execQuantizedDenseGGMLPanel(
 		return true, nil
 	}
 
-	colChunk := selectQuantizedPanelColChunk(N, numSubBlocks, quadsPerSubBlk)
+	colChunk := selectQuantizedPanelColChunk(N, stripBytes)
 	maxStrips := (colChunk + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 
 	panelBuf, err := backend.GetBuffer(shapes.Make(dtypes.Uint8, maxStrips*stripBytes))
@@ -191,8 +205,8 @@ func execQuantizedDenseGGMLPanel(
 		chunkCols := min(colChunk, N-nStart)
 		numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 		unpackGGMLWeightStrips(
-			backend, weights, bytesPerRowW, wType,
-			nStart, chunkCols, numSubBlocks, subBlkBytes,
+			backend, weights, bytesPerRowW, wType, panelFmt,
+			nStart, chunkCols, stripBytes,
 			panel[:numStrips*stripBytes],
 		)
 
@@ -214,6 +228,8 @@ func execQuantizedDenseGGMLPanel(
 			KPadded:        K,
 			NumSubBlocks:   numSubBlocks,
 			QuadsPerSubBlk: quadsPerSubBlk,
+			Format:         panelFmt,
+			SymOffset:      symOffset,
 			WideUnsigned:   wideUnsigned,
 			ActFn:          inTileAct,
 		}
@@ -428,10 +444,34 @@ func unpackGGMLQuantizedActivations(
 	unpackRows(0, M)
 }
 
-func writeStripSubBlock32(sb []uint8, col int, u0, u1, u2, u3 uint64, dw, mw float32) {
-	_ = sb[639]
+func writeStripSubBlock32Uint4F16(sb []uint8, col int, u0, u1, u2, u3 uint64, dwBits, mwBits uint16) {
+	_ = sb[319]
 	col &= 15
-	p := (*[160]uint32)(unsafe.Pointer(&sb[0]))
+	p := (*[64]uint32)(unsafe.Pointer(&sb[0]))
+	p[0*16+col] = uint32(u0) | (uint32(u0>>32) << 4)
+	p[1*16+col] = uint32(u1) | (uint32(u1>>32) << 4)
+	p[2*16+col] = uint32(u2) | (uint32(u2>>32) << 4)
+	p[3*16+col] = uint32(u3) | (uint32(u3>>32) << 4)
+	h := (*[32]uint16)(unsafe.Pointer(&sb[256]))
+	h[col] = dwBits
+	h[16+col] = mwBits
+}
+
+func writeStripSubBlock16Uint4F16(sb []uint8, col int, u0, u1 uint64, dwBits, mwBits uint16) {
+	_ = sb[191]
+	col &= 15
+	p := (*[32]uint32)(unsafe.Pointer(&sb[0]))
+	p[0*16+col] = uint32(u0) | (uint32(u0>>32) << 4)
+	p[1*16+col] = uint32(u1) | (uint32(u1>>32) << 4)
+	h := (*[32]uint16)(unsafe.Pointer(&sb[128]))
+	h[col] = dwBits
+	h[16+col] = mwBits
+}
+
+func writeStripSubBlock32Uint8F16(sb []uint8, col int, u0, u1, u2, u3 uint64, dwBits, mwBits uint16) {
+	_ = sb[575]
+	col &= 15
+	p := (*[128]uint32)(unsafe.Pointer(&sb[0]))
 	p[0*16+col] = uint32(u0)
 	p[1*16+col] = uint32(u0 >> 32)
 	p[2*16+col] = uint32(u1)
@@ -440,20 +480,37 @@ func writeStripSubBlock32(sb []uint8, col int, u0, u1, u2, u3 uint64, dw, mw flo
 	p[5*16+col] = uint32(u2 >> 32)
 	p[6*16+col] = uint32(u3)
 	p[7*16+col] = uint32(u3 >> 32)
-	p[128+col] = math.Float32bits(dw)
-	p[144+col] = math.Float32bits(mw)
+	h := (*[32]uint16)(unsafe.Pointer(&sb[512]))
+	h[col] = dwBits
+	h[16+col] = mwBits
 }
 
-func writeStripSubBlock16(sb []uint8, col int, u0, u1 uint64, dw, mw float32) {
-	_ = sb[383]
+func writeStripSubBlockPair32Uint8F16Sym(pb []uint8, half, col int, u0, u1, u2, u3 uint64, dwBits uint16) {
+	_ = pb[1087]
 	col &= 15
-	p := (*[96]uint32)(unsafe.Pointer(&sb[0]))
+	p := (*[128]uint32)(unsafe.Pointer(&pb[half*512]))
 	p[0*16+col] = uint32(u0)
 	p[1*16+col] = uint32(u0 >> 32)
 	p[2*16+col] = uint32(u1)
 	p[3*16+col] = uint32(u1 >> 32)
-	p[64+col] = math.Float32bits(dw)
-	p[80+col] = math.Float32bits(mw)
+	p[4*16+col] = uint32(u2)
+	p[5*16+col] = uint32(u2 >> 32)
+	p[6*16+col] = uint32(u3)
+	p[7*16+col] = uint32(u3 >> 32)
+	h := (*[32]uint16)(unsafe.Pointer(&pb[1024]))
+	h[half*16+col] = dwBits
+}
+
+func writeStripSubBlockPair16Uint8F16Sym(pb []uint8, half, col int, u0, u1 uint64, dwBits uint16) {
+	_ = pb[575]
+	col &= 15
+	p := (*[64]uint32)(unsafe.Pointer(&pb[half*256]))
+	p[0*16+col] = uint32(u0)
+	p[1*16+col] = uint32(u0 >> 32)
+	p[2*16+col] = uint32(u1)
+	p[3*16+col] = uint32(u1 >> 32)
+	h := (*[32]uint16)(unsafe.Pointer(&pb[512]))
+	h[half*16+col] = dwBits
 }
 
 func unpackGGMLWeightStrips(
@@ -461,10 +518,10 @@ func unpackGGMLWeightStrips(
 	weights []uint8,
 	bytesPerRowW int,
 	wType compute.GGMLQuantType,
-	nStart, chunkCols, numSubBlocks, subBlkBytes int,
+	panelFmt gobackend.QuantizedPanelFormat,
+	nStart, chunkCols, stripBytes int,
 	panel []uint8,
 ) {
-	stripBytes := numSubBlocks * subBlkBytes
 	numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 
 	unpackRange := func(sStart, sEnd int) {
@@ -475,10 +532,84 @@ func unpackGGMLWeightStrips(
 			if validCols < QuantizedPanelStripCols {
 				clear(strip)
 			}
+			// L1d-friendly block-outer loops for the dominant LLM weight formats (Q4_K and Q8_0):
+			// keeps each sub-block / super-block slice (1-2.5 KiB) hot in L1d across all 16 columns.
+			if wType == compute.GGMLQ4_K && panelFmt == gobackend.QuantizedPanelUint4F16 {
+				const wBytes = 144
+				nblocks := bytesPerRowW / wBytes
+				for b := range nblocks {
+					subBase := b * 8
+					bOff := b * wBytes
+					for c := range validCols {
+						rowBase := (col0+c)*bytesPerRowW + bOff
+						wb := weights[rowBase : rowBase+wBytes]
+						dW := ggmlFp16LE(wb[0], wb[1])
+						dminW := ggmlFp16LE(wb[2], wb[3])
+						scales := wb[4:16]
+						qs := wb[16:144]
+						for chunk := range 4 {
+							is := chunk * 2
+							sc1, m1 := getScaleMinK4(is, scales)
+							sc2, m2 := getScaleMinK4(is+1, scales)
+							qOff := chunk * 32
+							q0 := binary.LittleEndian.Uint64(qs[qOff : qOff+8])
+							q1 := binary.LittleEndian.Uint64(qs[qOff+8 : qOff+16])
+							q2 := binary.LittleEndian.Uint64(qs[qOff+16 : qOff+24])
+							q3 := binary.LittleEndian.Uint64(qs[qOff+24 : qOff+32])
+
+							s0 := subBase + is
+							writeStripSubBlock32Uint4F16(
+								strip[s0*320:(s0+1)*320], c,
+								q0&swarMask0F, q1&swarMask0F, q2&swarMask0F, q3&swarMask0F,
+								float16.FromFloat32(dW*float32(sc1)).Bits(),
+								float16.FromFloat32(-dminW*float32(m1)).Bits(),
+							)
+							s1 := s0 + 1
+							writeStripSubBlock32Uint4F16(
+								strip[s1*320:(s1+1)*320], c,
+								(q0>>4)&swarMask0F, (q1>>4)&swarMask0F, (q2>>4)&swarMask0F, (q3>>4)&swarMask0F,
+								float16.FromFloat32(dW*float32(sc2)).Bits(),
+								float16.FromFloat32(-dminW*float32(m2)).Bits(),
+							)
+						}
+					}
+				}
+				continue
+			}
+			if wType == compute.GGMLQ8_0 && panelFmt == gobackend.QuantizedPanelUint8F16Sym {
+				const wBytes = 34
+				numPairs := (bytesPerRowW / wBytes) / 2
+				for p := range numPairs {
+					pb := strip[p*1088 : (p+1)*1088]
+					pOff := p * 2 * wBytes
+					for c := range validCols {
+						rowBase := (col0+c)*bytesPerRowW + pOff
+						wb0 := weights[rowBase : rowBase+wBytes]
+						writeStripSubBlockPair32Uint8F16Sym(
+							pb, 0, c,
+							binary.LittleEndian.Uint64(wb0[2:10])^swarMask80,
+							binary.LittleEndian.Uint64(wb0[10:18])^swarMask80,
+							binary.LittleEndian.Uint64(wb0[18:26])^swarMask80,
+							binary.LittleEndian.Uint64(wb0[26:34])^swarMask80,
+							binary.LittleEndian.Uint16(wb0[0:2]),
+						)
+						wb1 := weights[rowBase+wBytes : rowBase+2*wBytes]
+						writeStripSubBlockPair32Uint8F16Sym(
+							pb, 1, c,
+							binary.LittleEndian.Uint64(wb1[2:10])^swarMask80,
+							binary.LittleEndian.Uint64(wb1[10:18])^swarMask80,
+							binary.LittleEndian.Uint64(wb1[18:26])^swarMask80,
+							binary.LittleEndian.Uint64(wb1[26:34])^swarMask80,
+							binary.LittleEndian.Uint16(wb1[0:2]),
+						)
+					}
+				}
+				continue
+			}
 			for c := range validCols {
 				n := col0 + c
 				wRow := weights[n*bytesPerRowW : (n+1)*bytesPerRowW]
-				unpackGGMLRowToStripCol(wRow, wType, strip, c)
+				unpackGGMLRowToStripCol(wRow, wType, panelFmt, strip, c)
 			}
 		}
 	}
@@ -491,11 +622,23 @@ func unpackGGMLWeightStrips(
 	}
 }
 
-func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []uint8, col int) {
+func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, panelFmt gobackend.QuantizedPanelFormat, strip []uint8, col int) {
 	switch wType {
 	case compute.GGMLQ8_0:
 		const wBytes = 34
 		nblocks := len(wRow) / wBytes
+		if panelFmt == gobackend.QuantizedPanelUint8F16Sym {
+			for b := range nblocks {
+				wb := wRow[b*wBytes : (b+1)*wBytes]
+				u0 := binary.LittleEndian.Uint64(wb[2:10]) ^ swarMask80
+				u1 := binary.LittleEndian.Uint64(wb[10:18]) ^ swarMask80
+				u2 := binary.LittleEndian.Uint64(wb[18:26]) ^ swarMask80
+				u3 := binary.LittleEndian.Uint64(wb[26:34]) ^ swarMask80
+				p := b / 2
+				writeStripSubBlockPair32Uint8F16Sym(strip[p*1088:(p+1)*1088], b&1, col, u0, u1, u2, u3, binary.LittleEndian.Uint16(wb[0:2]))
+			}
+			return
+		}
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
 			dW := ggmlFp16LE(wb[0], wb[1])
@@ -503,7 +646,7 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 			u1 := binary.LittleEndian.Uint64(wb[10:18]) ^ swarMask80
 			u2 := binary.LittleEndian.Uint64(wb[18:26]) ^ swarMask80
 			u3 := binary.LittleEndian.Uint64(wb[26:34]) ^ swarMask80
-			writeStripSubBlock32(strip[b*640:(b+1)*640], col, u0, u1, u2, u3, dW, -128.0*dW)
+			writeStripSubBlock32Uint8F16(strip[b*576:(b+1)*576], col, u0, u1, u2, u3, binary.LittleEndian.Uint16(wb[0:2]), float16.FromFloat32(-128.0*dW).Bits())
 		}
 
 	case compute.GGMLQ4_0:
@@ -514,11 +657,12 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 			dW := ggmlFp16LE(wb[0], wb[1])
 			lo0 := binary.LittleEndian.Uint64(wb[2:10])
 			lo1 := binary.LittleEndian.Uint64(wb[10:18])
-			writeStripSubBlock32(
-				strip[b*640:(b+1)*640], col,
+			writeStripSubBlock32Uint4F16(
+				strip[b*320:(b+1)*320], col,
 				lo0&swarMask0F, lo1&swarMask0F,
 				(lo0>>4)&swarMask0F, (lo1>>4)&swarMask0F,
-				dW, -8.0*dW,
+				binary.LittleEndian.Uint16(wb[0:2]),
+				float16.FromFloat32(-8.0*dW).Bits(),
 			)
 		}
 
@@ -527,21 +671,34 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 		nblocks := len(wRow) / wBytes
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
-			dW := ggmlFp16LE(wb[0], wb[1])
-			mW := ggmlFp16LE(wb[2], wb[3])
 			lo0 := binary.LittleEndian.Uint64(wb[4:12])
 			lo1 := binary.LittleEndian.Uint64(wb[12:20])
-			writeStripSubBlock32(
-				strip[b*640:(b+1)*640], col,
+			writeStripSubBlock32Uint4F16(
+				strip[b*320:(b+1)*320], col,
 				lo0&swarMask0F, lo1&swarMask0F,
 				(lo0>>4)&swarMask0F, (lo1>>4)&swarMask0F,
-				dW, mW,
+				binary.LittleEndian.Uint16(wb[0:2]),
+				binary.LittleEndian.Uint16(wb[2:4]),
 			)
 		}
 
 	case compute.GGMLQ5_0:
 		const wBytes = 22
 		nblocks := len(wRow) / wBytes
+		if panelFmt == gobackend.QuantizedPanelUint8F16Sym {
+			for b := range nblocks {
+				wb := wRow[b*wBytes : (b+1)*wBytes]
+				lo0 := binary.LittleEndian.Uint64(wb[6:14])
+				lo1 := binary.LittleEndian.Uint64(wb[14:22])
+				u0 := (lo0 & swarMask0F) | q5HighBitsLUT[wb[2]]
+				u1 := (lo1 & swarMask0F) | q5HighBitsLUT[wb[3]]
+				u2 := ((lo0 >> 4) & swarMask0F) | q5HighBitsLUT[wb[4]]
+				u3 := ((lo1 >> 4) & swarMask0F) | q5HighBitsLUT[wb[5]]
+				p := b / 2
+				writeStripSubBlockPair32Uint8F16Sym(strip[p*1088:(p+1)*1088], b&1, col, u0, u1, u2, u3, binary.LittleEndian.Uint16(wb[0:2]))
+			}
+			return
+		}
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
 			dW := ggmlFp16LE(wb[0], wb[1])
@@ -551,7 +708,7 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 			u1 := (lo1 & swarMask0F) | q5HighBitsLUT[wb[3]]
 			u2 := ((lo0 >> 4) & swarMask0F) | q5HighBitsLUT[wb[4]]
 			u3 := ((lo1 >> 4) & swarMask0F) | q5HighBitsLUT[wb[5]]
-			writeStripSubBlock32(strip[b*640:(b+1)*640], col, u0, u1, u2, u3, dW, -16.0*dW)
+			writeStripSubBlock32Uint8F16(strip[b*576:(b+1)*576], col, u0, u1, u2, u3, binary.LittleEndian.Uint16(wb[0:2]), float16.FromFloat32(-16.0*dW).Bits())
 		}
 
 	case compute.GGMLQ5_1:
@@ -559,21 +716,36 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 		nblocks := len(wRow) / wBytes
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
-			dW := ggmlFp16LE(wb[0], wb[1])
-			mW := ggmlFp16LE(wb[2], wb[3])
 			lo0 := binary.LittleEndian.Uint64(wb[8:16])
 			lo1 := binary.LittleEndian.Uint64(wb[16:24])
 			u0 := (lo0 & swarMask0F) | q5HighBitsLUT[wb[4]]
 			u1 := (lo1 & swarMask0F) | q5HighBitsLUT[wb[5]]
 			u2 := ((lo0 >> 4) & swarMask0F) | q5HighBitsLUT[wb[6]]
 			u3 := ((lo1 >> 4) & swarMask0F) | q5HighBitsLUT[wb[7]]
-			writeStripSubBlock32(strip[b*640:(b+1)*640], col, u0, u1, u2, u3, dW, mW)
+			writeStripSubBlock32Uint8F16(strip[b*576:(b+1)*576], col, u0, u1, u2, u3, binary.LittleEndian.Uint16(wb[0:2]), binary.LittleEndian.Uint16(wb[2:4]))
 		}
 
 	case compute.GGMLIQ4NL:
 		const wBytes = 18
 		nblocks := len(wRow) / wBytes
 		var tmp [32]uint8
+		if panelFmt == gobackend.QuantizedPanelUint8F16Sym {
+			for b := range nblocks {
+				wb := wRow[b*wBytes : (b+1)*wBytes]
+				qw := wb[2:18]
+				for i := range 16 {
+					tmp[i] = iq4nlUintTable[qw[i]&0x0F]
+					tmp[16+i] = iq4nlUintTable[qw[i]>>4]
+				}
+				u0 := binary.LittleEndian.Uint64(tmp[0:8])
+				u1 := binary.LittleEndian.Uint64(tmp[8:16])
+				u2 := binary.LittleEndian.Uint64(tmp[16:24])
+				u3 := binary.LittleEndian.Uint64(tmp[24:32])
+				p := b / 2
+				writeStripSubBlockPair32Uint8F16Sym(strip[p*1088:(p+1)*1088], b&1, col, u0, u1, u2, u3, binary.LittleEndian.Uint16(wb[0:2]))
+			}
+			return
+		}
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
 			dW := ggmlFp16LE(wb[0], wb[1])
@@ -586,7 +758,7 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 			u1 := binary.LittleEndian.Uint64(tmp[8:16])
 			u2 := binary.LittleEndian.Uint64(tmp[16:24])
 			u3 := binary.LittleEndian.Uint64(tmp[24:32])
-			writeStripSubBlock32(strip[b*640:(b+1)*640], col, u0, u1, u2, u3, dW, -128.0*dW)
+			writeStripSubBlock32Uint8F16(strip[b*576:(b+1)*576], col, u0, u1, u2, u3, binary.LittleEndian.Uint16(wb[0:2]), float16.FromFloat32(-128.0*dW).Bits())
 		}
 
 	case compute.GGMLQ2_K:
@@ -609,20 +781,22 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 				for s := range 4 {
 					shift := uint(2 * s)
 					sc0 := scales[is]
-					sb0 := strip[(subBase+is)*384 : (subBase+is+1)*384]
-					writeStripSubBlock16(
+					sb0 := strip[(subBase+is)*192 : (subBase+is+1)*192]
+					writeStripSubBlock16Uint4F16(
 						sb0, col,
 						(q0>>shift)&swarMask03, (q1>>shift)&swarMask03,
-						dW*float32(sc0&0xF), -dminW*float32(sc0>>4),
+						float16.FromFloat32(dW*float32(sc0&0xF)).Bits(),
+						float16.FromFloat32(-dminW*float32(sc0>>4)).Bits(),
 					)
 					is++
 
 					sc1 := scales[is]
-					sb1 := strip[(subBase+is)*384 : (subBase+is+1)*384]
-					writeStripSubBlock16(
+					sb1 := strip[(subBase+is)*192 : (subBase+is+1)*192]
+					writeStripSubBlock16Uint4F16(
 						sb1, col,
 						(q2>>shift)&swarMask03, (q3>>shift)&swarMask03,
-						dW*float32(sc1&0xF), -dminW*float32(sc1>>4),
+						float16.FromFloat32(dW*float32(sc1&0xF)).Bits(),
+						float16.FromFloat32(-dminW*float32(sc1>>4)).Bits(),
 					)
 					is++
 				}
@@ -669,13 +843,23 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 					}
 
 					dw0 := dAll * float32(int32(scales[is])-32)
-					sb0 := strip[(subBase+is)*384 : (subBase+is+1)*384]
-					writeStripSubBlock16(sb0, col, ((q0>>shift)&swarMask03)|h0, ((q1>>shift)&swarMask03)|h1, dw0, -4.0*dw0)
+					sb0 := strip[(subBase+is)*192 : (subBase+is+1)*192]
+					writeStripSubBlock16Uint4F16(
+						sb0, col,
+						((q0>>shift)&swarMask03)|h0, ((q1>>shift)&swarMask03)|h1,
+						float16.FromFloat32(dw0).Bits(),
+						float16.FromFloat32(-4.0*dw0).Bits(),
+					)
 					is++
 
 					dw1 := dAll * float32(int32(scales[is])-32)
-					sb1 := strip[(subBase+is)*384 : (subBase+is+1)*384]
-					writeStripSubBlock16(sb1, col, ((q2>>shift)&swarMask03)|h2, ((q3>>shift)&swarMask03)|h3, dw1, -4.0*dw1)
+					sb1 := strip[(subBase+is)*192 : (subBase+is+1)*192]
+					writeStripSubBlock16Uint4F16(
+						sb1, col,
+						((q2>>shift)&swarMask03)|h2, ((q3>>shift)&swarMask03)|h3,
+						float16.FromFloat32(dw1).Bits(),
+						float16.FromFloat32(-4.0*dw1).Bits(),
+					)
 					is++
 
 					bitIdx++
@@ -704,16 +888,18 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 				q3 := binary.LittleEndian.Uint64(qs[qOff+24 : qOff+32])
 
 				s0 := subBase + is
-				writeStripSubBlock32(
-					strip[s0*640:(s0+1)*640], col,
+				writeStripSubBlock32Uint4F16(
+					strip[s0*320:(s0+1)*320], col,
 					q0&swarMask0F, q1&swarMask0F, q2&swarMask0F, q3&swarMask0F,
-					dW*float32(sc1), -dminW*float32(m1),
+					float16.FromFloat32(dW*float32(sc1)).Bits(),
+					float16.FromFloat32(-dminW*float32(m1)).Bits(),
 				)
 				s1 := s0 + 1
-				writeStripSubBlock32(
-					strip[s1*640:(s1+1)*640], col,
+				writeStripSubBlock32Uint4F16(
+					strip[s1*320:(s1+1)*320], col,
 					(q0>>4)&swarMask0F, (q1>>4)&swarMask0F, (q2>>4)&swarMask0F, (q3>>4)&swarMask0F,
-					dW*float32(sc2), -dminW*float32(m2),
+					float16.FromFloat32(dW*float32(sc2)).Bits(),
+					float16.FromFloat32(-dminW*float32(m2)).Bits(),
 				)
 			}
 		}
@@ -762,16 +948,18 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 				}
 
 				s0 := subBase + is
-				writeStripSubBlock32(
-					strip[s0*640:(s0+1)*640], col,
+				writeStripSubBlock32Uint8F16(
+					strip[s0*576:(s0+1)*576], col,
 					(q0&swarMask0F)|hb00, (q1&swarMask0F)|hb01, (q2&swarMask0F)|hb02, (q3&swarMask0F)|hb03,
-					dW*float32(sc1), -dminW*float32(m1),
+					float16.FromFloat32(dW*float32(sc1)).Bits(),
+					float16.FromFloat32(-dminW*float32(m1)).Bits(),
 				)
 				s1 := s0 + 1
-				writeStripSubBlock32(
-					strip[s1*640:(s1+1)*640], col,
+				writeStripSubBlock32Uint8F16(
+					strip[s1*576:(s1+1)*576], col,
 					((q0>>4)&swarMask0F)|hb10, ((q1>>4)&swarMask0F)|hb11, ((q2>>4)&swarMask0F)|hb12, ((q3>>4)&swarMask0F)|hb13,
-					dW*float32(sc2), -dminW*float32(m2),
+					float16.FromFloat32(dW*float32(sc2)).Bits(),
+					float16.FromFloat32(-dminW*float32(m2)).Bits(),
 				)
 			}
 		}
@@ -785,12 +973,12 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 			qh := wb[128:192]
 			sc := wb[192:208]
 			dW := ggmlFp16LE(wb[208], wb[209])
-			subBase := b * 16
+			pairBase := b * 8
 			for half := range 2 {
 				qlOff := half * 64
 				qhOff := half * 32
 				scOff := half * 8
-				sBase := subBase + half*8
+				pBase := pairBase + half*4
 
 				ql0 := binary.LittleEndian.Uint64(ql[qlOff : qlOff+8])
 				ql1 := binary.LittleEndian.Uint64(ql[qlOff+8 : qlOff+16])
@@ -806,53 +994,45 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 				qh2 := binary.LittleEndian.Uint64(qh[qhOff+16 : qhOff+24])
 				qh3 := binary.LittleEndian.Uint64(qh[qhOff+24 : qhOff+32])
 
-				dw0 := dW * float32(int8(sc[scOff+0]))
-				writeStripSubBlock16(strip[(sBase+0)*384:(sBase+1)*384], col,
+				pb0 := strip[(pBase+0)*576 : (pBase+1)*576]
+				writeStripSubBlockPair16Uint8F16Sym(pb0, 0, col,
 					(ql0&swarMask0F)|((qh0&swarMask03)<<4),
 					(ql1&swarMask0F)|((qh1&swarMask03)<<4),
-					dw0, -32.0*dw0)
-
-				dw1 := dW * float32(int8(sc[scOff+1]))
-				writeStripSubBlock16(strip[(sBase+1)*384:(sBase+2)*384], col,
+					float16.FromFloat32(dW*float32(int8(sc[scOff+0]))).Bits())
+				writeStripSubBlockPair16Uint8F16Sym(pb0, 1, col,
 					(ql2&swarMask0F)|((qh2&swarMask03)<<4),
 					(ql3&swarMask0F)|((qh3&swarMask03)<<4),
-					dw1, -32.0*dw1)
+					float16.FromFloat32(dW*float32(int8(sc[scOff+1]))).Bits())
 
-				dw2 := dW * float32(int8(sc[scOff+2]))
-				writeStripSubBlock16(strip[(sBase+2)*384:(sBase+3)*384], col,
+				pb1 := strip[(pBase+1)*576 : (pBase+2)*576]
+				writeStripSubBlockPair16Uint8F16Sym(pb1, 0, col,
 					(ql4&swarMask0F)|(((qh0>>2)&swarMask03)<<4),
 					(ql5&swarMask0F)|(((qh1>>2)&swarMask03)<<4),
-					dw2, -32.0*dw2)
-
-				dw3 := dW * float32(int8(sc[scOff+3]))
-				writeStripSubBlock16(strip[(sBase+3)*384:(sBase+4)*384], col,
+					float16.FromFloat32(dW*float32(int8(sc[scOff+2]))).Bits())
+				writeStripSubBlockPair16Uint8F16Sym(pb1, 1, col,
 					(ql6&swarMask0F)|(((qh2>>2)&swarMask03)<<4),
 					(ql7&swarMask0F)|(((qh3>>2)&swarMask03)<<4),
-					dw3, -32.0*dw3)
+					float16.FromFloat32(dW*float32(int8(sc[scOff+3]))).Bits())
 
-				dw4 := dW * float32(int8(sc[scOff+4]))
-				writeStripSubBlock16(strip[(sBase+4)*384:(sBase+5)*384], col,
+				pb2 := strip[(pBase+2)*576 : (pBase+3)*576]
+				writeStripSubBlockPair16Uint8F16Sym(pb2, 0, col,
 					((ql0>>4)&swarMask0F)|(((qh0>>4)&swarMask03)<<4),
 					((ql1>>4)&swarMask0F)|(((qh1>>4)&swarMask03)<<4),
-					dw4, -32.0*dw4)
-
-				dw5 := dW * float32(int8(sc[scOff+5]))
-				writeStripSubBlock16(strip[(sBase+5)*384:(sBase+6)*384], col,
+					float16.FromFloat32(dW*float32(int8(sc[scOff+4]))).Bits())
+				writeStripSubBlockPair16Uint8F16Sym(pb2, 1, col,
 					((ql2>>4)&swarMask0F)|(((qh2>>4)&swarMask03)<<4),
 					((ql3>>4)&swarMask0F)|(((qh3>>4)&swarMask03)<<4),
-					dw5, -32.0*dw5)
+					float16.FromFloat32(dW*float32(int8(sc[scOff+5]))).Bits())
 
-				dw6 := dW * float32(int8(sc[scOff+6]))
-				writeStripSubBlock16(strip[(sBase+6)*384:(sBase+7)*384], col,
+				pb3 := strip[(pBase+3)*576 : (pBase+4)*576]
+				writeStripSubBlockPair16Uint8F16Sym(pb3, 0, col,
 					((ql4>>4)&swarMask0F)|(((qh0>>6)&swarMask03)<<4),
 					((ql5>>4)&swarMask0F)|(((qh1>>6)&swarMask03)<<4),
-					dw6, -32.0*dw6)
-
-				dw7 := dW * float32(int8(sc[scOff+7]))
-				writeStripSubBlock16(strip[(sBase+7)*384:(sBase+8)*384], col,
+					float16.FromFloat32(dW*float32(int8(sc[scOff+6]))).Bits())
+				writeStripSubBlockPair16Uint8F16Sym(pb3, 1, col,
 					((ql6>>4)&swarMask0F)|(((qh2>>6)&swarMask03)<<4),
 					((ql7>>4)&swarMask0F)|(((qh3>>6)&swarMask03)<<4),
-					dw7, -32.0*dw7)
+					float16.FromFloat32(dW*float32(int8(sc[scOff+7]))).Bits())
 			}
 		}
 
@@ -861,17 +1041,19 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, strip []
 		nblocks := len(wRow) / wBytes
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
-			dW := ggmlFp32LE(wb[0:4])
+			dwBits := float16.FromFloat32(ggmlFp32LE(wb[0:4])).Bits()
 			qw := wb[4:260]
-			subBase := b * 8
-			for s := range 8 {
-				qOff := s * 32
-				u0 := binary.LittleEndian.Uint64(qw[qOff:qOff+8]) ^ swarMask80
-				u1 := binary.LittleEndian.Uint64(qw[qOff+8:qOff+16]) ^ swarMask80
-				u2 := binary.LittleEndian.Uint64(qw[qOff+16:qOff+24]) ^ swarMask80
-				u3 := binary.LittleEndian.Uint64(qw[qOff+24:qOff+32]) ^ swarMask80
-				sb := strip[(subBase+s)*640 : (subBase+s+1)*640]
-				writeStripSubBlock32(sb, col, u0, u1, u2, u3, dW, -128.0*dW)
+			pairBase := b * 4
+			for p := range 4 {
+				pb := strip[(pairBase+p)*1088 : (pairBase+p+1)*1088]
+				for half := range 2 {
+					qOff := (2*p + half) * 32
+					u0 := binary.LittleEndian.Uint64(qw[qOff:qOff+8]) ^ swarMask80
+					u1 := binary.LittleEndian.Uint64(qw[qOff+8:qOff+16]) ^ swarMask80
+					u2 := binary.LittleEndian.Uint64(qw[qOff+16:qOff+24]) ^ swarMask80
+					u3 := binary.LittleEndian.Uint64(qw[qOff+24:qOff+32]) ^ swarMask80
+					writeStripSubBlockPair32Uint8F16Sym(pb, half, col, u0, u1, u2, u3, dwBits)
+				}
 			}
 		}
 	}

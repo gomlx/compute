@@ -9,6 +9,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/fusedops"
 )
@@ -199,6 +200,150 @@ func TestQuantizeGGMLActivationsAVX512_MatchesScalar(t *testing.T) {
 		for i := range dxWant {
 			if math.Abs(float64(dxGot[i]-dxWant[i])) > 1e-3 {
 				t.Fatalf("K=%d sub=%d q8K=%v dx[%d]: got %v, want %v", tc.K, tc.subBlk, tc.q8K, i, dxGot[i], dxWant[i])
+			}
+		}
+	}
+}
+
+func TestQuantizedPanelGEMMAVX512VNNI_CompactFormats(t *testing.T) {
+	if !gobackend.IsAVX512VNNIAllowed {
+		t.Skip("AVX-512 VNNI is not supported or allowed on this machine")
+	}
+
+	formats := []struct {
+		name      string
+		format    gobackend.QuantizedPanelFormat
+		symOffset float32
+	}{
+		{"Uint4F16", gobackend.QuantizedPanelUint4F16, 0},
+		{"Uint8F16", gobackend.QuantizedPanelUint8F16, 0},
+		{"Uint8F16Sym", gobackend.QuantizedPanelUint8F16Sym, -128},
+	}
+
+	for _, fm := range formats {
+		for _, quads := range []int{4, 8, 6} {
+			for _, M := range []int{1, 5, 6, 13} {
+				for _, N := range []int{1, 15, 16, 17, 32, 49} {
+					const numSubBlocks = 4 // even for Uint8F16Sym
+					kPadded := numSubBlocks * quads * 4
+					qx := make([]int8, M*kPadded)
+					for i := range qx {
+						qx[i] = int8((i*7)%251 - 125)
+					}
+					dxPairs := make([]float32, M*numSubBlocks*2)
+					for i := range M * numSubBlocks {
+						dx := float32((i%7)+1) * 0.03
+						var sumQ int32
+						m := i / numSubBlocks
+						b := i % numSubBlocks
+						for k := range quads * 4 {
+							sumQ += int32(qx[m*kPadded+b*quads*4+k])
+						}
+						dxPairs[2*i] = dx
+						dxPairs[2*i+1] = dx * float32(sumQ)
+					}
+
+					numStrips := (N + 15) / 16
+					stripBytes := gobackend.QuantizedPanelStripBytes(fm.format, numSubBlocks, quads)
+					panel := make([]uint8, numStrips*stripBytes)
+					for s := range numStrips {
+						validC := min(16, N-s*16)
+						strip := panel[s*stripBytes : (s+1)*stripBytes]
+						switch fm.format {
+						case gobackend.QuantizedPanelUint4F16:
+							halfQuads := quads / 2
+							subBytes := halfQuads*64 + 64
+							for b := range numSubBlocks {
+								sb := strip[b*subBytes : (b+1)*subBytes]
+								for p := range halfQuads {
+									for c := range validC {
+										off := p*64 + 4*c
+										for k := range 4 {
+											lo := uint8((s*7 + b*5 + p*3 + c + k) & 0x0F)
+											hi := uint8((s*11 + b*3 + p*7 + c*2 + k) & 0x0F)
+											sb[off+k] = lo | (hi << 4)
+										}
+									}
+								}
+								for c := range validC {
+									dw := float16.FromFloat32(float32((c%5)+1) * 0.02).Bits()
+									mw := float16.FromFloat32(float32((c%3)-1) * 0.1).Bits()
+									binary.LittleEndian.PutUint16(sb[halfQuads*64+2*c:], dw)
+									binary.LittleEndian.PutUint16(sb[halfQuads*64+32+2*c:], mw)
+								}
+							}
+						case gobackend.QuantizedPanelUint8F16:
+							subBytes := quads*64 + 64
+							for b := range numSubBlocks {
+								sb := strip[b*subBytes : (b+1)*subBytes]
+								for q := range quads {
+									for c := range validC {
+										off := q*64 + 4*c
+										for k := range 4 {
+											sb[off+k] = uint8((s*31 + b*17 + q*13 + c*5 + k*3) & 0xFF)
+										}
+									}
+								}
+								for c := range validC {
+									dw := float16.FromFloat32(float32((c%5)+1) * 0.02).Bits()
+									mw := float16.FromFloat32(float32((c%3)-1) * 0.1).Bits()
+									binary.LittleEndian.PutUint16(sb[quads*64+2*c:], dw)
+									binary.LittleEndian.PutUint16(sb[quads*64+32+2*c:], mw)
+								}
+							}
+						case gobackend.QuantizedPanelUint8F16Sym:
+							wBytes := quads * 64
+							pairBytes := 2*wBytes + 64
+							for p := range numSubBlocks / 2 {
+								pb := strip[p*pairBytes : (p+1)*pairBytes]
+								for half := range 2 {
+									b := 2*p + half
+									wb := pb[half*wBytes : (half+1)*wBytes]
+									for q := range quads {
+										for c := range validC {
+											off := q*64 + 4*c
+											for k := range 4 {
+												wb[off+k] = uint8((s*29 + b*19 + q*11 + c*7 + k*5) & 0xFF)
+											}
+										}
+									}
+									for c := range validC {
+										dw := float16.FromFloat32(float32((c%5)+1+half) * 0.015).Bits()
+										binary.LittleEndian.PutUint16(pb[2*wBytes+half*32+2*c:], dw)
+									}
+								}
+							}
+						}
+					}
+
+					var bias []float32
+					if N%2 == 1 {
+						bias = make([]float32, N)
+						for i := range bias {
+							bias[i] = float32(i-N/2) * 0.05
+						}
+					}
+
+					got := make([]float32, M*N)
+					want := make([]float32, M*N)
+					cfgGot := gobackend.QuantizedPanelGEMMConfig{
+						Qx: qx, DxPairs: dxPairs, Panel: panel, Bias: bias, Out: got,
+						M: M, N: N, NStart: 0, ChunkCols: N, KPadded: kPadded,
+						NumSubBlocks: numSubBlocks, QuadsPerSubBlk: quads,
+						Format: fm.format, SymOffset: fm.symOffset, WideUnsigned: true,
+					}
+					cfgWant := cfgGot
+					cfgWant.Out = want
+
+					DispatchQuantizedPanelGEMMAVX512VNNI(&cfgGot)
+					gobackend.ExecQuantizedPanelGEMMScalar(&cfgWant)
+
+					for i := range want {
+						if math.Abs(float64(got[i]-want[i])) > 1e-3 {
+							t.Fatalf("fmt=%s quads=%d M=%d N=%d idx=%d: got %v, want %v", fm.name, quads, M, N, i, got[i], want[i])
+						}
+					}
+				}
 			}
 		}
 	}

@@ -136,7 +136,7 @@ func DispatchQuantizedPanelGEMMSME(cfg *gobackend.QuantizedPanelGEMMConfig) {
 	if M == 0 || chunkCols == 0 {
 		return
 	}
-	if !gobackend.IsSMEAllowed || !gobackend.IsARM64I8MMAllowed || !simdarch.NEONUseAsm || M < 24 {
+	if !gobackend.IsSMEAllowed || !gobackend.IsARM64I8MMAllowed || !simdarch.NEONUseAsm || M < 24 || cfg.Format != gobackend.QuantizedPanelUint8F32 {
 		DispatchQuantizedPanelGEMMNEON(cfg)
 		return
 	}

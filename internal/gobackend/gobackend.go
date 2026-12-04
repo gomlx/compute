@@ -202,10 +202,16 @@ const (
 	DefaultQuantizedCacheMaxWeightBytes int64 = 4 * 1024 * 1024
 
 	// DefaultQuantizedCacheMaxExtraRatio caps the net extra memory ratio (extraBytes / rawBytes)
-	// under QuantizedCacheBalanced (2.0x). Donated 4-bit to 8-bit Mode B panels sit at 0.10x-1.50x
-	// extra (cached), whereas 2-3 bit formats (2.49x-4.0x) and Mode A float32 panels (2.76x-11.2x)
-	// stay uncached by default.
+	// under QuantizedCacheBalanced (2.0x) for non-compact or non-donated cached forms up to
+	// DefaultQuantizedCacheMaxWeightBytes.
 	DefaultQuantizedCacheMaxExtraRatio = 2.0
+
+	// DefaultQuantizedCacheCompactMaxRatio caps the panel-to-raw byte ratio (cachedBytes / rawBytes)
+	// under QuantizedCacheBalanced for compact quantized panels that are cached regardless of tensor
+	// byte size (1.75x). This covers all compact 4/5/6/8-bit GGML panels (Q4_0/Q4_1/Q4_K 1.00-1.11x,
+	// Q8_0/Q8_K 0.93-1.00x, Q6_K 1.37x, Q5_0/Q5_1/Q5_K 1.50-1.64x, Q3_K 1.75x) including tied
+	// embedding/lm_head weights, while still skipping large Q2_K (2.29x) and Mode A Float32 (4-7x) caches.
+	DefaultQuantizedCacheCompactMaxRatio = 1.75
 )
 
 // String returns the canonical configuration name of the QuantizedCachePolicy.

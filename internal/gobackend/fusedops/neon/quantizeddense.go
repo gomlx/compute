@@ -56,6 +56,90 @@ func quantizedPanelKernel1x16NEONAsm(
 )
 
 //go:noescape
+func quantizedPanelKernel3x16Uint4F16NEONAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint4F16NEONAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+)
+
+//go:noescape
+func quantizedPanelKernel3x16Uint8F16NEONAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+	useUSDOT int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint8F16NEONAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+	useUSDOT int,
+)
+
+//go:noescape
+func quantizedPanelKernel3x16Uint8F16SymNEONAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numPairs int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+	useUSDOT int,
+	symOffset float32,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint8F16SymNEONAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numPairs int,
+	quadsPerSubBlk int,
+	useUSDOT int,
+	symOffset float32,
+)
+
+//go:noescape
 func quantizeGGMLQ8_0RowsNEONAsm(
 	xPtr unsafe.Pointer,
 	qxPtr unsafe.Pointer,
@@ -94,12 +178,46 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 	N := cfg.N
 	nStart := cfg.NStart
 	chunkCols := cfg.ChunkCols
-	subBlkBytes := gobackend.QuantizedPanelStripSubBlockBytes(cfg.QuadsPerSubBlk)
-	stripBytes := cfg.NumSubBlocks * subBlkBytes
+	stripBytes := gobackend.QuantizedPanelStripBytes(cfg.Format, cfg.NumSubBlocks, cfg.QuadsPerSubBlk)
 	qxRowBytes := cfg.KPadded
 	dxStride := cfg.NumSubBlocks * 2
 	dxRowBytes := dxStride * 4
 	outRowBytes := N * 4
+	format := cfg.Format
+	numSubBlocks := cfg.NumSubBlocks
+	numPairs := numSubBlocks / 2
+	quads := cfg.QuadsPerSubBlk
+	effSymOffset := cfg.SymOffset
+	if useUSDOT == 0 {
+		// SDOT XORs u_w with 0x80 (subtracting 128), so m_w_eff = (symOffset + 128) * d_w.
+		effSymOffset += 128.0
+	}
+
+	exec3x16 := func(qxPtr, dxPtr, sPtr, bPtr, oPtr unsafe.Pointer, outStride, numMBlocks int) {
+		switch format {
+		case gobackend.QuantizedPanelUint4F16:
+			quantizedPanelKernel3x16Uint4F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
+		case gobackend.QuantizedPanelUint8F16:
+			quantizedPanelKernel3x16Uint8F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
+		case gobackend.QuantizedPanelUint8F16Sym:
+			quantizedPanelKernel3x16Uint8F16SymNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, useUSDOT, effSymOffset)
+		default:
+			quantizedPanelKernel3x16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
+		}
+	}
+
+	exec1x16 := func(qxPtr, dxPtr, sPtr, bPtr, oPtr unsafe.Pointer) {
+		switch format {
+		case gobackend.QuantizedPanelUint4F16:
+			quantizedPanelKernel1x16Uint4F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads)
+		case gobackend.QuantizedPanelUint8F16:
+			quantizedPanelKernel1x16Uint8F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
+		case gobackend.QuantizedPanelUint8F16Sym:
+			quantizedPanelKernel1x16Uint8F16SymNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, useUSDOT, effSymOffset)
+		default:
+			quantizedPanelKernel1x16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
+		}
+	}
 
 	var biasTail [nr]float32
 	var outTail [mr * nr]float32
@@ -133,25 +251,13 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 					qxBase := unsafe.Pointer(&cfg.Qx[mStart*qxRowBytes])
 					dxBase := unsafe.Pointer(&cfg.DxPairs[mStart*dxStride])
 					oPtr := unsafe.Pointer(&cfg.Out[mStart*N+nStart+colOff])
-					quantizedPanelKernel3x16NEONAsm(
-						qxBase, qxRowBytes,
-						dxBase, dxRowBytes,
-						sPtr, bPtr,
-						oPtr, outRowBytes,
-						cfg.NumSubBlocks, cfg.QuadsPerSubBlk, fullMB, useUSDOT,
-					)
+					exec3x16(qxBase, dxBase, sPtr, bPtr, oPtr, outRowBytes, fullMB)
 				} else {
 					for mb := range fullMB {
 						m0 := mStart + mb*mr
 						qxBase := unsafe.Pointer(&cfg.Qx[m0*qxRowBytes])
 						dxBase := unsafe.Pointer(&cfg.DxPairs[m0*dxStride])
-						quantizedPanelKernel3x16NEONAsm(
-							qxBase, qxRowBytes,
-							dxBase, dxRowBytes,
-							sPtr, bPtr,
-							unsafe.Pointer(&outTail[0]), nr*4,
-							cfg.NumSubBlocks, cfg.QuadsPerSubBlk, 1, useUSDOT,
-						)
+						exec3x16(qxBase, dxBase, sPtr, bPtr, unsafe.Pointer(&outTail[0]), nr*4, 1)
 						for r := range mr {
 							dstOff := (m0+r)*N + nStart + colOff
 							copy(cfg.Out[dstOff:dstOff+validCols], outTail[r*nr:r*nr+validCols])
@@ -168,17 +274,9 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 					dxRowPtr := unsafe.Pointer(&cfg.DxPairs[m*dxStride])
 					if validCols == nr {
 						oPtr := unsafe.Pointer(&cfg.Out[m*N+nStart+colOff])
-						quantizedPanelKernel1x16NEONAsm(
-							qxRowPtr, dxRowPtr,
-							sPtr, bPtr, oPtr,
-							cfg.NumSubBlocks, cfg.QuadsPerSubBlk, useUSDOT,
-						)
+						exec1x16(qxRowPtr, dxRowPtr, sPtr, bPtr, oPtr)
 					} else {
-						quantizedPanelKernel1x16NEONAsm(
-							qxRowPtr, dxRowPtr,
-							sPtr, bPtr, unsafe.Pointer(&outTail[0]),
-							cfg.NumSubBlocks, cfg.QuadsPerSubBlk, useUSDOT,
-						)
+						exec1x16(qxRowPtr, dxRowPtr, sPtr, bPtr, unsafe.Pointer(&outTail[0]))
 						dstOff := m*N + nStart + colOff
 						copy(cfg.Out[dstOff:dstOff+validCols], outTail[:validCols])
 					}

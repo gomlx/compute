@@ -78,14 +78,22 @@ func shouldCacheByPolicy(policy gobackend.QuantizedCachePolicy, rawBytes, cached
 	case gobackend.QuantizedCacheAlways:
 		return cachedBytes > 0
 	case gobackend.QuantizedCacheBalanced:
-		if cachedBytes <= 0 || cachedBytes > gobackend.DefaultQuantizedCacheMaxWeightBytes || rawBytes <= 0 {
+		if cachedBytes <= 0 || rawBytes <= 0 {
 			return false
+		}
+		// Compact quantized panels (<= 1.75x raw: Q4_*, Q5_*, Q6_K, Q8_*, Q3_K) are cached
+		// regardless of tensor size, including tied/shared weights such as token_embd/lm_head.
+		if float64(cachedBytes) <= gobackend.DefaultQuantizedCacheCompactMaxRatio*float64(rawBytes) {
+			return true
 		}
 		var extraBytes int64
 		if willFreeRaw {
 			extraBytes = max(int64(0), cachedBytes-rawBytes)
 		} else {
 			extraBytes = cachedBytes
+		}
+		if cachedBytes > gobackend.DefaultQuantizedCacheMaxWeightBytes {
+			return false
 		}
 		return float64(extraBytes) <= gobackend.DefaultQuantizedCacheMaxExtraRatio*float64(rawBytes)
 	default:
@@ -196,7 +204,7 @@ func (d *nodeFusedQuantizedDense) QuantActShareKey() (string, bool) {
 	}
 	switch d.weightScheme {
 	case compute.QuantGGML:
-		subBlockSize, _, ok := ggmlPanelSpec(d.weightGGMLType)
+		subBlockSize, _, _, _, ok := ggmlPanelSpec(d.weightGGMLType, d.info.K)
 		if !ok || d.info.K%subBlockSize != 0 {
 			return "", false
 		}
@@ -777,13 +785,13 @@ func configureQuantizedDenseCaching(
 
 	if data.weightScheme == compute.QuantGGML && (data.quantizedMatmul || data.hasXQuant) &&
 		canCacheGGMLPanel(data.weightGGMLType, data.info.K, data.info.N) {
-		subBlockSize, _, _ := ggmlPanelSpec(data.weightGGMLType)
+		subBlockSize, panelFmt, _, _, _ := ggmlPanelSpec(data.weightGGMLType, data.info.K)
 		numSubBlocks := data.info.K / subBlockSize
-		subBlkBytes := QuantizedPanelStripSubBlockBytes(subBlockSize / 4)
+		stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, subBlockSize/4)
 		totalStrips := (data.info.N + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 		data.weightCacheKind = weightCacheGGMLPanel
-		data.weightCachedBytes = int64(totalStrips) * int64(numSubBlocks) * int64(subBlkBytes)
-		data.weightCacheSig = fmt.Sprintf("QDGGMLPanel(type=%s,K=%d,N=%d)", data.weightGGMLType, data.info.K, data.info.N)
+		data.weightCachedBytes = int64(totalStrips) * int64(stripBytes)
+		data.weightCacheSig = fmt.Sprintf("QDGGMLPanel(type=%s,fmt=%d,K=%d,N=%d)", data.weightGGMLType, panelFmt, data.info.K, data.info.N)
 		return
 	}
 

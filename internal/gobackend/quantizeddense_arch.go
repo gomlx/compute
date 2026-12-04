@@ -2,36 +2,87 @@
 
 package gobackend
 
-import "unsafe"
+import (
+	"encoding/binary"
+	"unsafe"
+
+	"github.com/gomlx/compute/dtypes/float16"
+)
 
 // QuantizedPanelStripCols is the column width (16) of a single K4-interleaved weight strip:
 // 16 columns * 4 uint8 k-elements = 64 bytes (1 ZMM register on AVX-512, 2 YMM registers on AVX2,
 // or 4 128-bit NEON registers on ARM64).
 const QuantizedPanelStripCols = 16
 
-// QuantizedPanelStripSubBlockBytes returns the byte size of one sub-block in a 16-column strip:
+// QuantizedPanelFormat identifies the binary layout of a 16-column K4-interleaved weight panel.
+type QuantizedPanelFormat uint8
+
+const (
+	// QuantizedPanelUint8F32 is the original K4-interleaved layout:
+	// per sub-block (16 cols x quads*4 K):
+	//   [quads*64 B uint8 weights][64 B float32 d_w][64 B float32 m_w]
+	QuantizedPanelUint8F32 QuantizedPanelFormat = iota
+
+	// QuantizedPanelUint4F16 is the compact 4-bit K4-interleaved affine layout (quads must be even):
+	// per sub-block (16 cols x quads*4 K):
+	//   [(quads/2)*64 B packed uint4 weights][32 B float16 d_w][32 B float16 m_w]
+	// Each 64-byte weight chunk p packs quad 2p in low nibbles and quad 2p+1 in high nibbles.
+	QuantizedPanelUint4F16
+
+	// QuantizedPanelUint8F16 is the compact 8-bit K4-interleaved affine layout:
+	// per sub-block (16 cols x quads*4 K):
+	//   [quads*64 B uint8 weights][32 B float16 d_w][32 B float16 m_w]
+	QuantizedPanelUint8F16
+
+	// QuantizedPanelUint8F16Sym is the compact 8-bit K4-interleaved symmetric layout,
+	// grouping pairs of adjacent sub-blocks (numSubBlocks must be even) for exact 64-byte alignment:
+	// per pair of sub-blocks (2p, 2p+1):
+	//   [quads*64 B uint8 weights for 2p][quads*64 B uint8 weights for 2p+1]
+	//   [32 B float16 d_w for 2p][32 B float16 d_w for 2p+1]
+	// The offset is reconstructed on the fly as m_w = SymOffset * d_w (e.g. -128 for Q8_0, -32 for Q6_K).
+	QuantizedPanelUint8F16Sym
+)
+
+// QuantizedPanelStripSubBlockBytes returns the byte size of one sub-block in a 16-column strip
+// for the default QuantizedPanelUint8F32 layout:
 // quadsPerSubBlk * 64 bytes (u_w) + 64 bytes (d'_w) + 64 bytes (m'_w).
 func QuantizedPanelStripSubBlockBytes(quadsPerSubBlk int) int {
 	return quadsPerSubBlk*64 + 128
+}
+
+// QuantizedPanelStripBytes returns the total byte size of one 16-column strip for the given format.
+func QuantizedPanelStripBytes(format QuantizedPanelFormat, numSubBlocks, quadsPerSubBlk int) int {
+	switch format {
+	case QuantizedPanelUint4F16:
+		return numSubBlocks * ((quadsPerSubBlk/2)*64 + 64)
+	case QuantizedPanelUint8F16:
+		return numSubBlocks * (quadsPerSubBlk*64 + 64)
+	case QuantizedPanelUint8F16Sym:
+		return (numSubBlocks / 2) * (2*quadsPerSubBlk*64 + 64)
+	default:
+		return numSubBlocks * QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
+	}
 }
 
 // QuantizedPanelGEMMConfig holds all parameters for executing a tiled quantized integer GEMM
 // over a prepared activation matrix Qx [M, KPadded] and an unpacked weight panel chunk [ChunkCols].
 type QuantizedPanelGEMMConfig struct {
 	Backend        *Backend
-	Qx             []int8                // [M * KPadded] signed int8 activations
-	DxPairs        []float32             // [M * NumSubBlocks * 2] interleaved {dx, dx * sum_qx}
-	Panel          []uint8               // [numStrips * StripBytes] K4-interleaved weight strips
-	Bias           []float32             // [ChunkCols] float32 bias slice for [NStart : NStart+ChunkCols], or nil
-	Out            []float32             // [M * N] output matrix
-	M              int                   // Total rows
-	N              int                   // Full output row stride
-	NStart         int                   // Starting output column of this chunk
-	ChunkCols      int                   // Number of valid columns in this chunk (1..N-NStart)
-	KPadded        int                   // Padded K stride per row of Qx (NumSubBlocks * QuadsPerSubBlk * 4)
-	NumSubBlocks   int                   // Number of K sub-blocks per row
-	QuadsPerSubBlk int                   // Number of 4-byte quads per sub-block (B_pad / 4)
-	WideUnsigned   bool                  // True if unsigned weight values can exceed 63 (e.g. 8-bit formats)
+	Qx             []int8                  // [M * KPadded] signed int8 activations
+	DxPairs        []float32               // [M * NumSubBlocks * 2] interleaved {dx, dx * sum_qx}
+	Panel          []uint8                 // [numStrips * StripBytes] K4-interleaved weight strips
+	Bias           []float32               // [ChunkCols] float32 bias slice for [NStart : NStart+ChunkCols], or nil
+	Out            []float32               // [M * N] output matrix
+	M              int                     // Total rows
+	N              int                     // Full output row stride
+	NStart         int                     // Starting output column of this chunk
+	ChunkCols      int                     // Number of valid columns in this chunk (1..N-NStart)
+	KPadded        int                     // Padded K stride per row of Qx (NumSubBlocks * QuadsPerSubBlk * 4)
+	NumSubBlocks   int                     // Number of K sub-blocks per row
+	QuadsPerSubBlk int                     // Number of 4-byte quads per sub-block (B_pad / 4)
+	Format         QuantizedPanelFormat    // Binary layout of Panel (default QuantizedPanelUint8F32)
+	SymOffset      float32                 // Multiplier for m_w = SymOffset * d_w when Format == QuantizedPanelUint8F16Sym
+	WideUnsigned   bool                    // True if unsigned weight values can exceed 63 (e.g. 8-bit formats)
 	ActFn          func(in, out []float32) // Optional in-tile elementwise activation applied in L1 cache
 }
 
@@ -109,18 +160,19 @@ func GetQuantizeSymmetricInt8ActivationsArchDispatcher() QuantizeSymmetricInt8Ac
 }
 
 // ExecQuantizedPanelGEMMScalar is the portable reference implementation of the K4-interleaved
-// quantized panel GEMM.
+// quantized panel GEMM across all QuantizedPanelFormat layouts.
 func ExecQuantizedPanelGEMMScalar(cfg *QuantizedPanelGEMMConfig) {
 	M := cfg.M
 	N := cfg.N
 	nStart := cfg.NStart
 	chunkCols := cfg.ChunkCols
 	numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
-	subBlkBytes := QuantizedPanelStripSubBlockBytes(cfg.QuadsPerSubBlk)
-	stripBytes := cfg.NumSubBlocks * subBlkBytes
+	stripBytes := QuantizedPanelStripBytes(cfg.Format, cfg.NumSubBlocks, cfg.QuadsPerSubBlk)
 	quads := cfg.QuadsPerSubBlk
-	dwOff := quads * 64
-	mwOff := dwOff + 64
+
+	readF16 := func(b []uint8, off int) float32 {
+		return float16.FromBits(binary.LittleEndian.Uint16(b[off : off+2])).Float32()
+	}
 
 	runRows := func(mStart, mEnd int) {
 		for m := mStart; m < mEnd; m++ {
@@ -134,31 +186,147 @@ func ExecQuantizedPanelGEMMScalar(cfg *QuantizedPanelGEMMConfig) {
 				strip := cfg.Panel[s*stripBytes : (s+1)*stripBytes]
 
 				var accF32 [QuantizedPanelStripCols]float32
-				for b := range cfg.NumSubBlocks {
-					sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
-					dw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[dwOff])), QuantizedPanelStripCols)
-					mw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[mwOff])), QuantizedPanelStripCols)
-					dx := dxRow[2*b]
-					dxSum := dxRow[2*b+1]
-					qxSub := qxRow[b*quads*4 : (b+1)*quads*4]
+				switch cfg.Format {
+				case QuantizedPanelUint4F16:
+					halfQuads := quads / 2
+					dwOff := halfQuads * 64
+					mwOff := dwOff + 32
+					subBlkBytes := dwOff + 64
+					for b := range cfg.NumSubBlocks {
+						sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
+						dx := dxRow[2*b]
+						dxSum := dxRow[2*b+1]
+						qxSub := qxRow[b*quads*4 : (b+1)*quads*4]
 
-					var dot [QuantizedPanelStripCols]int32
-					for q := range quads {
-						qOff := q * 64
-						x0 := int32(qxSub[4*q+0])
-						x1 := int32(qxSub[4*q+1])
-						x2 := int32(qxSub[4*q+2])
-						x3 := int32(qxSub[4*q+3])
+						var dot [QuantizedPanelStripCols]int32
+						for p := range halfQuads {
+							pOff := p * 64
+							xe0 := int32(qxSub[8*p+0])
+							xe1 := int32(qxSub[8*p+1])
+							xe2 := int32(qxSub[8*p+2])
+							xe3 := int32(qxSub[8*p+3])
+							xo0 := int32(qxSub[8*p+4])
+							xo1 := int32(qxSub[8*p+5])
+							xo2 := int32(qxSub[8*p+6])
+							xo3 := int32(qxSub[8*p+7])
+							for c := range validCols {
+								wOff := pOff + 4*c
+								b0, b1, b2, b3 := sb[wOff+0], sb[wOff+1], sb[wOff+2], sb[wOff+3]
+								dot[c] += int32(b0&0x0F)*xe0 + int32(b1&0x0F)*xe1 + int32(b2&0x0F)*xe2 + int32(b3&0x0F)*xe3 +
+									int32(b0>>4)*xo0 + int32(b1>>4)*xo1 + int32(b2>>4)*xo2 + int32(b3>>4)*xo3
+							}
+						}
 						for c := range validCols {
-							wOff := qOff + 4*c
-							dot[c] += int32(sb[wOff+0])*x0 +
-								int32(sb[wOff+1])*x1 +
-								int32(sb[wOff+2])*x2 +
-								int32(sb[wOff+3])*x3
+							dw := readF16(sb, dwOff+2*c)
+							mw := readF16(sb, mwOff+2*c)
+							accF32[c] += (dx*dw)*float32(dot[c]) + dxSum*mw
 						}
 					}
-					for c := range validCols {
-						accF32[c] += (dx*dw[c])*float32(dot[c]) + dxSum*mw[c]
+
+				case QuantizedPanelUint8F16:
+					dwOff := quads * 64
+					mwOff := dwOff + 32
+					subBlkBytes := dwOff + 64
+					for b := range cfg.NumSubBlocks {
+						sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
+						dx := dxRow[2*b]
+						dxSum := dxRow[2*b+1]
+						qxSub := qxRow[b*quads*4 : (b+1)*quads*4]
+
+						var dot [QuantizedPanelStripCols]int32
+						for q := range quads {
+							qOff := q * 64
+							x0 := int32(qxSub[4*q+0])
+							x1 := int32(qxSub[4*q+1])
+							x2 := int32(qxSub[4*q+2])
+							x3 := int32(qxSub[4*q+3])
+							for c := range validCols {
+								wOff := qOff + 4*c
+								dot[c] += int32(sb[wOff+0])*x0 +
+									int32(sb[wOff+1])*x1 +
+									int32(sb[wOff+2])*x2 +
+									int32(sb[wOff+3])*x3
+							}
+						}
+						for c := range validCols {
+							dw := readF16(sb, dwOff+2*c)
+							mw := readF16(sb, mwOff+2*c)
+							accF32[c] += (dx*dw)*float32(dot[c]) + dxSum*mw
+						}
+					}
+
+				case QuantizedPanelUint8F16Sym:
+					wBytes := quads * 64
+					pairBytes := 2*wBytes + 64
+					dw0Off := 2 * wBytes
+					dw1Off := dw0Off + 32
+					symOff := cfg.SymOffset
+					numPairs := cfg.NumSubBlocks / 2
+					for p := range numPairs {
+						pb := strip[p*pairBytes : (p+1)*pairBytes]
+						for half := range 2 {
+							b := 2*p + half
+							wb := pb[half*wBytes : (half+1)*wBytes]
+							dwOff := dw0Off
+							if half == 1 {
+								dwOff = dw1Off
+							}
+							dx := dxRow[2*b]
+							dxSum := dxRow[2*b+1]
+							qxSub := qxRow[b*quads*4 : (b+1)*quads*4]
+
+							var dot [QuantizedPanelStripCols]int32
+							for q := range quads {
+								qOff := q * 64
+								x0 := int32(qxSub[4*q+0])
+								x1 := int32(qxSub[4*q+1])
+								x2 := int32(qxSub[4*q+2])
+								x3 := int32(qxSub[4*q+3])
+								for c := range validCols {
+									wOff := qOff + 4*c
+									dot[c] += int32(wb[wOff+0])*x0 +
+										int32(wb[wOff+1])*x1 +
+										int32(wb[wOff+2])*x2 +
+										int32(wb[wOff+3])*x3
+								}
+							}
+							for c := range validCols {
+								dw := readF16(pb, dwOff+2*c)
+								accF32[c] += (dx*dw)*float32(dot[c]) + dxSum*(symOff*dw)
+							}
+						}
+					}
+
+				default: // QuantizedPanelUint8F32
+					subBlkBytes := QuantizedPanelStripSubBlockBytes(quads)
+					dwOff := quads * 64
+					mwOff := dwOff + 64
+					for b := range cfg.NumSubBlocks {
+						sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
+						dw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[dwOff])), QuantizedPanelStripCols)
+						mw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[mwOff])), QuantizedPanelStripCols)
+						dx := dxRow[2*b]
+						dxSum := dxRow[2*b+1]
+						qxSub := qxRow[b*quads*4 : (b+1)*quads*4]
+
+						var dot [QuantizedPanelStripCols]int32
+						for q := range quads {
+							qOff := q * 64
+							x0 := int32(qxSub[4*q+0])
+							x1 := int32(qxSub[4*q+1])
+							x2 := int32(qxSub[4*q+2])
+							x3 := int32(qxSub[4*q+3])
+							for c := range validCols {
+								wOff := qOff + 4*c
+								dot[c] += int32(sb[wOff+0])*x0 +
+									int32(sb[wOff+1])*x1 +
+									int32(sb[wOff+2])*x2 +
+									int32(sb[wOff+3])*x3
+							}
+						}
+						for c := range validCols {
+							accF32[c] += (dx*dw[c])*float32(dot[c]) + dxSum*mw[c]
+						}
 					}
 				}
 				if cfg.Bias != nil {

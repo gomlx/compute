@@ -50,6 +50,92 @@ func quantizedPanelKernel1x32AVX512VNNIAsm(
 )
 
 //go:noescape
+func quantizedPanelKernel6x32Uint4F16AVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x32Uint4F16AVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+)
+
+//go:noescape
+func quantizedPanelKernel6x32Uint8F16AVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x32Uint8F16AVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+)
+
+//go:noescape
+func quantizedPanelKernel6x32Uint8F16SymAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numPairs int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+	symOffset float32,
+)
+
+//go:noescape
+func quantizedPanelKernel1x32Uint8F16SymAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numPairs int,
+	quadsPerSubBlk int,
+	symOffset float32,
+)
+
+//go:noescape
 func quantizeGGMLQ8_0RowsAVX512Asm(
 	xPtr unsafe.Pointer,
 	qxPtr unsafe.Pointer,
@@ -86,12 +172,42 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 
 	numStrips := (chunkCols + gobackend.QuantizedPanelStripCols - 1) / gobackend.QuantizedPanelStripCols
 	numStripGroups := (numStrips + 1) / 2
-	subBlkBytes := gobackend.QuantizedPanelStripSubBlockBytes(cfg.QuadsPerSubBlk)
-	stripBytes := cfg.NumSubBlocks * subBlkBytes
+	stripBytes := gobackend.QuantizedPanelStripBytes(cfg.Format, cfg.NumSubBlocks, cfg.QuadsPerSubBlk)
 	qxRowBytes := cfg.KPadded
 	dxStride := cfg.NumSubBlocks * 2
 	dxRowBytes := dxStride * 4
 	outRowBytes := N * 4
+	format := cfg.Format
+	numSubBlocks := cfg.NumSubBlocks
+	numPairs := numSubBlocks / 2
+	quads := cfg.QuadsPerSubBlk
+	symOffset := cfg.SymOffset
+
+	exec6x32 := func(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr unsafe.Pointer, outStride, numMBlocks int) {
+		switch format {
+		case gobackend.QuantizedPanelUint4F16:
+			quantizedPanelKernel6x32Uint4F16AVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
+		case gobackend.QuantizedPanelUint8F16:
+			quantizedPanelKernel6x32Uint8F16AVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
+		case gobackend.QuantizedPanelUint8F16Sym:
+			quantizedPanelKernel6x32Uint8F16SymAVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, symOffset)
+		default:
+			quantizedPanelKernel6x32AVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
+		}
+	}
+
+	exec1x32 := func(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr unsafe.Pointer) {
+		switch format {
+		case gobackend.QuantizedPanelUint4F16:
+			quantizedPanelKernel1x32Uint4F16AVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSubBlocks, quads)
+		case gobackend.QuantizedPanelUint8F16:
+			quantizedPanelKernel1x32Uint8F16AVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSubBlocks, quads)
+		case gobackend.QuantizedPanelUint8F16Sym:
+			quantizedPanelKernel1x32Uint8F16SymAVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numPairs, quads, symOffset)
+		default:
+			quantizedPanelKernel1x32AVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSubBlocks, quads)
+		}
+	}
 
 	runTile := func(mbStart, mbEnd, sgStart, sgEnd int) {
 		if mbStart >= mbEnd || sgStart >= sgEnd {
@@ -137,13 +253,11 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 				}
 				if validCols == nr && fullEnd > mb0 {
 					m0 := mb0 * mr
-					quantizedPanelKernel6x32AVX512VNNIAsm(
-						unsafe.Pointer(&cfg.Qx[m0*qxRowBytes]), qxRowBytes,
-						unsafe.Pointer(&cfg.DxPairs[m0*dxStride]), dxRowBytes,
-						s0Ptr, s1Ptr,
-						bPtr,
+					exec6x32(
+						unsafe.Pointer(&cfg.Qx[m0*qxRowBytes]),
+						unsafe.Pointer(&cfg.DxPairs[m0*dxStride]),
+						s0Ptr, s1Ptr, bPtr,
 						unsafe.Pointer(&cfg.Out[m0*N+nStart+colOff]), outRowBytes,
-						cfg.NumSubBlocks, cfg.QuadsPerSubBlk,
 						fullEnd-mb0,
 					)
 				} else {
@@ -156,13 +270,10 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 					if rows == mr {
 						qxBase := unsafe.Pointer(&cfg.Qx[m0*qxRowBytes])
 						dxBase := unsafe.Pointer(&cfg.DxPairs[m0*dxStride])
-						quantizedPanelKernel6x32AVX512VNNIAsm(
-							qxBase, qxRowBytes,
-							dxBase, dxRowBytes,
-							s0Ptr, s1Ptr,
-							bPtr,
+						exec6x32(
+							qxBase, dxBase,
+							s0Ptr, s1Ptr, bPtr,
 							unsafe.Pointer(&outTail[0]), nr*4,
-							cfg.NumSubBlocks, cfg.QuadsPerSubBlk,
 							1,
 						)
 						for r := range mr {
@@ -176,19 +287,9 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 							dxRowPtr := unsafe.Pointer(&cfg.DxPairs[m*dxStride])
 							if validCols == nr {
 								oPtr := unsafe.Pointer(&cfg.Out[m*N+nStart+colOff])
-								quantizedPanelKernel1x32AVX512VNNIAsm(
-									qxRowPtr, dxRowPtr,
-									s0Ptr, s1Ptr,
-									bPtr, oPtr,
-									cfg.NumSubBlocks, cfg.QuadsPerSubBlk,
-								)
+								exec1x32(qxRowPtr, dxRowPtr, s0Ptr, s1Ptr, bPtr, oPtr)
 							} else {
-								quantizedPanelKernel1x32AVX512VNNIAsm(
-									qxRowPtr, dxRowPtr,
-									s0Ptr, s1Ptr,
-									bPtr, unsafe.Pointer(&outTail[0]),
-									cfg.NumSubBlocks, cfg.QuadsPerSubBlk,
-								)
+								exec1x32(qxRowPtr, dxRowPtr, s0Ptr, s1Ptr, bPtr, unsafe.Pointer(&outTail[0]))
 								dstOff := m*N + nStart + colOff
 								copy(cfg.Out[dstOff:dstOff+validCols], outTail[:validCols])
 							}

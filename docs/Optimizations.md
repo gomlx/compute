@@ -2,6 +2,59 @@
 
 This document logs optimization experiments, benchmark results, and lessons learned (including approaches that were tried and discarded).
 
+## 2026-12-04: Compact Quantized Weight Panels & SIMD Kernels (`FusedQuantizedDense`, Qwen3.5-4B Q4_K_M)
+
+### Root Cause Analysis (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, AMD Ryzen 9 9950X3D, 16 physical cores, AVX-512)
+
+Comparing `"go"` backend CPU generation (`benchmark_generate -n=11 -prompt_tokens=1024 -gen_tokens=512`) against Ollama (`llama.cpp`) CPU (`17.74 tok/s` decode, `344.27 tok/s` prefill) revealed two compounding bottlenecks in `FusedQuantizedDense`:
+
+1. **`quantized_cache=balanced` skipped 98.4% of Qwen3.5-4B weights**: the `4 MiB` per-tensor cap (`DefaultQuantizedCacheMaxWeightBytes`) skipped almost every layer weight (`2,878 MiB` total across 97 `Q4_K` and 152 `Q8_0` tensors), causing pure-Go scalar `unpackGGMLWeightStrips` to burn **67.8% of CPU time** on every decode token (`5.15 tok/s`, `CPUTime/tok = 2.6s`, `avg_cores = 13.35`).
+2. **Legacy `QuantizedPanelUint8F32` layout bloated 4-bit weights 2.22×**: even with `quantized_cache=always`, unpacking 4-bit `Q4_K` into `uint8` weights + FP32 `d_w`/`m_w` scales expanded `Q4_K` from `0.5625` to `1.25 B/weight` and Qwen3.5-4B overall by **1.74×** (`2,878 MiB → 5,013 MiB`, `6.0 GiB` MaxRSS). Reading `5.0 GiB` per decode token saturated DDR5 bandwidth (`~52 GB/s`) at `9.77 tok/s`, vs Ollama reading `2.88 GiB` at `17.74 tok/s`.
+
+### Optimization 1: Compact 64-Byte-Aligned Panel Formats (`quantizeddense_arch.go`, `quantizeddense_ggml_unpack.go`)
+
+Added three compact K4-interleaved 16-column strip layouts (`QuantizedPanelFormat`) alongside the original `QuantizedPanelUint8F32`, keeping every sub-block / pair an exact multiple of 64 bytes (cache-line & ZMM aligned):
+
+| Format | Layout per 16-col sub-block (or pair) | Bytes (`quads=8` / `4`) | GGML Types | Panel / Raw Ratio |
+| :--- | :--- | ---: | :--- | ---: |
+| `QuantizedPanelUint4F16` | `[(quads/2)*64B packed uint4][32B F16 d_w][32B F16 m_w]` (quad `2p` low nibbles, `2p+1` high nibbles) | `320 B` / `192 B` | `Q4_K`, `Q4_0`, `Q4_1`, `Q3_K`, `Q2_K` | `1.00–1.11×` (`Q4_*`), `1.75×` (`Q3_K`), `2.29×` (`Q2_K`) |
+| `QuantizedPanelUint8F16Sym` | Paired 2 sub-blocks: `[w0][w1][32B F16 d_w0][32B F16 d_w1]`, reconstructing `m_w = SymOffset * d_w` on the fly | `1088 B` / `576 B` (per pair) | `Q8_0`, `Q8_K`, `Q6_K`, `Q5_0`, `IQ4_NL` | `0.93–1.00×` (`Q8_*`), `1.37×` (`Q6_K`), `1.55×` (`Q5_0`) |
+| `QuantizedPanelUint8F16` | `[quads*64B uint8][32B F16 d_w][32B F16 m_w]` | `576 B` / `320 B` | `Q5_K`, `Q5_1`, odd-subblock fallback | `1.50–1.64×` (`Q5_*`) |
+
+- On Qwen3.5-4B (`Q4_K_M`), total 2D quantized panel size drops from **`5,013 MiB` (`1.74×`) → `3,051 MiB` (`1.06×` raw)**: `Q4_K` shrinks **2.0×** (`1.25 → 0.625 B/w`) and `Q8_0` shrinks to **1.00× raw** (`1.0625 B/w`).
+- Added L1d-friendly block-outer unpacking fast paths in `unpackGGMLWeightStrips` for `Q4_K` and `Q8_0`.
+
+### Optimization 2: Compact Panel SIMD Microkernels (`avx512`, `avx2`, `neon`, scalar)
+
+Implemented `QuantizedPanelUint4F16`, `QuantizedPanelUint8F16`, and `QuantizedPanelUint8F16Sym` microkernels across all CPU architectures:
+
+- **AVX-512 VNNI** (`fusedops/avx512/quantizeddense_amd64.s`): `6x32` and `1x32` kernels with `VPANDD`/`VPSRLD` nibble extraction, `VCVTPH2PS` FP16→FP32 scale conversion, unrolled `quads=8`/`4` fast paths, and dual int32 accumulator chains (`Z12/Z13` + `Z14/Z15`) in `1x32`.
+- **AVX2** (`fusedops/avx2/quantizeddense_amd64.s`): `3x16` and `1x16` kernels with overflow-free narrow `VPMADDUBSW` for `Uint4F16` (values `<= 15 <= 63` never saturate int16), narrow/wide paths for `Uint8F16`/`Uint8F16Sym`, and F16C `VCVTPH2PS`.
+- **ARM64 NEON / SME** (`fusedops/neon/quantizeddense_arm64.s`, `quantizeddense_sme.go`): `3x16` and `1x16` kernels using `AND`+`USHR #4`, `FCVTL`/`FCVTL2` FP16 widening, and `SDOT`/`USDOT` (`Uint4F16` nibbles in `[0..15]` use `SDOT` directly without XOR fixup on both DotProd and I8MM CPUs; `Uint8F16Sym` folds SDOT's `+128` offset into `effSymOffset = symOffset + 128`). SME2 falls back to NEON for compact formats.
+- **Scalar** (`quantizeddense_arch.go`): updated `ExecQuantizedPanelGEMMScalar` as the portable reference verified against all SIMD kernels on `linux/amd64` and `darwin/arm64` (Apple M6).
+
+### Optimization 3: Updated `quantized_cache=balanced` Policy (`gobackend.go`, `quantizeddense.go`)
+
+- Added `DefaultQuantizedCacheCompactMaxRatio = 1.75`: under `quantized_cache=balanced` (default), compact quantized panels whose size is `<= 1.75×` raw (`Q4_*`, `Q5_*`, `Q6_K`, `Q8_*`, `Q3_K`) are cached regardless of the `4 MiB` per-tensor cap—including tied/shared `token_embd`/`lm_head` weights—while large `Q2_K` (`2.29×`) and Mode A Float32 (`4–7×`) tensors remain uncached by default.
+
+### End-to-End Benchmark Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, AMD Ryzen 9 9950X3D, 16 physical cores)
+
+**Dolly generation benchmark (`-n=11`, 10 warm examples, `1526` prompt tokens, default `GOMLX_BACKEND=go`):**
+
+| Configuration | Prefill (`1526 tok`) | Decode | `CPUTime/tok` | `avg_cores` | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Before (`v0.1.38`, `balanced`, `Uint8F32`) | `4.8s` (`320.64 tok/s`) | `5.15 tok/s` | `2.6s` | `13.35` | 98.4% weights unpacked per token |
+| Before (`v0.1.38`, `always`, `Uint8F32`, Ex #2) | `153 ms` (`124 tok/s`) | `9.77 tok/s` | — | — | `5.0 GiB` panels (`6.0 GiB` MaxRSS) |
+| **After (`balanced`, compact, AVX-512)** | **`2.8s` (`553.07 tok/s`)** | **`15.43 tok/s`** | **`1.1s`** | **`16.42`** | **`+73%` prefill, `3.0×` decode vs `v0.1.38`** |
+| After (`always`, compact, AVX2, Ex #2) | `126.1 ms` (`150.69 tok/s`) | `14.47 tok/s` | `1.7s` | `24.29` | Within `2.4%` of AVX-512 on decode |
+| Ollama CPU (`llama.cpp`, saved reference) | `4.5s` (`344.27 tok/s`) | `17.74 tok/s` | — | — | `2.88 GiB` raw (`~53.9 GB/s` DDR5) |
+
+- **Prefill** is **61% faster than Ollama CPU** (`553.07` vs `344.27 tok/s`).
+- **Decode** improved **3.0×** (`5.15 → 15.43 tok/s`, **87% of Ollama CPU**), and `MaxRSS` on Ex #2 dropped **32%** vs old `always` (`6.0 GiB → 4.1 GiB`).
+- CPU profiling shows `1x32Uint4F16` (`34.0 ms/tok`, `53.3 GB/s`) and `1x32Uint8F16Sym` (`26.3 ms/tok`, `52.7 GB/s`) sustain **~53.1 GB/s DDR5 bandwidth** (~98.5% of hardware ceiling), with the remaining `~7 ms/tok` in spin-wait (`3.0 ms/tok`), linear attention, and graph dispatch overhead.
+
+---
+
 ## 2026-12-04: `FusedLinearAttention` Optimization (Qwen3.5-4B BF16 & Q4_K_M)
 
 ### Baseline Profiling (`Qwen/Qwen3.5-4B`, AMD Ryzen 9 9950X3D, 16 physical cores, AVX-512, `-bucket=0 -limit 10 -num_embedders=16 -warmup`)

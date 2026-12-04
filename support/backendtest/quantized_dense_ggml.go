@@ -115,7 +115,9 @@ func testQDGGMLAllModesAndFormats(t *testing.T, b compute.Backend) {
 				if err != nil {
 					t.Fatalf("GGML(%s x %s) failed: %+v", wType, xType, err)
 				}
-				if ok, diff := testutil.IsInDelta(wantQ8, got, 1e-2); !ok {
+				// Allow 5e-2 (~0.06% relative error on K=512 sums up to ~80) for backends storing
+				// K-quant sub-block scales (d * sc) in FP16.
+				if ok, diff := testutil.IsInDelta(wantQ8, got, 5e-2); !ok {
 					t.Errorf("GGML(%s x %s) mismatch:\n%s", wType, xType, diff)
 				}
 			})
@@ -133,9 +135,10 @@ func testQDGGMLAllModesAndFormats(t *testing.T, b compute.Backend) {
 				if err != nil {
 					t.Fatalf("GGML(%s) QuantizedMatmul failed: %+v", wType, err)
 				}
-				// Backends may either quantize dynamically to Q8 (matching wantQ8 within 1e-2)
+				// Backends may either quantize dynamically to Q8 (matching wantQ8 within 5e-2,
+				// accounting for FP16 K-quant sub-block scales on K=512 sums up to ~80)
 				// or ignore the QuantizedMatmul hint and compute in float (matching wantFloat within quantizedDenseFloat32Tol).
-				okQ8, diffQ8 := testutil.IsInDelta(wantQ8, got, 1e-2)
+				okQ8, diffQ8 := testutil.IsInDelta(wantQ8, got, 5e-2)
 				okF32, _ := testutil.IsInDelta(wantFloat, got, quantizedDenseFloat32Tol)
 				if !okQ8 && !okF32 {
 					t.Errorf("GGML(%s) QuantizedMatmul matched neither Q8 nor Float reference:\n%s", wType, diffQ8)
