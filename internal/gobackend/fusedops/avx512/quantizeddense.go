@@ -472,7 +472,12 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 				}
 			} else if numMBlocks == 1 {
 				// Single M-block (e.g. M == 1..6): parallelize directly across 32-column strip groups.
-				cfg.Backend.Scheduler.ParallelizeChunks(numStripGroups, 1, func(sgStart, sgEnd int) {
+				// For M == 1 (DRAM-bound decode), cap participating workers to DRAMWorkers.
+				maxWorkers := 0
+				if M == 1 {
+					maxWorkers = cfg.Backend.DRAMWorkers(numStrips * stripBytes)
+				}
+				cfg.Backend.Scheduler.ParallelizeChunksUpTo(numStripGroups, 1, maxWorkers, func(sgStart, sgEnd int) {
 					runTile(0, 1, sgStart, sgEnd)
 				})
 				return

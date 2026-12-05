@@ -71,6 +71,11 @@ type FunctionExecutable struct {
 
 	// profileRuns counts top-level executions of this FunctionExecutable when GOMLX_OP_PROFILE is enabled.
 	profileRuns atomic.Int64
+
+	// hasLargeStreamingOp is true if any live node in this function streams >= DefaultDRAMProbeMinOpBytes
+	// of weights (FusedQuantizedDense / FusedDense), so top-level Execute warms the cached DRAM probe
+	// once in a quiet state before launching parallel graph/worker execution.
+	hasLargeStreamingOp bool
 }
 
 // newFunctionExecutable creates a FunctionExecutable for the given function.
@@ -118,6 +123,19 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 	// Recursively count uses for each node starting from outputs.
 	for _, output := range f.Outputs {
 		fe.countNodeUsesAndDependents(output)
+	}
+
+	for nodeIdx := range numNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		node := f.Nodes[nodeIdx]
+		if (node.OpType == compute.OpTypeFusedQuantizedDense || node.OpType == compute.OpTypeFusedDense) &&
+			len(node.Inputs) >= 2 && !node.Inputs[1].Shape.IsDynamic() &&
+			node.Inputs[1].Shape.ByteSize() >= DefaultDRAMProbeMinOpBytes {
+			fe.hasLargeStreamingOp = true
+			break
+		}
 	}
 
 	// Fuse single-consumer FusedDense(ActivationNone) + FusedActivation(cfg) pairs
@@ -936,6 +954,9 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 	}
 
 	// Decide execution mode
+	if fe.hasLargeStreamingOp && len(capturedInputs) == 0 {
+		backend.WarmDRAMProbe()
+	}
 	executionMode := backend.OpsExecutionType
 	if executionMode == OpsExecutionDynamic {
 		if backend.NumLiveExecutions.Load() <= 1 {

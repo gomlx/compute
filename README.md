@@ -50,11 +50,20 @@ When built with `GOEXPERIMENT=simd` (Go 1.27+), it includes portable SIMD accele
 
 When instantiating the Go backend (via `compute.New()` or `GOMLX_BACKEND`), options can be provided as a comma-separated list of `<option>` or `<option>=<value>`:
 
-- `parallelism=<N>`: sets the maximum worker pool concurrency (number of worker goroutines) used to parallelize operations. Defaults to the number of available CPU cores.
+- `parallelism=<N>`: sets the maximum worker pool concurrency (number of worker goroutines and concurrent `Execute()` calls). Defaults to physical CPU cores when AVX-512 is active, or `GOMAXPROCS` otherwise.
+- `intra_call_parallelism=<N>`: optional cap on workers used inside a single `Execute()` call (intra-op + inter-op) without limiting inter-call concurrency (default: `0`, same as `parallelism`). Useful on high-core-count servers so concurrent requests utilize all cores while each single call avoids cross-CCD/NUMA overhead.
+- `num_executors=<N>`: maximum concurrent node executors in parallel mode (default: `8`).
 - `ops_sequential`: forces graph operations to be executed sequentially.
-- `ops_parallel`: forces independent graph operations to be executed in parallel where possible. (By default, ops execute in parallel when only one computation is running, and sequentially otherwise).
-- `dependency_order`: schedules graph nodes based on dependency order.
+- `ops_parallel`: forces independent graph operations to be executed in parallel where possible. (By default, ops execute in parallel when only one computation is running, and sequentially otherwise.)
+- `dependency_order`: schedules graph nodes based on dependency order (default).
 - `creation_order`: schedules graph nodes based on creation order.
+- `quantized_cache=<always|balanced|never>`: constant weight/scale/zero-point/bias caching policy for `FusedQuantizedDense` (default: `balanced`; aliases: `true`/`1` or bare `quantized_cache` for `always`; `false`/`none`/`0` for `never`). See [`docs/GoBackendMemoryUsage.md`](docs/GoBackendMemoryUsage.md) for details.
+- `constant_arena[=<true|false>]`: allocate cached/pre-packed constant buffers in 2 MiB-aligned off-heap `mmap` chunks advised with `MADV_HUGEPAGE` on Linux, reference-counted and unmapped when referencing executables are finalized (default: `true`; also configurable via `GOMLX_GO_CONSTANT_ARENA`).
+- `no_probe[=<true|false>]`: disable the one-time cached DRAM bandwidth saturation probe used to choose an optimal worker count for strictly memory-bandwidth-bound streaming ops such as `M == 1` LLM decode (default: `false`; also configurable via `GOMLX_GO_NO_PROBE`). Useful for small or memory-constrained processes that must avoid the temporary 256–512 MiB probe buffer RSS spike on cold start. Probe results are cached in `os.UserCacheDir()/gomlx/compute/hw_probe_v1.json`.
+- `dram_workers=<N>`: explicitly set the worker cap used for memory-bandwidth-bound streaming ops without running the DRAM probe (default: `0` = auto-detect via cached probe; also configurable via `GOMLX_GO_DRAM_WORKERS`).
+- `no_ops`: skip kernel math for scheduling/framework overhead benchmarking.
+
+Passing an unknown option such as `GOMLX_BACKEND="go:help"` returns an error listing all valid options.
 
 Example:
 ```bash
@@ -67,6 +76,7 @@ See the [Environment Variables](#environment-variables) section below for fine-g
 
 The `compute.Backend` API is currently implemented by:
 
+- Package [`github.com/gomlx/compute-cuda`](https://github.com/gomlx/compute-cuda): a **Pure-Go (`CGO_ENABLED=0`) direct CUDA backend** (`"cuda"`) for NVIDIA GPUs (Turing `sm_75` through Blackwell `sm_120`). Dynamically loads NVIDIA's Driver API and cuBLAS at runtime with zero CGo or build-time CUDA Toolkit, executing embedded PTX kernels with native dynamic shapes, CUDA Graph capture/replay, and full `FusedOps` / GGML quantized kernels.
 - Package
   [`github.com/gomlx/go-xla/compute/xla`](https://github.com/gomlx/go-xla/tree/main/compute/xla): an
   [XLA (PJRT)](https://openxla.org/) based implementation, the same engine used by JAX
@@ -78,7 +88,7 @@ The `compute.Backend` API is currently implemented by:
   using ORT. It includes an optional auto-installer. Offers broader support for hardware, dynamic shape support on
   some platforms, and accelerated WebAssembly (using `"onnx:webgpu"`) with some caveats.
 - The project [go-darwinml](https://github.com/gomlx/go-darwinml/):
-  currently supports for Apple's MPSGraph (`"mps"` backend), with acceleration for GPU (Metal)
+  currently supports Apple's MPSGraph (`"mps"` backend) and MLX (`"mlx"` backend), with acceleration for GPU (Metal)
   and CPU (arm64).
 
 ## Using the `compute.Backend` interface
@@ -159,15 +169,21 @@ some of the example models to benchmark your backend against some of the others.
 
 - `GOMLX_BACKEND`: defines the backend engine to use (if using `compute.New()`). The value is formatted as "<backend_name>[:<backend_config>]",
   with the config part being optional. Examples:
-  - `GOMLX_BACKEND=go`: Use the "Go backend", the pure Go implementation that is very portable but slow.
+  - `GOMLX_BACKEND=go`: Use the "Go backend", the pure Go implementation that is very portable.
   - `GOMLX_BACKEND="go:parallelism=4"`: Use the Go backend configured with at most 4 worker goroutines.
-  - `GOMLX_BACKEND="xla:cpu"`: Use XLA (the faster backend, only runs on Linux now) for CPU.
+  - `GOMLX_BACKEND="go:no_probe"`: Use the Go backend without running the one-time DRAM bandwidth probe.
+  - `GOMLX_BACKEND=cuda`: Use the Pure-Go direct CUDA backend (`github.com/gomlx/compute-cuda`) on NVIDIA GPUs.
+  - `GOMLX_BACKEND="xla:cpu"`: Use XLA (only runs on Linux now) for CPU.
   - `GOMLX_BACKEND="xla:cuda"`: Use XLA for Nvidia CUDA.
   - `GOMLX_BACKEND="xla:/path/to/my/pjrt_plugin.so"`: Use XLA with an arbitrary PJRT. PJRT is a plugin system for XLA to support different hardware.
     One can install PJRTs built for NVIDIA GPUs (there is an installation script for that), there is also one for ROCm (not tested by the author),
     for TPU (Google Cloud) and reports of PJRTs being built for even newer accelerators (e.g.: [TensTorrent XLA](https://github.com/tenstorrent/tt-xla)).
 - For the native Go backend:
+  - `GOMLX_GO_NO_PROBE`: set to `1`/`true` to disable the one-time cached DRAM bandwidth saturation probe (`os.UserCacheDir()/gomlx/compute/hw_probe_v1.json`) for memory-bound ops (equivalent to `go:no_probe`). Default is `false`.
+  - `GOMLX_GO_DRAM_WORKERS`: set to a positive integer `<N>` to override the worker cap for memory-bandwidth-bound streaming ops such as `M == 1` LLM decode without running the DRAM probe (equivalent to `go:dram_workers=<N>`). Default is `0` (auto-detect via cached probe).
+  - `GOMLX_GO_CONSTANT_ARENA`: set to `0`/`false` to disable 2 MiB-aligned off-heap `mmap` (`MADV_HUGEPAGE`) arenas for cached constant buffers (equivalent to `go:constant_arena=false`). Default is `true`.
   - `GOMLX_GO_SIMD_AVX512`: set to `0` or `false` to disable AVX512-specific SIMD implementations in the native Go backend (e.g. optimized matmul and activation kernels). Note: this only controls AVX512-specific code; generic portable SIMD operations will still use hardware vector features if available. The default is enabled if AVX512 is present.
+  - `GOMLX_GO_SIMD_AVX512_BF16`: set to `0` or `false` to disable `AVX512_BF16` (`VDPBF16PS`) kernels. The default is enabled if `AVX512_BF16` is present.
   - `GOMLX_GO_SIMD_AVX2`: set to `0` or `false` to disable AVX2-specific SIMD implementations in the native Go backend (e.g. optimized matmul and activation kernels). Note: this only controls AVX2-specific code; generic portable SIMD operations will still use hardware vector features if available. The default is enabled if AVX2 is present.
   - `GOMLX_GO_SIMD_NEON`: set to `0` or `false` to disable ARM64 NEON SIMD implementations in the native Go backend. The default is enabled if NEON (`FEAT_ASIMD`) is present.
   - `GOMLX_GO_SIMD_SVE`: set to `0` or `false` to disable ARM64 SVE SIMD implementations in the native Go backend. The default is enabled if SVE is present.

@@ -26,6 +26,12 @@
 //     2 MiB-aligned mmap + MADV_HUGEPAGE arena chunks (reference-counted per builder/executable and
 //     unmapped when all referencing builders/executables or the backend are finalized). Can also be
 //     configured via GOMLX_GO_CONSTANT_ARENA (default: true).
+//   - no_probe[=<true|false>]: disable the one-time DRAM bandwidth probe used to pick the optimal
+//     worker count for memory-bound M==1 streaming ops (useful for small programs sensitive to
+//     temporary probe RSS). Can also be configured via GOMLX_GO_NO_PROBE (default: false).
+//   - dram_workers=<N>: override the worker count cap used for memory-bound M==1 streaming ops
+//     (0 = auto via cached DRAM probe; >0 = explicit cap, skips probe). Can also be configured via
+//     GOMLX_GO_DRAM_WORKERS.
 //   - no_ops: skip kernel math (for scheduling/framework benchmarking).
 package gobackend
 
@@ -149,6 +155,19 @@ func New(config string) (compute.Backend, error) {
 				return nil, err
 			}
 			b.UseConstantArena = enabled
+		case "no_probe":
+			disabled, err := parseBoolOption(key, value, true)
+			if err != nil {
+				return nil, err
+			}
+			b.NoProbe = disabled
+		case "dram_workers":
+			vInt, err := strconv.Atoi(value)
+			if err != nil || vInt < 0 {
+				return nil, errors.Errorf(
+					"invalid value for %q in Go backend config: needs a non-negative integer, got %q", key, value)
+			}
+			b.DRAMWorkersOverride = vInt
 		case "":
 			// No-op, just skip.
 		default:
@@ -159,7 +178,7 @@ func New(config string) (compute.Backend, error) {
 					extraOptions = ", " + strings.Join(xslices.SortedKeys(KnownOptionsSetters), ", ")
 				}
 				return nil, errors.Errorf("unknown configuration option %q for the Go backend -- valid configuration options are: "+
-					"parallelism=#workers, intra_call_parallelism=#workers, num_executors=#executors, ops_sequential, ops_parallel, dependency_order, creation_order, no_ops, quantized_cache=<always|balanced|never>, constant_arena[=<true|false>]%s; "+
+					"parallelism=#workers, intra_call_parallelism=#workers, num_executors=#executors, ops_sequential, ops_parallel, dependency_order, creation_order, no_ops, quantized_cache=<always|balanced|never>, constant_arena[=<true|false>], no_probe[=<true|false>], dram_workers=#workers%s; "+
 					"see documentation in https://gomlx.github.io/docs/backends/#2-the-go-backend-go",
 					key, extraOptions)
 			}
@@ -273,6 +292,8 @@ func newDefaultBackend() *Backend {
 		OpsExecutionType:              OpsExecutionDynamic,
 		QuantizedCache:                QuantizedCacheBalanced,
 		UseConstantArena:              envutil.MustReadBool(envutil.GoBackendConstantArena, true),
+		NoProbe:                       envutil.MustReadBool(envutil.GoBackendNoProbe, false),
+		DRAMWorkersOverride:           max(envutil.MustReadInt(envutil.GoBackendDRAMWorkers, 0), 0),
 		ConstantArenaGCThresholdBytes: DefaultConstantArenaGCThresholdBytes,
 		constantArena:                 newConstantArena(),
 	}
@@ -307,6 +328,14 @@ type Backend struct {
 
 	// NoOps disables the actual calculation in operations when true.
 	NoOps bool
+
+	// NoProbe disables the one-time DRAM bandwidth saturation probe when true (configured via
+	// "go:no_probe" or GOMLX_GO_NO_PROBE). When disabled, memory-bound ops use EffectiveParallelism().
+	NoProbe bool
+
+	// DRAMWorkersOverride optionally specifies an explicit worker count cap for memory-bound M==1
+	// streaming ops (configured via "go:dram_workers=<N>" or GOMLX_GO_DRAM_WORKERS). 0 means auto.
+	DRAMWorkersOverride int
 
 	// NumExecutors is the number of concurrent executor goroutines to launch in executeParallel.
 	NumExecutors int
@@ -351,6 +380,11 @@ func (b *Backend) Description() string {
 	}
 	if b.QuantizedCache != QuantizedCacheBalanced {
 		extra += fmt.Sprintf(", quantized_cache=%s", b.QuantizedCache)
+	}
+	if b.NoProbe {
+		extra += ", no_probe"
+	} else if b.DRAMWorkersOverride > 0 {
+		extra += fmt.Sprintf(", dram_workers=%d", b.DRAMWorkersOverride)
 	}
 	return fmt.Sprintf("Go Portable Compute Backend (%s, parallelism=%d%s)",
 		strings.Join(ActiveArchitectures, ", "), b.Scheduler.MaxParallelism(), extra)

@@ -24,6 +24,13 @@
 //     off-heap mmap chunks advised with MADV_HUGEPAGE on Linux, reference-counted per Builder/Executable
 //     so chunks are unmapped back to the OS when all referencing executables are finalized (default: true;
 //     can also be configured via GOMLX_GO_CONSTANT_ARENA).
+//   - no_probe[=<true|false>]: disable the one-time cached DRAM bandwidth saturation probe used to
+//     pick an optimal worker count for strictly memory-bound ops such as M==1 LLM decode (default: false;
+//     can also be configured via GOMLX_GO_NO_PROBE). Useful for small/memory-constrained processes that
+//     must avoid the temporary 256-512 MiB probe buffer RSS spike on cold start.
+//   - dram_workers=<N>: override the worker cap used for memory-bandwidth-bound streaming ops without
+//     running the DRAM probe (default: 0 = auto-detect via cached probe; can also be configured via
+//     GOMLX_GO_DRAM_WORKERS).
 //   - no_ops: skip kernel math for scheduling/framework overhead benchmarking.
 //
 // Passing an unknown option such as GOMLX_BACKEND="go:help" returns an error listing all valid

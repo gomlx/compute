@@ -321,7 +321,11 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 					return
 				}
 			} else if numMBlocks == 1 {
-				cfg.Backend.Scheduler.ParallelizeChunks(numStrips, 1, func(sStart, sEnd int) {
+				maxWorkers := 0
+				if M == 1 {
+					maxWorkers = cfg.Backend.DRAMWorkers(numStrips * stripBytes)
+				}
+				cfg.Backend.Scheduler.ParallelizeChunksUpTo(numStrips, 1, maxWorkers, func(sStart, sEnd int) {
 					runTile(0, 1, sStart, sEnd)
 				})
 				return

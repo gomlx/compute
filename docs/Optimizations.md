@@ -112,6 +112,35 @@ Benchmarking pure DDR5 read bandwidth on AMD Ryzen 9 9950X3D (`512 MiB` with `MA
   - `GOMLX_BACKEND="go:ops_sequential"` (`w=16`): prefill **`566.23 tok/s`** (**64.5% faster than Ollama CPU**), decode **`16.65 → 16.99 tok/s`** (`+2.0%`, **95.8% of Ollama CPU**; `Total (Sum of Ops)` `60.1 → 58.5 ms`, `FusedQuantizedDense` `56.8 → 55.7 ms`, `SDPA` `345 → 132 µs` `2.6×` faster from L3/KV-cache preservation).
   - `GOMLX_BACKEND="go:ops_sequential,parallelism=4"` (Ex #2, 48 tok): **`17.49 tok/s`** (**98.6% of Ollama CPU**, `CPUTime/tok = 228.3 ms` — `4.1×` less CPU), motivating a cached DRAM-saturation worker probe for `M == 1` decode.
 
+### Follow-up Optimization (2026-12-05): Cached DRAM Bandwidth Saturation Probe for `M == 1` Streaming Ops
+
+Because DRAM bandwidth saturates at far fewer cores than compute-bound prefill — and the saturation point is strongly hardware-dependent (e.g., 4 cores on dual-channel DDR5 Ryzen 9950X3D & Intel i9-12900K vs 8 cores on Apple M6 unified memory) — added a one-time, cached hardware DRAM probe (`internal/gobackend/hw_probe*.go`) and wired `Backend.DRAMWorkers(streamingBytes)` + `scheduler.ParallelizeChunksUpTo` into strictly memory-bandwidth-bound `M == 1` / `seqLen == 1` ops (`FusedQuantizedDense` AVX-512/AVX2/NEON + fused multi-sibling, `FusedLinearAttention`, `FusedScaledDotProductAttention` split-KV) while keeping full `parallelism` for prefill (`M > 1`):
+
+- **Design & Pitfalls Solved**:
+  - **Exceeding LLC cleanly**: detects summed unique LLC size (Linux sysfs deduplicated by `(level, shared_cpu_list)`, macOS `sysctl` L3 / summed `hw.perflevel*.l2cachesize`) and allocates a temporary 2 MiB-aligned `mmap` buffer (`MADV_HUGEPAGE` on Linux) of `clamp(4 × totalLLC, 256 MiB, 512 MiB)`, unmapped immediately after probing.
+  - **Quiet pre-execution warmup**: running the probe lazily inside `FusedQuantizedDense` during `ops_parallel` caused severe noise (`50–64 GB/s`) from `b.Scheduler`'s 15 spinning `SpinChan` workers. Instead, `FunctionExecutable.Execute` calls `backend.WarmDRAMProbe()` once before launching graph/worker execution (only when the graph contains a static dense weight `>= 4 MiB`, so small programs/tests never trigger the probe or its temporary RSS).
+  - **Avoiding X3D L3 re-read artifacts**: each pass runs as an independent barrier-synchronized single-pass sweep (`runSingleSweep`) with rotated chunk index `(w + pass) % workers` so workers on CCD0's 96 MiB 3D V-Cache cannot re-read their own `< 96 MiB` slice out of L3; `selectDRAMWorkers` computes `peak` over `w >= min(4, maxWorkers)` and selects the smallest probed `w` achieving `>= 95%` of peak.
+  - **Caching & Overrides**: persists atomically to `os.UserCacheDir()/gomlx/compute/hw_probe_v1.json` (with an explanatory `_README` field ignored on read). Configurable via `go:no_probe` (`GOMLX_GO_NO_PROBE`) and `go:dram_workers=<N>` (`GOMLX_GO_DRAM_WORKERS`).
+
+- **Cross-Architecture Live Probe Results**:
+
+| Machine | CPU Topology | Detected LLC | Probe Buffer | Probe Curve (`w: GB/s`) | Selected `DRAMWorkers` | Probe Time |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: |
+| `galactica` | AMD Ryzen 9 9950X3D (`16p/32l`, AVX-512) | `128 MiB` | `512 MiB` | `4: 62.4, 6: 63.8, 8: 61.6, 12: 60.0, 16: 57.9` | **`4`** | `~0.4s` |
+| `pea` | Apple M6 (`12c` P+E, ARM64 NEON/SME) | `40 MiB` | `256 MiB` | `4: 112.9, 6: 129.6, 8: 144.9, 12: 145.3` | **`8`** | `0.07s` |
+| `wallabi` | Intel Core i9-12900K (`8P+8E = 24l`, AVX2) | `30 MiB` | `256 MiB` | `4: 35.4, 6: 35.9, 8: 35.5, 12: 36.3, 16: 35.4, 24: 33.7` | **`4`** | `0.28s` |
+
+- **End-to-End Qwen3.5-4B Dolly Benchmark (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, `-n=11 -gen_tokens=32`, 10 warm examples, `1526` prompt tok, `319` gen tok, `galactica`)**:
+
+| Configuration | Prefill (`1526 tok`) | Decode (`319 tok`) | % of Ollama Decode | `CPUTime/tok` | `avg_cores` | `MaxRSS` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GOMLX_BACKEND="go:no_probe"` (`w=16`) | `563.74 tok/s` (`2.7s`) | `16.89 tok/s` | `95.2%` | `935.2 ms` | `15.80` | `5.9 GiB` |
+| **Default `GOMLX_BACKEND=go`** (cold probe → `w=4`) | **`558.38 tok/s` (`2.7s`)** | **`17.49 tok/s`** | **`98.6%`** | **`231.3 ms`** | **`4.05`** | `5.8 GiB` |
+| **`GOMLX_BACKEND="go:ops_sequential"`** (cached → `w=4`) | **`555.81 tok/s` (`2.7s`)** | **`17.59 tok/s`** | **`99.2%`** | **`229.3 ms`** | **`4.03`** | **`5.4 GiB`** |
+| Ollama CPU (`llama.cpp`, saved reference) | `344.27 tok/s` (`4.5s`) | `17.74 tok/s` | `100.0%` | — | — | — |
+
+  - Default `GOMLX_BACKEND=go` now reaches **98.6% of Ollama CPU** on decode (`17.49 tok/s`) and `go:ops_sequential` reaches **99.2%** (`17.59 tok/s`), while cutting decode CPU/power usage **4.0×** (`935 → 229 ms/tok`), keeping 16-core prefill **62% faster than Ollama CPU** (`558` vs `344 tok/s`), and reducing cached `MaxRSS` to `5.4 GiB`.
+
 ---
 
 ## 2026-12-04: `FusedLinearAttention` Optimization (Qwen3.5-4B BF16 & Q4_K_M)

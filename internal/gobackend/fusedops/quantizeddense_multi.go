@@ -387,7 +387,17 @@ func execFusedMultiQuantizedDense(
 	totalGroups := groupOffsets[numSibs]
 	if allCached && M <= 6 && totalGroups > 1 && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
 		// Single unified parallel wave across all siblings' 32-column strip groups (1 barrier total!).
-		backend.Scheduler.ParallelizeChunks(totalGroups, 1, func(gStart, gEnd int) {
+		// For M == 1 (purely DRAM-bound decode), cap workers to DRAMWorkers so extra cores do not
+		// add barrier/CCD contention past memory saturation.
+		maxWorkers := 0
+		if M == 1 {
+			totalPanelBytes := 0
+			for i := range numSibs {
+				totalPanelBytes += len(cachedPanels[i])
+			}
+			maxWorkers = backend.DRAMWorkers(totalPanelBytes)
+		}
+		backend.Scheduler.ParallelizeChunksUpTo(totalGroups, 1, maxWorkers, func(gStart, gEnd int) {
 			sibIdx := 0
 			for g := gStart; g < gEnd; {
 				for sibIdx+1 < numSibs && g >= groupOffsets[sibIdx+1] {

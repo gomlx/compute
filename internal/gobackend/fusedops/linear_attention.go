@@ -1321,7 +1321,9 @@ func execFusedLinearAttentionDecode1F32(
 			}
 		}
 		if backend.Scheduler != nil && backend.Scheduler.IsEnabled() && totalKGroups > 1 && totalHeads*headStateSize >= 8192 {
-			backend.Scheduler.ParallelizeChunks(totalKGroups, 1, work)
+			// seqLen == 1 linear attention is DRAM-bound on the recurrent state read+write.
+			maxWorkers := backend.DRAMWorkers(totalHeads * headStateSize * 8)
+			backend.Scheduler.ParallelizeChunksUpTo(totalKGroups, 1, maxWorkers, work)
 		} else {
 			work(0, totalKGroups)
 		}
@@ -1358,7 +1360,8 @@ func execFusedLinearAttentionDecode1F32(
 		}
 	}
 	if backend.Scheduler != nil && backend.Scheduler.IsEnabled() && totalHeads > 1 && totalHeads*headStateSize >= 8192 {
-		backend.Scheduler.ParallelizeChunks(totalHeads, 1, work)
+		maxWorkers := backend.DRAMWorkers(totalHeads * headStateSize * 8)
+		backend.Scheduler.ParallelizeChunksUpTo(totalHeads, 1, maxWorkers, work)
 	} else {
 		work(0, totalHeads)
 	}
