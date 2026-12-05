@@ -95,6 +95,20 @@ func testFusedActivation(t *testing.T, b compute.Backend) {
 			want:      []float32{0, -0.15880796, 1.9545977, -3.6375225e-03, 3.9999294, 0, 6},
 			tolerance: 0.01,
 		},
+		{
+			name:    "Softplus",
+			actType: compute.ActivationSoftplus,
+			want: []float32{
+				float32(math.Log1p(math.Exp(0))),
+				float32(math.Log1p(math.Exp(-1))),
+				float32(2 + math.Log1p(math.Exp(-2))),
+				float32(math.Log1p(math.Exp(-3))),
+				float32(4 + math.Log1p(math.Exp(-4))),
+				float32(math.Log1p(math.Exp(-5))),
+				float32(6 + math.Log1p(math.Exp(-6))),
+			},
+			tolerance: 1e-5,
+		},
 	}
 
 	for _, tc := range tests {
@@ -168,6 +182,129 @@ func testFusedActivation(t *testing.T, b compute.Backend) {
 		_, err = mainFn.FusedActivation(param, compute.ActivationConfig{Type: compute.ActivationSwiGLU})
 		if err == nil {
 			t.Errorf("FusedActivation with SwiGLU should reject odd last dimension")
+		}
+	})
+
+	t.Run("SoftplusBetaAndEdgeCases", func(t *testing.T) {
+		softplusRef := func(x, beta float64) float64 {
+			z := beta * x
+			if z > 0 {
+				return (z + math.Log1p(math.Exp(-z))) / beta
+			}
+			return math.Log1p(math.Exp(z)) / beta
+		}
+
+		xs32 := []float32{-50, -3, -0.5, 0, 0.5, 3, 50}
+		for _, beta := range []float64{0.5, 1.0, 2.5} {
+			got, err := testutil.Exec1(b, []any{xs32}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+				return f.FusedActivation(params[0], compute.ActivationConfig{
+					Type: compute.ActivationSoftplus,
+					Beta: beta,
+				})
+			})
+			skipIfFusedNotImplemented(t, b, err)
+			if err != nil {
+				t.Fatalf("FusedActivation(Softplus, beta=%v) failed: %+v", beta, err)
+			}
+			want := make([]float32, len(xs32))
+			for i, v := range xs32 {
+				want[i] = float32(softplusRef(float64(v), beta))
+			}
+			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+				t.Errorf("FusedActivation(Softplus, beta=%v) mismatch:\n%s", beta, diff)
+			}
+		}
+
+		// Float64 with custom beta.
+		xs64 := []float64{-50, -2.5, 0, 1.25, 50}
+		got64, err := testutil.Exec1(b, []any{xs64}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+			return f.FusedActivation(params[0], compute.ActivationConfig{
+				Type: compute.ActivationSoftplus,
+				Beta: 2.0,
+			})
+		})
+		skipIfFusedNotImplemented(t, b, err)
+		if err != nil {
+			t.Fatalf("FusedActivation(Softplus Float64, beta=2.0) failed: %+v", err)
+		}
+		want64 := make([]float64, len(xs64))
+		for i, v := range xs64 {
+			want64[i] = softplusRef(v, 2.0)
+		}
+		if ok, diff := testutil.IsInDelta(want64, got64, 1e-12); !ok {
+			t.Errorf("FusedActivation(Softplus Float64, beta=2.0) mismatch:\n%s", diff)
+		}
+
+		// Float16 with default and custom beta.
+		if b.Capabilities().DTypes[dtypes.Float16] {
+			f16 := float16.FromFloat32
+			inF16 := []float16.Float16{f16(-4), f16(-1), f16(0), f16(1), f16(4)}
+			for _, beta := range []float64{0, 2.0} {
+				effBeta := beta
+				if effBeta == 0 {
+					effBeta = 1.0
+				}
+				gotF16, err := testutil.Exec1(b, []any{inF16}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedActivation(params[0], compute.ActivationConfig{
+						Type: compute.ActivationSoftplus,
+						Beta: beta,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedActivation(Softplus Float16, beta=%v) failed: %+v", beta, err)
+				}
+				wantF16 := make([]float16.Float16, len(inF16))
+				for i, v := range inF16 {
+					wantF16[i] = f16(float32(softplusRef(float64(v.Float32()), effBeta)))
+				}
+				if ok, diff := testutil.IsInDelta(wantF16, gotF16, 1e-2); !ok {
+					t.Errorf("FusedActivation(Softplus Float16, beta=%v) mismatch:\n%s", beta, diff)
+				}
+			}
+		}
+
+		// BFloat16 with default and custom beta.
+		if b.Capabilities().DTypes[dtypes.BFloat16] {
+			bf16 := bfloat16.FromFloat32
+			inBF16 := []bfloat16.BFloat16{bf16(-4), bf16(-1), bf16(0), bf16(1), bf16(4)}
+			for _, beta := range []float64{0, 2.0} {
+				effBeta := beta
+				if effBeta == 0 {
+					effBeta = 1.0
+				}
+				gotBF16, err := testutil.Exec1(b, []any{inBF16}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedActivation(params[0], compute.ActivationConfig{
+						Type: compute.ActivationSoftplus,
+						Beta: beta,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedActivation(Softplus BFloat16, beta=%v) failed: %+v", beta, err)
+				}
+				wantBF16 := make([]bfloat16.BFloat16, len(inBF16))
+				for i, v := range inBF16 {
+					wantBF16[i] = bf16(float32(softplusRef(float64(v.Float32()), effBeta)))
+				}
+				if ok, diff := testutil.IsInDelta(wantBF16, gotBF16, 2e-2); !ok {
+					t.Errorf("FusedActivation(Softplus BFloat16, beta=%v) mismatch:\n%s", beta, diff)
+				}
+			}
+		}
+
+		// Invalid beta values must be rejected.
+		for _, badBeta := range []float64{-1.0, math.NaN(), math.Inf(1), math.Inf(-1)} {
+			builder := b.Builder("softplus_invalid_beta")
+			mainFn := builder.Main()
+			param, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 3), nil)
+			_, err := mainFn.FusedActivation(param, compute.ActivationConfig{
+				Type: compute.ActivationSoftplus,
+				Beta: badBeta,
+			})
+			if err == nil {
+				t.Errorf("FusedActivation(Softplus, beta=%v) should reject invalid beta", badBeta)
+			}
 		}
 	})
 
@@ -395,6 +532,150 @@ func testFusedActivationVJP(t *testing.T, b compute.Backend) {
 		_, err = mainFn.FusedActivationVJP(paramY, nil, paramDOut, compute.ActivationConfig{Type: compute.ActivationSilu})
 		if err == nil {
 			t.Errorf("FusedActivationVJP with Silu should reject nil x")
+		}
+	})
+
+	t.Run("Softplus", func(t *testing.T) {
+		sigmoidRef := func(z float64) float64 {
+			if z >= 0 {
+				return 1.0 / (1.0 + math.Exp(-z))
+			}
+			ez := math.Exp(z)
+			return ez / (1.0 + ez)
+		}
+
+		// Float32: default beta (0 -> 1.0) and custom beta values, including large magnitudes.
+		x32 := []float32{-50, -3, -1, 0, 1, 3, 50}
+		dOut32 := []float32{1.5, -2.0, 0.5, 1.0, -1.0, 2.5, 0.75}
+		for _, beta := range []float64{0, 0.5, 2.5} {
+			effBeta := beta
+			if effBeta == 0 {
+				effBeta = 1.0
+			}
+			got, err := testutil.Exec1(b, []any{x32, dOut32}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+				return f.FusedActivationVJP(nil, params[0], params[1], compute.ActivationConfig{
+					Type: compute.ActivationSoftplus,
+					Beta: beta,
+				})
+			})
+			skipIfFusedNotImplemented(t, b, err)
+			if err != nil {
+				t.Fatalf("FusedActivationVJP(Softplus, beta=%v) failed: %+v", beta, err)
+			}
+			// dx = dOutput * sigmoid(beta * x)
+			want := make([]float32, len(x32))
+			for i := range x32 {
+				want[i] = float32(float64(dOut32[i]) * sigmoidRef(effBeta*float64(x32[i])))
+			}
+			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+				t.Errorf("Softplus VJP (beta=%v) mismatch:\n%s", beta, diff)
+			}
+		}
+
+		// Float64 with custom beta.
+		x64 := []float64{-50, -2.0, 0, 1.5, 50}
+		dOut64 := []float64{1.0, -1.5, 2.0, 0.5, -0.25}
+		got64, err := testutil.Exec1(b, []any{x64, dOut64}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+			return f.FusedActivationVJP(nil, params[0], params[1], compute.ActivationConfig{
+				Type: compute.ActivationSoftplus,
+				Beta: 2.0,
+			})
+		})
+		skipIfFusedNotImplemented(t, b, err)
+		if err != nil {
+			t.Fatalf("FusedActivationVJP(Softplus Float64, beta=2.0) failed: %+v", err)
+		}
+		want64 := make([]float64, len(x64))
+		for i := range x64 {
+			want64[i] = dOut64[i] * sigmoidRef(2.0*x64[i])
+		}
+		if ok, diff := testutil.IsInDelta(want64, got64, 1e-12); !ok {
+			t.Errorf("Softplus VJP Float64 mismatch:\n%s", diff)
+		}
+
+		// Float16 with default and custom beta.
+		if b.Capabilities().DTypes[dtypes.Float16] {
+			f16 := float16.FromFloat32
+			xF16 := []float16.Float16{f16(-4), f16(-1), f16(0), f16(1), f16(4)}
+			dOutF16 := []float16.Float16{f16(1), f16(-2), f16(1.5), f16(0.5), f16(-1)}
+			for _, beta := range []float64{0, 2.0} {
+				effBeta := beta
+				if effBeta == 0 {
+					effBeta = 1.0
+				}
+				gotF16, err := testutil.Exec1(b, []any{xF16, dOutF16}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedActivationVJP(nil, params[0], params[1], compute.ActivationConfig{
+						Type: compute.ActivationSoftplus,
+						Beta: beta,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedActivationVJP(Softplus Float16, beta=%v) failed: %+v", beta, err)
+				}
+				wantF16 := make([]float16.Float16, len(xF16))
+				for i := range xF16 {
+					wantF16[i] = f16(float32(float64(dOutF16[i].Float32()) * sigmoidRef(effBeta*float64(xF16[i].Float32()))))
+				}
+				if ok, diff := testutil.IsInDelta(wantF16, gotF16, 1e-2); !ok {
+					t.Errorf("Softplus VJP Float16 (beta=%v) mismatch:\n%s", beta, diff)
+				}
+			}
+		}
+
+		// BFloat16 with default and custom beta.
+		if b.Capabilities().DTypes[dtypes.BFloat16] {
+			bf16 := bfloat16.FromFloat32
+			xBF16 := []bfloat16.BFloat16{bf16(-4), bf16(-1), bf16(0), bf16(1), bf16(4)}
+			dOutBF16 := []bfloat16.BFloat16{bf16(1), bf16(-2), bf16(1.5), bf16(0.5), bf16(-1)}
+			for _, beta := range []float64{0, 2.0} {
+				effBeta := beta
+				if effBeta == 0 {
+					effBeta = 1.0
+				}
+				gotBF16, err := testutil.Exec1(b, []any{xBF16, dOutBF16}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+					return f.FusedActivationVJP(nil, params[0], params[1], compute.ActivationConfig{
+						Type: compute.ActivationSoftplus,
+						Beta: beta,
+					})
+				})
+				skipIfFusedNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FusedActivationVJP(Softplus BFloat16, beta=%v) failed: %+v", beta, err)
+				}
+				wantBF16 := make([]bfloat16.BFloat16, len(xBF16))
+				for i := range xBF16 {
+					wantBF16[i] = bf16(float32(float64(dOutBF16[i].Float32()) * sigmoidRef(effBeta*float64(xBF16[i].Float32()))))
+				}
+				if ok, diff := testutil.IsInDelta(wantBF16, gotBF16, 2e-2); !ok {
+					t.Errorf("Softplus VJP BFloat16 (beta=%v) mismatch:\n%s", beta, diff)
+				}
+			}
+		}
+
+		// Softplus requires x: passing nil x must return an error.
+		builder := b.Builder("softplus_vjp_nil_x")
+		mainFn := builder.Main()
+		paramY, _ := mainFn.Parameter("y", shapes.Make(dtypes.Float32, 3), nil)
+		paramDOut, _ := mainFn.Parameter("dOutput", shapes.Make(dtypes.Float32, 3), nil)
+		_, err = mainFn.FusedActivationVJP(paramY, nil, paramDOut, compute.ActivationConfig{Type: compute.ActivationSoftplus})
+		if err == nil {
+			t.Errorf("FusedActivationVJP with Softplus should reject nil x")
+		}
+
+		// Invalid beta values must be rejected.
+		for _, badBeta := range []float64{-1.0, math.NaN(), math.Inf(1)} {
+			builder := b.Builder("softplus_vjp_invalid_beta")
+			mainFn := builder.Main()
+			paramX, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 3), nil)
+			paramDOut, _ := mainFn.Parameter("dOutput", shapes.Make(dtypes.Float32, 3), nil)
+			_, err = mainFn.FusedActivationVJP(nil, paramX, paramDOut, compute.ActivationConfig{
+				Type: compute.ActivationSoftplus,
+				Beta: badBeta,
+			})
+			if err == nil {
+				t.Errorf("FusedActivationVJP(Softplus, beta=%v) should reject invalid beta", badBeta)
+			}
 		}
 	})
 }

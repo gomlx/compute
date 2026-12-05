@@ -30,6 +30,7 @@ func sdpaDecodeSplitParams(
 	data *nodeScaledDotProductAttention,
 	mask, bias *gobackend.Buffer,
 	querySeqLen, keyValueSeqLen []int32,
+	elemBytes int,
 ) (kvLimit, numSplits int, ok bool) {
 	if info.batchSize != 1 || info.seqLen != 1 || data.causal || mask != nil || bias != nil {
 		return 0, 0, false
@@ -51,7 +52,8 @@ func sdpaDecodeSplitParams(
 	if kvLimit < minKVForSplit {
 		return 0, 0, false
 	}
-	maxWorkers := backend.Scheduler.EffectiveParallelism()
+	kvBytes := 2 * info.numKVHeads * kvLimit * info.headDim * elemBytes
+	maxWorkers := backend.DRAMWorkers(kvBytes)
 	if maxWorkers <= info.numKVHeads {
 		return 0, 0, false
 	}
@@ -75,7 +77,7 @@ func trySDPADecodeSplitHalf[T any](
 	toF32 func([]float32, []T),
 	fromF32 func([]T, []float32),
 ) (bool, error) {
-	kvLimit, numSplits, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen)
+	kvLimit, numSplits, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen, key.RawShape.DType.Size())
 	if !ok {
 		return false, nil
 	}
@@ -130,8 +132,9 @@ func trySDPADecodeSplitHalf[T any](
 	scoresElems := 4 * chunkSize
 	workerElems := 2*kvChunkElems + scoresElems
 	workerShape := shapes.Make(dtypes.Float32, workerElems)
+	kvBytes := 2 * numKVHeads * kvLimit * headDim * key.RawShape.DType.Size()
 
-	backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(startTask, endTask int) {
+	backend.Scheduler.ParallelizeChunksUpTo(totalTasks, 1, backend.DRAMWorkers(kvBytes), func(startTask, endTask int) {
 		var buf *gobackend.Buffer
 		var flat []float32
 		if b, bErr := backend.GetBuffer(workerShape); bErr == nil && b != nil {
@@ -196,7 +199,7 @@ func trySDPADecodeSplitFloat32(
 	info sdpaLayoutInfo,
 	querySeqLen, keyValueSeqLen []int32,
 ) bool {
-	kvLimit, numSplits, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen)
+	kvLimit, numSplits, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen, key.RawShape.DType.Size())
 	if !ok {
 		return false
 	}
@@ -235,8 +238,9 @@ func trySDPADecodeSplitFloat32(
 
 	scoresElems := 4 * chunkSize
 	workerShape := shapes.Make(dtypes.Float32, scoresElems)
+	kvBytes := 2 * numKVHeads * kvLimit * headDim * 4
 
-	backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(startTask, endTask int) {
+	backend.Scheduler.ParallelizeChunksUpTo(totalTasks, 1, backend.DRAMWorkers(kvBytes), func(startTask, endTask int) {
 		var scores []float32
 		if b, bErr := backend.GetBuffer(workerShape); bErr == nil && b != nil {
 			scores = b.Flat.([]float32)

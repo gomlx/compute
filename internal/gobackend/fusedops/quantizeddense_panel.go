@@ -214,8 +214,7 @@ func QuantizedPanelStripSubBlockBytes(quadsPerSubBlk int) int {
 	return gobackend.QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
 }
 
-func selectQuantizedPanelColChunk(N, numSubBlocks, quadsPerSubBlk int) int {
-	stripBytes := numSubBlocks * QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
+func selectQuantizedPanelColChunk(N, stripBytes int) int {
 	if stripBytes <= 0 {
 		return N
 	}
@@ -365,7 +364,7 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 		defer releaseZP()
 	}
 
-	colChunk := selectQuantizedPanelColChunk(N, numSubBlocks, quadsPerSubBlk)
+	colChunk := selectQuantizedPanelColChunk(N, stripBytes)
 	maxStrips := (colChunk + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 
 	panelBuf, err := backend.GetBuffer(shapes.Make(dtypes.Uint8, maxStrips*stripBytes))

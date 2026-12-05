@@ -2,6 +2,147 @@
 
 This document logs optimization experiments, benchmark results, and lessons learned (including approaches that were tried and discarded).
 
+## 2026-12-04: Compact Quantized Weight Panels & SIMD Kernels (`FusedQuantizedDense`, Qwen3.5-4B Q4_K_M)
+
+### Root Cause Analysis (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, AMD Ryzen 9 9950X3D, 16 physical cores, AVX-512)
+
+Comparing `"go"` backend CPU generation (`benchmark_generate -n=11 -prompt_tokens=1024 -gen_tokens=512`) against Ollama (`llama.cpp`) CPU (`17.74 tok/s` decode, `344.27 tok/s` prefill) revealed two compounding bottlenecks in `FusedQuantizedDense`:
+
+1. **`quantized_cache=balanced` skipped 98.4% of Qwen3.5-4B weights**: the `4 MiB` per-tensor cap (`DefaultQuantizedCacheMaxWeightBytes`) skipped almost every layer weight (`2,878 MiB` total across 97 `Q4_K` and 152 `Q8_0` tensors), causing pure-Go scalar `unpackGGMLWeightStrips` to burn **67.8% of CPU time** on every decode token (`5.15 tok/s`, `CPUTime/tok = 2.6s`, `avg_cores = 13.35`).
+2. **Legacy `QuantizedPanelUint8F32` layout bloated 4-bit weights 2.22×**: even with `quantized_cache=always`, unpacking 4-bit `Q4_K` into `uint8` weights + FP32 `d_w`/`m_w` scales expanded `Q4_K` from `0.5625` to `1.25 B/weight` and Qwen3.5-4B overall by **1.74×** (`2,878 MiB → 5,013 MiB`, `6.0 GiB` MaxRSS). Reading `5.0 GiB` per decode token saturated DDR5 bandwidth (`~52 GB/s`) at `9.77 tok/s`, vs Ollama reading `2.88 GiB` at `17.74 tok/s`.
+
+### Optimization 1: Compact 64-Byte-Aligned Panel Formats (`quantizeddense_arch.go`, `quantizeddense_ggml_unpack.go`)
+
+Added three compact K4-interleaved 16-column strip layouts (`QuantizedPanelFormat`) alongside the original `QuantizedPanelUint8F32`, keeping every sub-block / pair an exact multiple of 64 bytes (cache-line & ZMM aligned):
+
+| Format | Layout per 16-col sub-block (or pair) | Bytes (`quads=8` / `4`) | GGML Types | Panel / Raw Ratio |
+| :--- | :--- | ---: | :--- | ---: |
+| `QuantizedPanelUint4F16` | `[(quads/2)*64B packed uint4][32B F16 d_w][32B F16 m_w]` (quad `2p` low nibbles, `2p+1` high nibbles) | `320 B` / `192 B` | `Q4_K`, `Q4_0`, `Q4_1`, `Q3_K`, `Q2_K` | `1.00–1.11×` (`Q4_*`), `1.75×` (`Q3_K`), `2.29×` (`Q2_K`) |
+| `QuantizedPanelUint8F16Sym` | Paired 2 sub-blocks: `[w0][w1][32B F16 d_w0][32B F16 d_w1]`, reconstructing `m_w = SymOffset * d_w` on the fly | `1088 B` / `576 B` (per pair) | `Q8_0`, `Q8_K`, `Q6_K`, `Q5_0`, `IQ4_NL` | `0.93–1.00×` (`Q8_*`), `1.37×` (`Q6_K`), `1.55×` (`Q5_0`) |
+| `QuantizedPanelUint8F16` | `[quads*64B uint8][32B F16 d_w][32B F16 m_w]` | `576 B` / `320 B` | `Q5_K`, `Q5_1`, odd-subblock fallback | `1.50–1.64×` (`Q5_*`) |
+
+- On Qwen3.5-4B (`Q4_K_M`), total 2D quantized panel size drops from **`5,013 MiB` (`1.74×`) → `3,051 MiB` (`1.06×` raw)**: `Q4_K` shrinks **2.0×** (`1.25 → 0.625 B/w`) and `Q8_0` shrinks to **1.00× raw** (`1.0625 B/w`).
+- Added L1d-friendly block-outer unpacking fast paths in `unpackGGMLWeightStrips` for `Q4_K` and `Q8_0`.
+
+### Optimization 2: Compact Panel SIMD Microkernels (`avx512`, `avx2`, `neon`, scalar)
+
+Implemented `QuantizedPanelUint4F16`, `QuantizedPanelUint8F16`, and `QuantizedPanelUint8F16Sym` microkernels across all CPU architectures:
+
+- **AVX-512 VNNI** (`fusedops/avx512/quantizeddense_amd64.s`): `6x32` and `1x32` kernels with `VPANDD`/`VPSRLD` nibble extraction, `VCVTPH2PS` FP16→FP32 scale conversion, unrolled `quads=8`/`4` fast paths, and dual int32 accumulator chains (`Z12/Z13` + `Z14/Z15`) in `1x32`.
+- **AVX2** (`fusedops/avx2/quantizeddense_amd64.s`): `3x16` and `1x16` kernels with overflow-free narrow `VPMADDUBSW` for `Uint4F16` (values `<= 15 <= 63` never saturate int16), narrow/wide paths for `Uint8F16`/`Uint8F16Sym`, and F16C `VCVTPH2PS`.
+- **ARM64 NEON / SME** (`fusedops/neon/quantizeddense_arm64.s`, `quantizeddense_sme.go`): `3x16` and `1x16` kernels using `AND`+`USHR #4`, `FCVTL`/`FCVTL2` FP16 widening, and `SDOT`/`USDOT` (`Uint4F16` nibbles in `[0..15]` use `SDOT` directly without XOR fixup on both DotProd and I8MM CPUs; `Uint8F16Sym` folds SDOT's `+128` offset into `effSymOffset = symOffset + 128`). SME2 falls back to NEON for compact formats.
+- **Scalar** (`quantizeddense_arch.go`): updated `ExecQuantizedPanelGEMMScalar` as the portable reference verified against all SIMD kernels on `linux/amd64` and `darwin/arm64` (Apple M6).
+
+### Optimization 3: Updated `quantized_cache=balanced` Policy (`gobackend.go`, `quantizeddense.go`)
+
+- Added `DefaultQuantizedCacheCompactMaxRatio = 1.75`: under `quantized_cache=balanced` (default), compact quantized panels whose size is `<= 1.75×` raw (`Q4_*`, `Q5_*`, `Q6_K`, `Q8_*`, `Q3_K`) are cached regardless of the `4 MiB` per-tensor cap—including tied/shared `token_embd`/`lm_head` weights—while large `Q2_K` (`2.29×`) and Mode A Float32 (`4–7×`) tensors remain uncached by default.
+
+### End-to-End Benchmark Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, AMD Ryzen 9 9950X3D, 16 physical cores)
+
+**Dolly generation benchmark (`-n=11`, 10 warm examples, `1526` prompt tokens, default `GOMLX_BACKEND=go`):**
+
+| Configuration | Prefill (`1526 tok`) | Decode | `CPUTime/tok` | `avg_cores` | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Before (`v0.1.38`, `balanced`, `Uint8F32`) | `4.8s` (`320.64 tok/s`) | `5.15 tok/s` | `2.6s` | `13.35` | 98.4% weights unpacked per token |
+| Before (`v0.1.38`, `always`, `Uint8F32`, Ex #2) | `153 ms` (`124 tok/s`) | `9.77 tok/s` | — | — | `5.0 GiB` panels (`6.0 GiB` MaxRSS) |
+| **After (`balanced`, compact, AVX-512)** | **`2.8s` (`553.07 tok/s`)** | **`15.43 tok/s`** | **`1.1s`** | **`16.42`** | **`+73%` prefill, `3.0×` decode vs `v0.1.38`** |
+| After (`always`, compact, AVX2, Ex #2) | `126.1 ms` (`150.69 tok/s`) | `14.47 tok/s` | `1.7s` | `24.29` | Within `2.4%` of AVX-512 on decode |
+| Ollama CPU (`llama.cpp`, saved reference) | `4.5s` (`344.27 tok/s`) | `17.74 tok/s` | — | — | `2.88 GiB` raw (`~53.9 GB/s` DDR5) |
+
+- **Prefill** is **61% faster than Ollama CPU** (`553.07` vs `344.27 tok/s`).
+- **Decode** improved **3.0×** (`5.15 → 15.43 tok/s`, **87% of Ollama CPU**), and `MaxRSS` on Ex #2 dropped **32%** vs old `always` (`6.0 GiB → 4.1 GiB`).
+- CPU profiling shows `1x32Uint4F16` (`34.0 ms/tok`, `53.3 GB/s`) and `1x32Uint8F16Sym` (`26.3 ms/tok`, `52.7 GB/s`) sustain **~53.1 GB/s DDR5 bandwidth** (~98.5% of hardware ceiling), with the remaining `~7 ms/tok` in spin-wait (`3.0 ms/tok`), linear attention, and graph dispatch overhead.
+
+### Follow-up Optimizations (2026-12-04): Decode Fast Paths, Sibling Fusion & Parallel Plan
+
+Profiling the remaining `~9 ms/tok` gap vs Ollama (`15.43` vs `17.74 tok/s`) identified three targets:
+
+1. **Direct in-place `seqLen == 1` `FusedLinearAttention`** (`linear_attention.go`, `linear_attention_simd.go`):
+   - Reuses donated `InitialState` buffers in-place when `ReturnFinalState` is enabled and operates directly on `srcState -> dstState` in L1d-hot `2*vLen` column strips with 4-row unrolled portable SIMD (eliminating `loadStateTileF32`/`storeStateTileF32` `memmove` copies).
+   - `BenchmarkCompliance/LinearAttention/Qwen35_Decode_S1_F32`: `59.0 µs → 46.3 µs` (`1.27×`). End-to-end `FusedLinearAttention` CPU dropped `6.62s → 3.56s` (`1.86×`), and `runtime.memmove` (`3.93s` previously) dropped below `1%`.
+2. **Compile-time sibling fusion for `OpTypeFusedQuantizedDense`** (`executable.go`, `quantizeddense_multi.go`):
+   - Merges sibling GGML projections sharing the same `x` and activation quantization key (`gate+up`, `q+k+v`, `in_proj_qkv+z+a+b`) into a single multi-output `OpTypeFusedQuantizedDense` node (mirroring `fuseSiblingFusedDenseNodes`).
+   - Quantizes `x` once; for `M <= 6` (decode) with all panels cached, dispatches all siblings' 32-column strip groups in a single `ParallelizeChunks` wave (1 barrier instead of `S`), reducing Qwen3.5-4B decode matmul launches from `249 → 129` and cutting `1x32Uint8F16Sym` CPU by `-8.7%` (`84.07s → 76.79s`).
+   - Eliminated inter-op contention where `Concatenate([1,3,8192],[1,1,8192])` (`76 → 7.8 µs`) and `Mul([1,4,8192],[1,4,8192])` (`72 → 7.9 µs`) had previously contended with parallel sibling projections.
+3. **Compile-time parallel execution plan (`initParallelPlan`)** (`executable.go`):
+   - Precomputes active dependency counts at compile time and resolves `OpTypeConstant`/`OpTypeParameter`/`OpTypeCapturedValue` leaves inline in `executeParallel` so ~500 leaf constants/parameters no longer traverse `readyQueue` or wake branch executors per token, and reuses per-executor input slices and stack-allocated ready buffers.
+
+**Updated Dolly benchmark (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, 10 warm examples, `1526` prompt tokens):**
+- **Prefill**: `553.07 → 566.69 tok/s` (`2.7s`, **65% faster than Ollama CPU** `344.27 tok/s`; short-prompt Ex #2 prefill `121.0 ms → 99.2 ms`, `+22%`).
+- **Decode**: `15.43 → 15.62 tok/s` (`CPUTime/tok` `1.1s → 1.0s`, `avg_cores=15.80`; `15.82 tok/s` with `go:ops_sequential`, vs Ollama `17.74 tok/s`).
+- **Remaining gap vs Ollama (`~7.6 ms/tok`)**: `FusedQuantizedDense` now accounts for **93.7%** (`60.3 / 64.3 ms/tok`) of total op wall time (`3.20 GB` streamed per token at `52.9–55.2 GB/s`), of which **`+3.3 ms/tok` (`+181 MB/tok`)** comes from `QuantizedPanelUint4F16` storing per-32-value FP16 scales/mins (`0.625 B/w`) vs raw `Q4_K`'s 6-bit sub-block scales (`0.5625 B/w`), **`~1.8 ms/tok`** from per-op wave/bandwidth overhead (`52.9` vs `55.2 GB/s`), and **`~2.5 ms/tok`** from remaining non-matmul ops (`FusedLinearAttention` `1.5 ms`, `SDPA` `0.3 ms`, conv1d/decay/norm `~2.2 ms`).
+
+### Follow-up Optimization (2026-12-05): Exact-Size `QuantizedPanelQ4K` (`1.00×` Raw `Q4_K` with Packed 6-Bit Scales)
+
+To eliminate the `+181 MB/tok` (`+3.3 ms/tok`) FP16 scale overhead of `QuantizedPanelUint4F16` on `Q4_K` weights while keeping full K4-interleaved matmul layout and 64-byte alignment, added `QuantizedPanelQ4K`:
+
+- **Layout per 16-column × 256-K super-block (`2,304 B = 36 × 64 B`, exact `1.00×` raw `Q4_K`)**:
+  - `[0..63]` (`1 × 64 B`): raw FP16 `d[16]` (`32 B`) + raw FP16 `dmin[16]` (`32 B`) — zero float conversion during panel packing (`writeStripSuperBlockQ4K`).
+  - `[64..255]` (`3 × 64 B`): GGML's 12 packed 6-bit scale/min bytes transposed column-major across the 16 columns (`12 × 16 B` vectors).
+  - `[256..2303]` (`32 × 64 B`): 8 × `256 B` K4-interleaved packed uint4 weight sub-blocks (identical nibble layout to `QuantizedPanelUint4F16`).
+- **Kernels (`avx512`, `avx2`, `neon`, scalar)**:
+  - Decode kernels (`1x32` AVX-512 VNNI, `1x16` AVX2, `1x16` ARM64 NEON) unpack the 6-bit scales/mins in vector registers, accumulate `sum(sc[s] * dot[s])` in pure `int32` across all 8 sub-blocks (max `~3.1e7 ≪ 2^31`, overflow-free), and perform only **one** FP16→FP32 conversion (`d`, `dmin`) and FMA/FNMADD pair per 256-K super-block.
+  - Prefill kernels (`6x32` AVX-512 VNNI, `3x16` AVX2, `3x16` ARM64 NEON) unpack 6-bit scales/mins directly from the super-block header with zero register spills.
+- **Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, AMD Ryzen 9 9950X3D, 16 physical cores)**:
+  - **Cached model panel size**: `3.20 GB` (`1.06×` raw) → **`3.02 GB` (`1.00×` raw)** (`-181 MB`; 10-warm `MaxRSS` `5.9 → 5.7 GiB`).
+  - **10-warm Decode (`GOMLX_BACKEND=go`)**: `15.62 → 16.52 tok/s` (**`+5.8%`**, `CPUTime/tok` `1.0s → 956 ms`, **93.1% of Ollama CPU's `17.74 tok/s`**; `16.63 tok/s` with `go:ops_sequential`, `-3.6 ms/tok` matching the predicted `-3.3 ms/tok` DRAM savings).
+  - **Prefill**: `552.70 tok/s` (`2.8s`, **61% faster than Ollama CPU** `344.27 tok/s`); short-prompt Ex #2 prefill improved `99.2 ms → 94.8 ms` (`200.47 tok/s`, `+29%` faster than Ollama `155.12 tok/s`).
+
+### Follow-up Optimization (2026-12-05): `RMSNormGated` / `Softplus` / `Reshape`-Transparent Activation Fusion
+
+Profiling the remaining `~2.05 ms/tok` of non-GEMM, non-attention ops on Qwen3.5-4B decode showed `RMSNormGated` (`260 µs`, 7 decomposed ops × 24 layers + `50 µs` `SiLU(z)`) and the decay/beta chain (`380 µs`, 8 decomposed `Softplus` ops + `Logistic` × 24 layers):
+
+- **Reshape-transparent dense activation fusion** (`executable.go`): `fuseSingleConsumerDenseActivations` now walks through single-consumer `Reshape`/`DynamicReshape` views for elementwise activations, absorbing `SiLU(z)` into `in_proj_z` (`50 µs → 12.8 µs` pass-through) and `Sigmoid(b)` into `in_proj_b`.
+- **Fused `RMSNormGated` (`gomlx/ml/layers/attention/linear/ops.go`)**: switched `RMSNormGated` to `nn.RMSNorm` (`FusedLayerNorm` with `RMSNorm: true`), collapsing 7 decomposed ops per layer (`260 µs → 100 µs` incl. gate `Mul`, `-144` ops/token).
+- **`ActivationSoftplus` (`compute` + `gomlx/ml/layers/activation`)**: added `ActivationSoftplus` (with `ActivationConfig.Beta`, forward + VJP) and wired `linear.Builder`'s decay chain to `activation.Softplus`, collapsing 8 decomposed `LogAddExp` ops per layer into 1 `FusedActivation` (`380 µs → 89 µs` for the entire decay+beta chain, `-168` ops/token).
+- **Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, 10 warm Dolly examples)**:
+  - Removed `~312` ops/token from the decode graph; JIT compile time dropped **-23%** (`30.5 ms → 23.5 ms`).
+  - Non-GEMM/non-attention op wall time dropped `~2.05 ms → 1.45 ms/tok` (`FusedQuantizedDense` is now **94.6%** of op wall time at `56.8 / 60.1 ms/tok`).
+  - **10-warm Decode**: **`16.65 tok/s`** (`go:ops_sequential`, peak `16.78 tok/s`, **93.9% of Ollama CPU `17.74 tok/s`**; `16.49 tok/s` default parallel; Ex #2 TTFT `94.8 ms → 92.4 ms`).
+
+### Follow-up Optimization (2026-12-05): Contiguous `1x16` + Non-Temporal Prefetch (`PREFETCHNTA` / `PRFM PLDL1STRM`) Decode Kernels
+
+Benchmarking pure DDR5 read bandwidth on AMD Ryzen 9 9950X3D (`512 MiB` with `MADV_HUGEPAGE`) showed a **`60.37 GB/s`** hardware ceiling (already saturated at 4 cores) vs `54.9 GB/s` in `1x32Q4K` on cold `849 MiB` DRAM (`32 × 26.5 MiB` layers):
+
+- **AVX-512 VNNI** (`avx512/quantizeddense_amd64.s`, `avx512/quantizeddense.go`): added multi-strip contiguous `1x16` decode kernels for `Q4K`, `Uint8F16Sym`, `Uint4F16`, and `Uint8F16` dispatched for `M == 1` — streaming each worker's entire strip range in one assembly call (zero strip jumps, monotonic forward `Q4_K` header loads, one `VZEROUPPER` per chunk) with `PREFETCHNTA` (+512 B) to bypass L3 victim-cache pollution (and added `PREFETCHNTA` to the `1x32` remainder kernels for `M = 2..5`).
+- **AVX2 & ARM64 NEON** (`avx2/quantizeddense_amd64.s`, `neon/quantizeddense_arm64.s`): added `PREFETCHNTA` (+512 B) to AVX2 `1x16` decode kernels and `PRFM PLDL1STRM` (+512 B) to ARM64 NEON `1x16` decode kernels.
+- **Cold-DRAM microbenchmark (`32 × 26.5 MiB = 849 MiB` Q4_K, 0% L3)**: `1x32` baseline `54.93 GB/s` → `1x32 + PREFETCHNTA` `59.93 GB/s` (`+9.1%`) → **`1x16` contiguous + `PREFETCHNTA` `60.64 GB/s` (`+10.4%`)**, with zero regression on L3-hot `26.5 MiB` (`466.0 → 466.7 GB/s`).
+- **End-to-end results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, 10 warm Dolly examples)**:
+  - `GOMLX_BACKEND=go` (default `w=16`): decode **`16.49 → 16.83 tok/s`** (`+2.1%`, `CPUTime/tok` `959 → 939 ms`, **94.9% of Ollama CPU `17.74 tok/s`**).
+  - `GOMLX_BACKEND="go:ops_sequential"` (`w=16`): prefill **`566.23 tok/s`** (**64.5% faster than Ollama CPU**), decode **`16.65 → 16.99 tok/s`** (`+2.0%`, **95.8% of Ollama CPU**; `Total (Sum of Ops)` `60.1 → 58.5 ms`, `FusedQuantizedDense` `56.8 → 55.7 ms`, `SDPA` `345 → 132 µs` `2.6×` faster from L3/KV-cache preservation).
+  - `GOMLX_BACKEND="go:ops_sequential,parallelism=4"` (Ex #2, 48 tok): **`17.49 tok/s`** (**98.6% of Ollama CPU**, `CPUTime/tok = 228.3 ms` — `4.1×` less CPU), motivating a cached DRAM-saturation worker probe for `M == 1` decode.
+
+### Follow-up Optimization (2026-12-05): Cached DRAM Bandwidth Saturation Probe for `M == 1` Streaming Ops
+
+Because DRAM bandwidth saturates at far fewer cores than compute-bound prefill — and the saturation point is strongly hardware-dependent (e.g., 4 cores on dual-channel DDR5 Ryzen 9950X3D & Intel i9-12900K vs 8 cores on Apple M6 unified memory) — added a one-time, cached hardware DRAM probe (`internal/gobackend/hw_probe*.go`) and wired `Backend.DRAMWorkers(streamingBytes)` + `scheduler.ParallelizeChunksUpTo` into strictly memory-bandwidth-bound `M == 1` / `seqLen == 1` ops (`FusedQuantizedDense` AVX-512/AVX2/NEON + fused multi-sibling, `FusedLinearAttention`, `FusedScaledDotProductAttention` split-KV) while keeping full `parallelism` for prefill (`M > 1`):
+
+- **Design & Pitfalls Solved**:
+  - **Exceeding LLC cleanly**: detects summed unique LLC size (Linux sysfs deduplicated by `(level, shared_cpu_list)`, macOS `sysctl` L3 / summed `hw.perflevel*.l2cachesize`) and allocates a temporary 2 MiB-aligned `mmap` buffer (`MADV_HUGEPAGE` on Linux) of `clamp(4 × totalLLC, 256 MiB, 512 MiB)`, unmapped immediately after probing.
+  - **Quiet pre-execution warmup**: running the probe lazily inside `FusedQuantizedDense` during `ops_parallel` caused severe noise (`50–64 GB/s`) from `b.Scheduler`'s 15 spinning `SpinChan` workers. Instead, `FunctionExecutable.Execute` calls `backend.WarmDRAMProbe()` once before launching graph/worker execution (only when the graph contains a static dense weight `>= 4 MiB`, so small programs/tests never trigger the probe or its temporary RSS).
+  - **Avoiding X3D L3 re-read artifacts**: each pass runs as an independent barrier-synchronized single-pass sweep (`runSingleSweep`) with rotated chunk index `(w + pass) % workers` so workers on CCD0's 96 MiB 3D V-Cache cannot re-read their own `< 96 MiB` slice out of L3; `selectDRAMWorkers` computes `peak` over `w >= min(4, maxWorkers)` and selects the smallest probed `w` achieving `>= 95%` of peak.
+  - **Caching & Overrides**: persists atomically to `os.UserCacheDir()/gomlx/compute/hw_probe_v1.json` (with an explanatory `_README` field ignored on read). Configurable via `go:no_probe` (`GOMLX_GO_NO_PROBE`) and `go:dram_workers=<N>` (`GOMLX_GO_DRAM_WORKERS`).
+
+- **Cross-Architecture Live Probe Results**:
+
+| Machine | CPU Topology | Detected LLC | Probe Buffer | Probe Curve (`w: GB/s`) | Selected `DRAMWorkers` | Probe Time |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: |
+| `galactica` | AMD Ryzen 9 9950X3D (`16p/32l`, AVX-512) | `128 MiB` | `512 MiB` | `4: 62.4, 6: 63.8, 8: 61.6, 12: 60.0, 16: 57.9` | **`4`** | `~0.4s` |
+| `pea` | Apple M6 (`12c` P+E, ARM64 NEON/SME) | `40 MiB` | `256 MiB` | `4: 112.9, 6: 129.6, 8: 144.9, 12: 145.3` | **`8`** | `0.07s` |
+| `wallabi` | Intel Core i9-12900K (`8P+8E = 24l`, AVX2) | `30 MiB` | `256 MiB` | `4: 35.4, 6: 35.9, 8: 35.5, 12: 36.3, 16: 35.4, 24: 33.7` | **`4`** | `0.28s` |
+
+- **End-to-End Qwen3.5-4B Dolly Benchmark (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, `-n=11 -gen_tokens=32`, 10 warm examples, `1526` prompt tok, `319` gen tok, `galactica`)**:
+
+| Configuration | Prefill (`1526 tok`) | Decode (`319 tok`) | % of Ollama Decode | `CPUTime/tok` | `avg_cores` | `MaxRSS` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GOMLX_BACKEND="go:no_probe"` (`w=16`) | `563.74 tok/s` (`2.7s`) | `16.89 tok/s` | `95.2%` | `935.2 ms` | `15.80` | `5.9 GiB` |
+| **Default `GOMLX_BACKEND=go`** (cold probe → `w=4`) | **`558.38 tok/s` (`2.7s`)** | **`17.49 tok/s`** | **`98.6%`** | **`231.3 ms`** | **`4.05`** | `5.8 GiB` |
+| **`GOMLX_BACKEND="go:ops_sequential"`** (cached → `w=4`) | **`555.81 tok/s` (`2.7s`)** | **`17.59 tok/s`** | **`99.2%`** | **`229.3 ms`** | **`4.03`** | **`5.4 GiB`** |
+| Ollama CPU (`llama.cpp`, saved reference) | `344.27 tok/s` (`4.5s`) | `17.74 tok/s` | `100.0%` | — | — | — |
+
+  - Default `GOMLX_BACKEND=go` now reaches **98.6% of Ollama CPU** on decode (`17.49 tok/s`) and `go:ops_sequential` reaches **99.2%** (`17.59 tok/s`), while cutting decode CPU/power usage **4.0×** (`935 → 229 ms/tok`), keeping 16-core prefill **62% faster than Ollama CPU** (`558` vs `344 tok/s`), and reducing cached `MaxRSS` to `5.4 GiB`.
+
+---
+
 ## 2026-12-04: `FusedLinearAttention` Optimization (Qwen3.5-4B BF16 & Q4_K_M)
 
 ### Baseline Profiling (`Qwen/Qwen3.5-4B`, AMD Ryzen 9 9950X3D, 16 physical cores, AVX-512, `-bucket=0 -limit 10 -num_embedders=16 -warmup`)

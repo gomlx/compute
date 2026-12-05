@@ -119,6 +119,36 @@ func TestActivationsFloat32(t *testing.T) {
 				}
 			}
 		})
+
+		t.Run("Softplus", func(t *testing.T) {
+			for _, beta := range []float64{0, 0.5, 2.5} {
+				effBeta := beta
+				if effBeta == 0 {
+					effBeta = 1.0
+				}
+				data := append([]float32(nil), inputs...)
+				fn, _ := activations.GetForConfig[float32](compute.ActivationConfig{
+					Type: compute.ActivationSoftplus,
+					Beta: beta,
+				})
+				if fn == nil {
+					t.Fatalf("Softplus(beta=%v) implementation not found", beta)
+				}
+				fn(data)
+				for i, x := range inputs {
+					z := effBeta * float64(x)
+					var want float32
+					if z > 0 {
+						want = float32((z + math.Log1p(math.Exp(-z))) / effBeta)
+					} else {
+						want = float32(math.Log1p(math.Exp(z)) / effBeta)
+					}
+					if ok, diff := testutil.IsInDelta(want, data[i], 1e-5); !ok {
+						t.Fatalf("Softplus(beta=%v)[%d] (x=%f) mismatch: %s", beta, i, x, diff)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -311,6 +341,10 @@ func TestVJPFromOutput(t *testing.T) {
 		err = activations.ExecuteVJPFromOutput[float32](nil, compute.ActivationGelu, dummy, dummy, dummy)
 		if err == nil {
 			t.Errorf("expected error for ActivationGelu, got nil")
+		}
+		err = activations.ExecuteVJPFromOutput[float32](nil, compute.ActivationSoftplus, dummy, dummy, dummy)
+		if err == nil {
+			t.Errorf("expected error for ActivationSoftplus, got nil")
 		}
 	})
 }

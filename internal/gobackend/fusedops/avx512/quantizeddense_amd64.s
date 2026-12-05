@@ -4,6 +4,15 @@
 
 #include "textflag.h"
 
+DATA ·qdAVX512Mask0F(SB)/4, $0x0F0F0F0F
+GLOBL ·qdAVX512Mask0F(SB), RODATA|NOPTR, $4
+
+DATA ·qdAVX512Mask3F(SB)/4, $0x3F3F3F3F
+GLOBL ·qdAVX512Mask3F(SB), RODATA|NOPTR, $4
+
+DATA ·qdAVX512Mask30(SB)/4, $0x30303030
+GLOBL ·qdAVX512Mask30(SB), RODATA|NOPTR, $4
+
 // One K4 quad step for 6 rows x 32 columns (2 strips of 16 columns):
 //   SI -> strip0 sub-block weights, DI -> strip1 sub-block weights
 //   R8 -> qx rows 0..2 (stride R9), R10 -> qx rows 3..5 (stride R9)
@@ -40,6 +49,119 @@
 	VFMADD231PS Z25, ACCI1, ACCF1; \
 	VFMADD231PS Z26, Z29, ACCF0; \
 	VFMADD231PS Z27, Z29, ACCF1
+
+// One packed uint4 quad-pair step (quads 2p and 2p+1) for 6 rows x 32 columns.
+// Assumes Z31 = broadcast(0x0F0F0F0F). Uses Z24..Z30 as scratch.
+#define QUAD_PAIR_STEP_6x32_U4(WOFF, XOFF) \
+	VMOVDQU32 WOFF(SI), Z24; \
+	VMOVDQU32 WOFF(DI), Z25; \
+	VPANDD Z31, Z24, Z26; \
+	VPANDD Z31, Z25, Z27; \
+	VPBROADCASTD XOFF(R8), Z28; \
+	VPBROADCASTD XOFF(R8)(R9*1), Z29; \
+	VPBROADCASTD XOFF(R8)(R9*2), Z30; \
+	VPDPBUSD Z28, Z26, Z12; \
+	VPDPBUSD Z28, Z27, Z13; \
+	VPDPBUSD Z29, Z26, Z14; \
+	VPDPBUSD Z29, Z27, Z15; \
+	VPDPBUSD Z30, Z26, Z16; \
+	VPDPBUSD Z30, Z27, Z17; \
+	VPBROADCASTD XOFF(R10), Z28; \
+	VPBROADCASTD XOFF(R10)(R9*1), Z29; \
+	VPBROADCASTD XOFF(R10)(R9*2), Z30; \
+	VPDPBUSD Z28, Z26, Z18; \
+	VPDPBUSD Z28, Z27, Z19; \
+	VPDPBUSD Z29, Z26, Z20; \
+	VPDPBUSD Z29, Z27, Z21; \
+	VPDPBUSD Z30, Z26, Z22; \
+	VPDPBUSD Z30, Z27, Z23; \
+	VPSRLD $4, Z24, Z24; \
+	VPSRLD $4, Z25, Z25; \
+	VPANDD Z31, Z24, Z24; \
+	VPANDD Z31, Z25, Z25; \
+	VPBROADCASTD (XOFF+4)(R8), Z28; \
+	VPBROADCASTD (XOFF+4)(R8)(R9*1), Z29; \
+	VPBROADCASTD (XOFF+4)(R8)(R9*2), Z30; \
+	VPDPBUSD Z28, Z24, Z12; \
+	VPDPBUSD Z28, Z25, Z13; \
+	VPDPBUSD Z29, Z24, Z14; \
+	VPDPBUSD Z29, Z25, Z15; \
+	VPDPBUSD Z30, Z24, Z16; \
+	VPDPBUSD Z30, Z25, Z17; \
+	VPBROADCASTD (XOFF+4)(R10), Z28; \
+	VPBROADCASTD (XOFF+4)(R10)(R9*1), Z29; \
+	VPBROADCASTD (XOFF+4)(R10)(R9*2), Z30; \
+	VPDPBUSD Z28, Z24, Z18; \
+	VPDPBUSD Z28, Z25, Z19; \
+	VPDPBUSD Z29, Z24, Z20; \
+	VPDPBUSD Z29, Z25, Z21; \
+	VPDPBUSD Z30, Z24, Z22; \
+	VPDPBUSD Z30, Z25, Z23
+
+// One packed uint4 quad-pair step for 1 row x 32 columns with dual accumulators (Z12/Z13 even, Z14/Z15 odd)
+// and non-temporal L1d prefetch 512 bytes ahead (bypasses L3 victim cache during memory-bound decode).
+// Assumes Z31 = broadcast(0x0F0F0F0F).
+#define QUAD_PAIR_STEP_1x32_U4(WOFF, XOFF) \
+	PREFETCHNTA (WOFF+512)(SI); \
+	PREFETCHNTA (WOFF+512)(DI); \
+	VMOVDQU32 WOFF(SI), Z24; \
+	VMOVDQU32 WOFF(DI), Z25; \
+	VPANDD Z31, Z24, Z26; \
+	VPANDD Z31, Z25, Z27; \
+	VPSRLD $4, Z24, Z28; \
+	VPSRLD $4, Z25, Z29; \
+	VPANDD Z31, Z28, Z28; \
+	VPANDD Z31, Z29, Z29; \
+	VPBROADCASTD XOFF(R8), Z2; \
+	VPBROADCASTD (XOFF+4)(R8), Z3; \
+	VPDPBUSD Z2, Z26, Z12; \
+	VPDPBUSD Z2, Z27, Z13; \
+	VPDPBUSD Z3, Z28, Z14; \
+	VPDPBUSD Z3, Z29, Z15
+
+// One uint8 quad step for 1 row x 32 columns into given accumulator pair with non-temporal L1d prefetch.
+#define QUAD_STEP_1x32(WOFF, XOFF, ACC0, ACC1) \
+	PREFETCHNTA (WOFF+512)(SI); \
+	PREFETCHNTA (WOFF+512)(DI); \
+	VMOVDQU32 WOFF(SI), Z24; \
+	VMOVDQU32 WOFF(DI), Z25; \
+	VPBROADCASTD XOFF(R8), Z26; \
+	VPDPBUSD Z26, Z24, ACC0; \
+	VPDPBUSD Z26, Z25, ACC1
+
+#define ZERO_I32_ACC_6x32 \
+	VPXORD Z12, Z12, Z12; \
+	VPXORD Z13, Z13, Z13; \
+	VPXORD Z14, Z14, Z14; \
+	VPXORD Z15, Z15, Z15; \
+	VPXORD Z16, Z16, Z16; \
+	VPXORD Z17, Z17, Z17; \
+	VPXORD Z18, Z18, Z18; \
+	VPXORD Z19, Z19, Z19; \
+	VPXORD Z20, Z20, Z20; \
+	VPXORD Z21, Z21, Z21; \
+	VPXORD Z22, Z22, Z22; \
+	VPXORD Z23, Z23, Z23
+
+#define CVT_AND_SCALE_6x32_ROWS \
+	VCVTDQ2PS Z12, Z12; \
+	VCVTDQ2PS Z13, Z13; \
+	VCVTDQ2PS Z14, Z14; \
+	VCVTDQ2PS Z15, Z15; \
+	VCVTDQ2PS Z16, Z16; \
+	VCVTDQ2PS Z17, Z17; \
+	VCVTDQ2PS Z18, Z18; \
+	VCVTDQ2PS Z19, Z19; \
+	VCVTDQ2PS Z20, Z20; \
+	VCVTDQ2PS Z21, Z21; \
+	VCVTDQ2PS Z22, Z22; \
+	VCVTDQ2PS Z23, Z23; \
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11)); \
+	SCALE_ROW_32(Z14, Z15, Z2, Z3, 0(R11)(R12*1), 4(R11)(R12*1)); \
+	SCALE_ROW_32(Z16, Z17, Z4, Z5, 0(R11)(R12*2), 4(R11)(R12*2)); \
+	SCALE_ROW_32(Z18, Z19, Z6, Z7, 0(R13), 4(R13)); \
+	SCALE_ROW_32(Z20, Z21, Z8, Z9, 0(R13)(R12*1), 4(R13)(R12*1)); \
+	SCALE_ROW_32(Z22, Z23, Z10, Z11, 0(R13)(R12*2), 4(R13)(R12*2))
 
 // ============================================================================
 // func quantizedPanelKernel6x32AVX512VNNIAsm(
@@ -321,6 +443,1037 @@ qd1x32_epilogue:
 	VADDPS Z25, Z1, Z1
 
 qd1x32_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel6x32Uint4F16AVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     qxRowBytes int,           // +8(FP)
+//     dxPairPtr unsafe.Pointer, // +16(FP)
+//     dxRowBytes int,           // +24(FP)
+//     strip0Ptr unsafe.Pointer, // +32(FP)
+//     strip1Ptr unsafe.Pointer, // +40(FP)
+//     biasPtr unsafe.Pointer,   // +48(FP)
+//     outPtr unsafe.Pointer,    // +56(FP)
+//     outRowBytes int,          // +64(FP)
+//     numSubBlocks int,         // +72(FP)
+//     quadsPerSubBlk int,       // +80(FP)
+//     numMBlocks int,           // +88(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel6x32Uint4F16AVX512VNNIAsm(SB), NOSPLIT, $0-96
+	MOVQ numMBlocks+88(FP), R15
+	TESTQ R15, R15
+	JLE qd6x32u4_done
+
+	VPBROADCASTD ·qdAVX512Mask0F(SB), Z31
+
+qd6x32u4_mblock_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ qxRowBytes+8(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	MOVQ dxPairPtr+16(FP), R11
+	MOVQ dxRowBytes+24(FP), R12
+	LEAQ (R11)(R12*2), R13
+	ADDQ R12, R13
+
+	MOVQ strip0Ptr+32(FP), SI
+	MOVQ strip1Ptr+40(FP), DI
+	MOVQ numSubBlocks+72(FP), CX
+	MOVQ quadsPerSubBlk+80(FP), DX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+	VXORPS Z2, Z2, Z2
+	VXORPS Z3, Z3, Z3
+	VXORPS Z4, Z4, Z4
+	VXORPS Z5, Z5, Z5
+	VXORPS Z6, Z6, Z6
+	VXORPS Z7, Z7, Z7
+	VXORPS Z8, Z8, Z8
+	VXORPS Z9, Z9, Z9
+	VXORPS Z10, Z10, Z10
+	VXORPS Z11, Z11, Z11
+
+	TESTQ CX, CX
+	JLE qd6x32u4_epilogue
+
+	PCALIGN $32
+qd6x32u4_subblock_loop:
+	ZERO_I32_ACC_6x32
+
+	CMPQ DX, $8
+	JEQ qd6x32u4_quads8
+	CMPQ DX, $4
+	JEQ qd6x32u4_quads4
+
+	MOVQ DX, AX
+	SHRQ $1, AX
+	TESTQ AX, AX
+	JLE qd6x32u4_scale
+
+qd6x32u4_quad_loop:
+	QUAD_PAIR_STEP_6x32_U4(0, 0)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $8, R8
+	ADDQ $8, R10
+	DECQ AX
+	JNZ qd6x32u4_quad_loop
+	JMP qd6x32u4_scale
+
+qd6x32u4_quads8:
+	QUAD_PAIR_STEP_6x32_U4(0, 0)
+	QUAD_PAIR_STEP_6x32_U4(64, 8)
+	QUAD_PAIR_STEP_6x32_U4(128, 16)
+	QUAD_PAIR_STEP_6x32_U4(192, 24)
+	ADDQ $256, SI
+	ADDQ $256, DI
+	ADDQ $32, R8
+	ADDQ $32, R10
+	JMP qd6x32u4_scale
+
+qd6x32u4_quads4:
+	QUAD_PAIR_STEP_6x32_U4(0, 0)
+	QUAD_PAIR_STEP_6x32_U4(64, 8)
+	ADDQ $128, SI
+	ADDQ $128, DI
+	ADDQ $16, R8
+	ADDQ $16, R10
+
+qd6x32u4_scale:
+	VCVTPH2PS 0(SI), Z24
+	VCVTPH2PS 0(DI), Z25
+	VCVTPH2PS 32(SI), Z26
+	VCVTPH2PS 32(DI), Z27
+	ADDQ $64, SI
+	ADDQ $64, DI
+	CVT_AND_SCALE_6x32_ROWS
+
+	ADDQ $8, R11
+	ADDQ $8, R13
+	DECQ CX
+	JNZ qd6x32u4_subblock_loop
+
+qd6x32u4_epilogue:
+	MOVQ biasPtr+48(FP), BX
+	MOVQ outPtr+56(FP), R8
+	MOVQ outRowBytes+64(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	TESTQ BX, BX
+	JZ qd6x32u4_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+	VADDPS Z24, Z2, Z2
+	VADDPS Z25, Z3, Z3
+	VADDPS Z24, Z4, Z4
+	VADDPS Z25, Z5, Z5
+	VADDPS Z24, Z6, Z6
+	VADDPS Z25, Z7, Z7
+	VADDPS Z24, Z8, Z8
+	VADDPS Z25, Z9, Z9
+	VADDPS Z24, Z10, Z10
+	VADDPS Z25, Z11, Z11
+
+qd6x32u4_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VMOVUPS Z2, 0(R8)(R9*1)
+	VMOVUPS Z3, 64(R8)(R9*1)
+	VMOVUPS Z4, 0(R8)(R9*2)
+	VMOVUPS Z5, 64(R8)(R9*2)
+	VMOVUPS Z6, 0(R10)
+	VMOVUPS Z7, 64(R10)
+	VMOVUPS Z8, 0(R10)(R9*1)
+	VMOVUPS Z9, 64(R10)(R9*1)
+	VMOVUPS Z10, 0(R10)(R9*2)
+	VMOVUPS Z11, 64(R10)(R9*2)
+
+	DECQ R15
+	JZ qd6x32u4_done
+
+	LEAQ (R10)(R9*2), R8
+	ADDQ R9, R8
+	MOVQ R8, outPtr+56(FP)
+
+	MOVQ qxRowBytes+8(FP), AX
+	LEAQ (AX)(AX*2), AX
+	ADDQ AX, AX
+	ADDQ AX, qxPtr+0(FP)
+
+	LEAQ (R12)(R12*2), AX
+	ADDQ AX, AX
+	ADDQ AX, dxPairPtr+16(FP)
+	JMP qd6x32u4_mblock_loop
+
+qd6x32u4_done:
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel1x32Uint4F16AVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     strip0Ptr unsafe.Pointer, // +16(FP)
+//     strip1Ptr unsafe.Pointer, // +24(FP)
+//     biasPtr unsafe.Pointer,   // +32(FP)
+//     outPtr unsafe.Pointer,    // +40(FP)
+//     numSubBlocks int,         // +48(FP)
+//     quadsPerSubBlk int,       // +56(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x32Uint4F16AVX512VNNIAsm(SB), NOSPLIT, $0-64
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ strip0Ptr+16(FP), SI
+	MOVQ strip1Ptr+24(FP), DI
+	MOVQ numSubBlocks+48(FP), CX
+	MOVQ quadsPerSubBlk+56(FP), DX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+
+	TESTQ CX, CX
+	JLE qd1x32u4_epilogue
+
+	VPBROADCASTD ·qdAVX512Mask0F(SB), Z31
+
+	PCALIGN $32
+qd1x32u4_subblock_loop:
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	VPXORD Z14, Z14, Z14
+	VPXORD Z15, Z15, Z15
+
+	CMPQ DX, $8
+	JEQ qd1x32u4_quads8
+	CMPQ DX, $4
+	JEQ qd1x32u4_quads4
+
+	MOVQ DX, AX
+	SHRQ $1, AX
+	TESTQ AX, AX
+	JLE qd1x32u4_scale
+
+qd1x32u4_quad_loop:
+	QUAD_PAIR_STEP_1x32_U4(0, 0)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $8, R8
+	DECQ AX
+	JNZ qd1x32u4_quad_loop
+	JMP qd1x32u4_scale
+
+qd1x32u4_quads8:
+	QUAD_PAIR_STEP_1x32_U4(0, 0)
+	QUAD_PAIR_STEP_1x32_U4(64, 8)
+	QUAD_PAIR_STEP_1x32_U4(128, 16)
+	QUAD_PAIR_STEP_1x32_U4(192, 24)
+	ADDQ $256, SI
+	ADDQ $256, DI
+	ADDQ $32, R8
+	JMP qd1x32u4_scale
+
+qd1x32u4_quads4:
+	QUAD_PAIR_STEP_1x32_U4(0, 0)
+	QUAD_PAIR_STEP_1x32_U4(64, 8)
+	ADDQ $128, SI
+	ADDQ $128, DI
+	ADDQ $16, R8
+
+qd1x32u4_scale:
+	VPADDD Z14, Z12, Z12
+	VPADDD Z15, Z13, Z13
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 0(SI), Z24
+	VCVTPH2PS 0(DI), Z25
+	VCVTPH2PS 32(SI), Z26
+	VCVTPH2PS 32(DI), Z27
+	ADDQ $64, SI
+	ADDQ $64, DI
+
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x32u4_subblock_loop
+
+qd1x32u4_epilogue:
+	MOVQ biasPtr+32(FP), BX
+	MOVQ outPtr+40(FP), R8
+
+	TESTQ BX, BX
+	JZ qd1x32u4_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+
+qd1x32u4_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel6x32Uint8F16AVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     qxRowBytes int,           // +8(FP)
+//     dxPairPtr unsafe.Pointer, // +16(FP)
+//     dxRowBytes int,           // +24(FP)
+//     strip0Ptr unsafe.Pointer, // +32(FP)
+//     strip1Ptr unsafe.Pointer, // +40(FP)
+//     biasPtr unsafe.Pointer,   // +48(FP)
+//     outPtr unsafe.Pointer,    // +56(FP)
+//     outRowBytes int,          // +64(FP)
+//     numSubBlocks int,         // +72(FP)
+//     quadsPerSubBlk int,       // +80(FP)
+//     numMBlocks int,           // +88(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel6x32Uint8F16AVX512VNNIAsm(SB), NOSPLIT, $0-96
+	MOVQ numMBlocks+88(FP), R15
+	TESTQ R15, R15
+	JLE qd6x32u8f16_done
+
+qd6x32u8f16_mblock_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ qxRowBytes+8(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	MOVQ dxPairPtr+16(FP), R11
+	MOVQ dxRowBytes+24(FP), R12
+	LEAQ (R11)(R12*2), R13
+	ADDQ R12, R13
+
+	MOVQ strip0Ptr+32(FP), SI
+	MOVQ strip1Ptr+40(FP), DI
+	MOVQ numSubBlocks+72(FP), CX
+	MOVQ quadsPerSubBlk+80(FP), DX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+	VXORPS Z2, Z2, Z2
+	VXORPS Z3, Z3, Z3
+	VXORPS Z4, Z4, Z4
+	VXORPS Z5, Z5, Z5
+	VXORPS Z6, Z6, Z6
+	VXORPS Z7, Z7, Z7
+	VXORPS Z8, Z8, Z8
+	VXORPS Z9, Z9, Z9
+	VXORPS Z10, Z10, Z10
+	VXORPS Z11, Z11, Z11
+
+	TESTQ CX, CX
+	JLE qd6x32u8f16_epilogue
+
+	PCALIGN $32
+qd6x32u8f16_subblock_loop:
+	ZERO_I32_ACC_6x32
+
+	CMPQ DX, $8
+	JEQ qd6x32u8f16_quads8
+	CMPQ DX, $4
+	JEQ qd6x32u8f16_quads4
+
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd6x32u8f16_scale
+
+qd6x32u8f16_quad_loop:
+	QUAD_STEP_6x32(0, 0)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $4, R8
+	ADDQ $4, R10
+	DECQ AX
+	JNZ qd6x32u8f16_quad_loop
+	JMP qd6x32u8f16_scale
+
+qd6x32u8f16_quads8:
+	QUAD_STEP_6x32(0, 0)
+	QUAD_STEP_6x32(64, 4)
+	QUAD_STEP_6x32(128, 8)
+	QUAD_STEP_6x32(192, 12)
+	QUAD_STEP_6x32(256, 16)
+	QUAD_STEP_6x32(320, 20)
+	QUAD_STEP_6x32(384, 24)
+	QUAD_STEP_6x32(448, 28)
+	ADDQ $512, SI
+	ADDQ $512, DI
+	ADDQ $32, R8
+	ADDQ $32, R10
+	JMP qd6x32u8f16_scale
+
+qd6x32u8f16_quads4:
+	QUAD_STEP_6x32(0, 0)
+	QUAD_STEP_6x32(64, 4)
+	QUAD_STEP_6x32(128, 8)
+	QUAD_STEP_6x32(192, 12)
+	ADDQ $256, SI
+	ADDQ $256, DI
+	ADDQ $16, R8
+	ADDQ $16, R10
+
+qd6x32u8f16_scale:
+	VCVTPH2PS 0(SI), Z24
+	VCVTPH2PS 0(DI), Z25
+	VCVTPH2PS 32(SI), Z26
+	VCVTPH2PS 32(DI), Z27
+	ADDQ $64, SI
+	ADDQ $64, DI
+	CVT_AND_SCALE_6x32_ROWS
+
+	ADDQ $8, R11
+	ADDQ $8, R13
+	DECQ CX
+	JNZ qd6x32u8f16_subblock_loop
+
+qd6x32u8f16_epilogue:
+	MOVQ biasPtr+48(FP), BX
+	MOVQ outPtr+56(FP), R8
+	MOVQ outRowBytes+64(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	TESTQ BX, BX
+	JZ qd6x32u8f16_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+	VADDPS Z24, Z2, Z2
+	VADDPS Z25, Z3, Z3
+	VADDPS Z24, Z4, Z4
+	VADDPS Z25, Z5, Z5
+	VADDPS Z24, Z6, Z6
+	VADDPS Z25, Z7, Z7
+	VADDPS Z24, Z8, Z8
+	VADDPS Z25, Z9, Z9
+	VADDPS Z24, Z10, Z10
+	VADDPS Z25, Z11, Z11
+
+qd6x32u8f16_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VMOVUPS Z2, 0(R8)(R9*1)
+	VMOVUPS Z3, 64(R8)(R9*1)
+	VMOVUPS Z4, 0(R8)(R9*2)
+	VMOVUPS Z5, 64(R8)(R9*2)
+	VMOVUPS Z6, 0(R10)
+	VMOVUPS Z7, 64(R10)
+	VMOVUPS Z8, 0(R10)(R9*1)
+	VMOVUPS Z9, 64(R10)(R9*1)
+	VMOVUPS Z10, 0(R10)(R9*2)
+	VMOVUPS Z11, 64(R10)(R9*2)
+
+	DECQ R15
+	JZ qd6x32u8f16_done
+
+	LEAQ (R10)(R9*2), R8
+	ADDQ R9, R8
+	MOVQ R8, outPtr+56(FP)
+
+	MOVQ qxRowBytes+8(FP), AX
+	LEAQ (AX)(AX*2), AX
+	ADDQ AX, AX
+	ADDQ AX, qxPtr+0(FP)
+
+	LEAQ (R12)(R12*2), AX
+	ADDQ AX, AX
+	ADDQ AX, dxPairPtr+16(FP)
+	JMP qd6x32u8f16_mblock_loop
+
+qd6x32u8f16_done:
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel1x32Uint8F16AVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     strip0Ptr unsafe.Pointer, // +16(FP)
+//     strip1Ptr unsafe.Pointer, // +24(FP)
+//     biasPtr unsafe.Pointer,   // +32(FP)
+//     outPtr unsafe.Pointer,    // +40(FP)
+//     numSubBlocks int,         // +48(FP)
+//     quadsPerSubBlk int,       // +56(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x32Uint8F16AVX512VNNIAsm(SB), NOSPLIT, $0-64
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ strip0Ptr+16(FP), SI
+	MOVQ strip1Ptr+24(FP), DI
+	MOVQ numSubBlocks+48(FP), CX
+	MOVQ quadsPerSubBlk+56(FP), DX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+
+	TESTQ CX, CX
+	JLE qd1x32u8f16_epilogue
+
+	PCALIGN $32
+qd1x32u8f16_subblock_loop:
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	VPXORD Z14, Z14, Z14
+	VPXORD Z15, Z15, Z15
+
+	CMPQ DX, $8
+	JEQ qd1x32u8f16_quads8
+	CMPQ DX, $4
+	JEQ qd1x32u8f16_quads4
+
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd1x32u8f16_scale
+
+qd1x32u8f16_quad_loop:
+	QUAD_STEP_1x32(0, 0, Z12, Z13)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $4, R8
+	DECQ AX
+	JNZ qd1x32u8f16_quad_loop
+	JMP qd1x32u8f16_scale
+
+qd1x32u8f16_quads8:
+	QUAD_STEP_1x32(0, 0, Z12, Z13)
+	QUAD_STEP_1x32(64, 4, Z14, Z15)
+	QUAD_STEP_1x32(128, 8, Z12, Z13)
+	QUAD_STEP_1x32(192, 12, Z14, Z15)
+	QUAD_STEP_1x32(256, 16, Z12, Z13)
+	QUAD_STEP_1x32(320, 20, Z14, Z15)
+	QUAD_STEP_1x32(384, 24, Z12, Z13)
+	QUAD_STEP_1x32(448, 28, Z14, Z15)
+	ADDQ $512, SI
+	ADDQ $512, DI
+	ADDQ $32, R8
+	JMP qd1x32u8f16_scale
+
+qd1x32u8f16_quads4:
+	QUAD_STEP_1x32(0, 0, Z12, Z13)
+	QUAD_STEP_1x32(64, 4, Z14, Z15)
+	QUAD_STEP_1x32(128, 8, Z12, Z13)
+	QUAD_STEP_1x32(192, 12, Z14, Z15)
+	ADDQ $256, SI
+	ADDQ $256, DI
+	ADDQ $16, R8
+
+qd1x32u8f16_scale:
+	VPADDD Z14, Z12, Z12
+	VPADDD Z15, Z13, Z13
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 0(SI), Z24
+	VCVTPH2PS 0(DI), Z25
+	VCVTPH2PS 32(SI), Z26
+	VCVTPH2PS 32(DI), Z27
+	ADDQ $64, SI
+	ADDQ $64, DI
+
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x32u8f16_subblock_loop
+
+qd1x32u8f16_epilogue:
+	MOVQ biasPtr+32(FP), BX
+	MOVQ outPtr+40(FP), R8
+
+	TESTQ BX, BX
+	JZ qd1x32u8f16_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+
+qd1x32u8f16_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel6x32Uint8F16SymAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     qxRowBytes int,           // +8(FP)
+//     dxPairPtr unsafe.Pointer, // +16(FP)
+//     dxRowBytes int,           // +24(FP)
+//     strip0Ptr unsafe.Pointer, // +32(FP)
+//     strip1Ptr unsafe.Pointer, // +40(FP)
+//     biasPtr unsafe.Pointer,   // +48(FP)
+//     outPtr unsafe.Pointer,    // +56(FP)
+//     outRowBytes int,          // +64(FP)
+//     numPairs int,             // +72(FP)
+//     quadsPerSubBlk int,       // +80(FP)
+//     numMBlocks int,           // +88(FP)
+//     symOffset float32,        // +96(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel6x32Uint8F16SymAVX512VNNIAsm(SB), NOSPLIT, $0-100
+	MOVQ numMBlocks+88(FP), R15
+	TESTQ R15, R15
+	JLE qd6x32sym_done
+
+qd6x32sym_mblock_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ qxRowBytes+8(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	MOVQ dxPairPtr+16(FP), R11
+	MOVQ dxRowBytes+24(FP), R12
+	LEAQ (R11)(R12*2), R13
+	ADDQ R12, R13
+
+	MOVQ strip0Ptr+32(FP), SI
+	MOVQ strip1Ptr+40(FP), DI
+	MOVQ numPairs+72(FP), CX
+	MOVQ quadsPerSubBlk+80(FP), DX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+	VXORPS Z2, Z2, Z2
+	VXORPS Z3, Z3, Z3
+	VXORPS Z4, Z4, Z4
+	VXORPS Z5, Z5, Z5
+	VXORPS Z6, Z6, Z6
+	VXORPS Z7, Z7, Z7
+	VXORPS Z8, Z8, Z8
+	VXORPS Z9, Z9, Z9
+	VXORPS Z10, Z10, Z10
+	VXORPS Z11, Z11, Z11
+
+	TESTQ CX, CX
+	JLE qd6x32sym_epilogue
+
+	CMPQ DX, $8
+	JEQ qd6x32sym_pair8_loop
+	CMPQ DX, $4
+	JEQ qd6x32sym_pair4_loop
+
+	MOVQ DX, BX
+	SHLQ $6, BX                   // BX = quads * 64 (wBytes)
+
+	PCALIGN $32
+qd6x32sym_gen_loop:
+	// Sub-block 0 of pair
+	ZERO_I32_ACC_6x32
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd6x32sym_gen_scale0
+qd6x32sym_gen_q0:
+	QUAD_STEP_6x32(0, 0)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $4, R8
+	ADDQ $4, R10
+	DECQ AX
+	JNZ qd6x32sym_gen_q0
+qd6x32sym_gen_scale0:
+	VCVTPH2PS 0(SI)(BX*1), Z24
+	VCVTPH2PS 0(DI)(BX*1), Z25
+	VBROADCASTSS symOffset+96(FP), Z30
+	VMULPS Z30, Z24, Z26
+	VMULPS Z30, Z25, Z27
+	CVT_AND_SCALE_6x32_ROWS
+	ADDQ $8, R11
+	ADDQ $8, R13
+
+	// Sub-block 1 of pair
+	ZERO_I32_ACC_6x32
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd6x32sym_gen_scale1
+qd6x32sym_gen_q1:
+	QUAD_STEP_6x32(0, 0)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $4, R8
+	ADDQ $4, R10
+	DECQ AX
+	JNZ qd6x32sym_gen_q1
+qd6x32sym_gen_scale1:
+	VCVTPH2PS 32(SI), Z24
+	VCVTPH2PS 32(DI), Z25
+	VBROADCASTSS symOffset+96(FP), Z30
+	VMULPS Z30, Z24, Z26
+	VMULPS Z30, Z25, Z27
+	ADDQ $64, SI
+	ADDQ $64, DI
+	CVT_AND_SCALE_6x32_ROWS
+	ADDQ $8, R11
+	ADDQ $8, R13
+	DECQ CX
+	JNZ qd6x32sym_gen_loop
+	JMP qd6x32sym_epilogue
+
+	PCALIGN $32
+qd6x32sym_pair8_loop:
+	ZERO_I32_ACC_6x32
+	QUAD_STEP_6x32(0, 0)
+	QUAD_STEP_6x32(64, 4)
+	QUAD_STEP_6x32(128, 8)
+	QUAD_STEP_6x32(192, 12)
+	QUAD_STEP_6x32(256, 16)
+	QUAD_STEP_6x32(320, 20)
+	QUAD_STEP_6x32(384, 24)
+	QUAD_STEP_6x32(448, 28)
+	ADDQ $32, R8
+	ADDQ $32, R10
+	VCVTPH2PS 1024(SI), Z24
+	VCVTPH2PS 1024(DI), Z25
+	VBROADCASTSS symOffset+96(FP), Z30
+	VMULPS Z30, Z24, Z26
+	VMULPS Z30, Z25, Z27
+	CVT_AND_SCALE_6x32_ROWS
+	ADDQ $8, R11
+	ADDQ $8, R13
+
+	ZERO_I32_ACC_6x32
+	QUAD_STEP_6x32(512, 0)
+	QUAD_STEP_6x32(576, 4)
+	QUAD_STEP_6x32(640, 8)
+	QUAD_STEP_6x32(704, 12)
+	QUAD_STEP_6x32(768, 16)
+	QUAD_STEP_6x32(832, 20)
+	QUAD_STEP_6x32(896, 24)
+	QUAD_STEP_6x32(960, 28)
+	ADDQ $32, R8
+	ADDQ $32, R10
+	VCVTPH2PS 1056(SI), Z24
+	VCVTPH2PS 1056(DI), Z25
+	VBROADCASTSS symOffset+96(FP), Z30
+	VMULPS Z30, Z24, Z26
+	VMULPS Z30, Z25, Z27
+	ADDQ $1088, SI
+	ADDQ $1088, DI
+	CVT_AND_SCALE_6x32_ROWS
+	ADDQ $8, R11
+	ADDQ $8, R13
+	DECQ CX
+	JNZ qd6x32sym_pair8_loop
+	JMP qd6x32sym_epilogue
+
+	PCALIGN $32
+qd6x32sym_pair4_loop:
+	ZERO_I32_ACC_6x32
+	QUAD_STEP_6x32(0, 0)
+	QUAD_STEP_6x32(64, 4)
+	QUAD_STEP_6x32(128, 8)
+	QUAD_STEP_6x32(192, 12)
+	ADDQ $16, R8
+	ADDQ $16, R10
+	VCVTPH2PS 512(SI), Z24
+	VCVTPH2PS 512(DI), Z25
+	VBROADCASTSS symOffset+96(FP), Z30
+	VMULPS Z30, Z24, Z26
+	VMULPS Z30, Z25, Z27
+	CVT_AND_SCALE_6x32_ROWS
+	ADDQ $8, R11
+	ADDQ $8, R13
+
+	ZERO_I32_ACC_6x32
+	QUAD_STEP_6x32(256, 0)
+	QUAD_STEP_6x32(320, 4)
+	QUAD_STEP_6x32(384, 8)
+	QUAD_STEP_6x32(448, 12)
+	ADDQ $16, R8
+	ADDQ $16, R10
+	VCVTPH2PS 544(SI), Z24
+	VCVTPH2PS 544(DI), Z25
+	VBROADCASTSS symOffset+96(FP), Z30
+	VMULPS Z30, Z24, Z26
+	VMULPS Z30, Z25, Z27
+	ADDQ $576, SI
+	ADDQ $576, DI
+	CVT_AND_SCALE_6x32_ROWS
+	ADDQ $8, R11
+	ADDQ $8, R13
+	DECQ CX
+	JNZ qd6x32sym_pair4_loop
+
+qd6x32sym_epilogue:
+	MOVQ biasPtr+48(FP), BX
+	MOVQ outPtr+56(FP), R8
+	MOVQ outRowBytes+64(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	TESTQ BX, BX
+	JZ qd6x32sym_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+	VADDPS Z24, Z2, Z2
+	VADDPS Z25, Z3, Z3
+	VADDPS Z24, Z4, Z4
+	VADDPS Z25, Z5, Z5
+	VADDPS Z24, Z6, Z6
+	VADDPS Z25, Z7, Z7
+	VADDPS Z24, Z8, Z8
+	VADDPS Z25, Z9, Z9
+	VADDPS Z24, Z10, Z10
+	VADDPS Z25, Z11, Z11
+
+qd6x32sym_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VMOVUPS Z2, 0(R8)(R9*1)
+	VMOVUPS Z3, 64(R8)(R9*1)
+	VMOVUPS Z4, 0(R8)(R9*2)
+	VMOVUPS Z5, 64(R8)(R9*2)
+	VMOVUPS Z6, 0(R10)
+	VMOVUPS Z7, 64(R10)
+	VMOVUPS Z8, 0(R10)(R9*1)
+	VMOVUPS Z9, 64(R10)(R9*1)
+	VMOVUPS Z10, 0(R10)(R9*2)
+	VMOVUPS Z11, 64(R10)(R9*2)
+
+	DECQ R15
+	JZ qd6x32sym_done
+
+	LEAQ (R10)(R9*2), R8
+	ADDQ R9, R8
+	MOVQ R8, outPtr+56(FP)
+
+	MOVQ qxRowBytes+8(FP), AX
+	LEAQ (AX)(AX*2), AX
+	ADDQ AX, AX
+	ADDQ AX, qxPtr+0(FP)
+
+	LEAQ (R12)(R12*2), AX
+	ADDQ AX, AX
+	ADDQ AX, dxPairPtr+16(FP)
+	JMP qd6x32sym_mblock_loop
+
+qd6x32sym_done:
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel1x32Uint8F16SymAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     strip0Ptr unsafe.Pointer, // +16(FP)
+//     strip1Ptr unsafe.Pointer, // +24(FP)
+//     biasPtr unsafe.Pointer,   // +32(FP)
+//     outPtr unsafe.Pointer,    // +40(FP)
+//     numPairs int,             // +48(FP)
+//     quadsPerSubBlk int,       // +56(FP)
+//     symOffset float32,        // +64(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x32Uint8F16SymAVX512VNNIAsm(SB), NOSPLIT, $0-68
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ strip0Ptr+16(FP), SI
+	MOVQ strip1Ptr+24(FP), DI
+	MOVQ numPairs+48(FP), CX
+	MOVQ quadsPerSubBlk+56(FP), DX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+
+	TESTQ CX, CX
+	JLE qd1x32sym_epilogue
+
+	VBROADCASTSS symOffset+64(FP), Z31
+
+	CMPQ DX, $8
+	JEQ qd1x32sym_pair8_loop
+	CMPQ DX, $4
+	JEQ qd1x32sym_pair4_loop
+
+	MOVQ DX, BX
+	SHLQ $6, BX                   // BX = quads * 64
+
+	PCALIGN $32
+qd1x32sym_gen_loop:
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd1x32sym_gen_scale0
+qd1x32sym_gen_q0:
+	QUAD_STEP_1x32(0, 0, Z12, Z13)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $4, R8
+	DECQ AX
+	JNZ qd1x32sym_gen_q0
+qd1x32sym_gen_scale0:
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 0(SI)(BX*1), Z24
+	VCVTPH2PS 0(DI)(BX*1), Z25
+	VMULPS Z31, Z24, Z26
+	VMULPS Z31, Z25, Z27
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+	ADDQ $8, R11
+
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd1x32sym_gen_scale1
+qd1x32sym_gen_q1:
+	QUAD_STEP_1x32(0, 0, Z12, Z13)
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $4, R8
+	DECQ AX
+	JNZ qd1x32sym_gen_q1
+qd1x32sym_gen_scale1:
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 32(SI), Z24
+	VCVTPH2PS 32(DI), Z25
+	VMULPS Z31, Z24, Z26
+	VMULPS Z31, Z25, Z27
+	ADDQ $64, SI
+	ADDQ $64, DI
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x32sym_gen_loop
+	JMP qd1x32sym_epilogue
+
+	PCALIGN $32
+qd1x32sym_pair8_loop:
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	VPXORD Z14, Z14, Z14
+	VPXORD Z15, Z15, Z15
+	QUAD_STEP_1x32(0, 0, Z12, Z13)
+	QUAD_STEP_1x32(64, 4, Z14, Z15)
+	QUAD_STEP_1x32(128, 8, Z12, Z13)
+	QUAD_STEP_1x32(192, 12, Z14, Z15)
+	QUAD_STEP_1x32(256, 16, Z12, Z13)
+	QUAD_STEP_1x32(320, 20, Z14, Z15)
+	QUAD_STEP_1x32(384, 24, Z12, Z13)
+	QUAD_STEP_1x32(448, 28, Z14, Z15)
+	ADDQ $32, R8
+	VPADDD Z14, Z12, Z12
+	VPADDD Z15, Z13, Z13
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 1024(SI), Z24
+	VCVTPH2PS 1024(DI), Z25
+	VMULPS Z31, Z24, Z26
+	VMULPS Z31, Z25, Z27
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+	ADDQ $8, R11
+
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	VPXORD Z14, Z14, Z14
+	VPXORD Z15, Z15, Z15
+	QUAD_STEP_1x32(512, 0, Z12, Z13)
+	QUAD_STEP_1x32(576, 4, Z14, Z15)
+	QUAD_STEP_1x32(640, 8, Z12, Z13)
+	QUAD_STEP_1x32(704, 12, Z14, Z15)
+	QUAD_STEP_1x32(768, 16, Z12, Z13)
+	QUAD_STEP_1x32(832, 20, Z14, Z15)
+	QUAD_STEP_1x32(896, 24, Z12, Z13)
+	QUAD_STEP_1x32(960, 28, Z14, Z15)
+	ADDQ $32, R8
+	VPADDD Z14, Z12, Z12
+	VPADDD Z15, Z13, Z13
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 1056(SI), Z24
+	VCVTPH2PS 1056(DI), Z25
+	VMULPS Z31, Z24, Z26
+	VMULPS Z31, Z25, Z27
+	ADDQ $1088, SI
+	ADDQ $1088, DI
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x32sym_pair8_loop
+	JMP qd1x32sym_epilogue
+
+	PCALIGN $32
+qd1x32sym_pair4_loop:
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	VPXORD Z14, Z14, Z14
+	VPXORD Z15, Z15, Z15
+	QUAD_STEP_1x32(0, 0, Z12, Z13)
+	QUAD_STEP_1x32(64, 4, Z14, Z15)
+	QUAD_STEP_1x32(128, 8, Z12, Z13)
+	QUAD_STEP_1x32(192, 12, Z14, Z15)
+	ADDQ $16, R8
+	VPADDD Z14, Z12, Z12
+	VPADDD Z15, Z13, Z13
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 512(SI), Z24
+	VCVTPH2PS 512(DI), Z25
+	VMULPS Z31, Z24, Z26
+	VMULPS Z31, Z25, Z27
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+	ADDQ $8, R11
+
+	VPXORD Z12, Z12, Z12
+	VPXORD Z13, Z13, Z13
+	VPXORD Z14, Z14, Z14
+	VPXORD Z15, Z15, Z15
+	QUAD_STEP_1x32(256, 0, Z12, Z13)
+	QUAD_STEP_1x32(320, 4, Z14, Z15)
+	QUAD_STEP_1x32(384, 8, Z12, Z13)
+	QUAD_STEP_1x32(448, 12, Z14, Z15)
+	ADDQ $16, R8
+	VPADDD Z14, Z12, Z12
+	VPADDD Z15, Z13, Z13
+	VCVTDQ2PS Z12, Z12
+	VCVTDQ2PS Z13, Z13
+	VCVTPH2PS 544(SI), Z24
+	VCVTPH2PS 544(DI), Z25
+	VMULPS Z31, Z24, Z26
+	VMULPS Z31, Z25, Z27
+	ADDQ $576, SI
+	ADDQ $576, DI
+	SCALE_ROW_32(Z12, Z13, Z0, Z1, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x32sym_pair4_loop
+
+qd1x32sym_epilogue:
+	MOVQ biasPtr+32(FP), BX
+	MOVQ outPtr+40(FP), R8
+
+	TESTQ BX, BX
+	JZ qd1x32sym_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+
+qd1x32sym_store:
 	VMOVUPS Z0, 0(R8)
 	VMOVUPS Z1, 64(R8)
 	VZEROUPPER
@@ -656,5 +1809,931 @@ q8k_avx512_zero16:
 	ADDQ $128, DX
 	DECQ CX
 	JNZ q8k_avx512_loop
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// QuantizedPanelQ4K AVX-512 VNNI kernels (2304 B / 16-col x 256-K super-block)
+// ============================================================================
+
+#define SCALE_ROW_32_SUB(ACCI0, ACCI1, ACCF0, ACCF1, DX0, DX1) \
+	VBROADCASTSS DX0, Z28; \
+	VBROADCASTSS DX1, Z29; \
+	VMULPS Z28, ACCI0, ACCI0; \
+	VMULPS Z28, ACCI1, ACCI1; \
+	VFMADD231PS Z24, ACCI0, ACCF0; \
+	VFMADD231PS Z25, ACCI1, ACCF1; \
+	VFNMADD231PS Z26, Z29, ACCF0; \
+	VFNMADD231PS Z27, Z29, ACCF1
+
+#define CVT_AND_SCALE_6x32_ROWS_SUB \
+	VCVTDQ2PS Z12, Z12; \
+	VCVTDQ2PS Z13, Z13; \
+	VCVTDQ2PS Z14, Z14; \
+	VCVTDQ2PS Z15, Z15; \
+	VCVTDQ2PS Z16, Z16; \
+	VCVTDQ2PS Z17, Z17; \
+	VCVTDQ2PS Z18, Z18; \
+	VCVTDQ2PS Z19, Z19; \
+	VCVTDQ2PS Z20, Z20; \
+	VCVTDQ2PS Z21, Z21; \
+	VCVTDQ2PS Z22, Z22; \
+	VCVTDQ2PS Z23, Z23; \
+	SCALE_ROW_32_SUB(Z12, Z13, Z0, Z1, 0(R11), 4(R11)); \
+	SCALE_ROW_32_SUB(Z14, Z15, Z2, Z3, 0(R11)(R12*1), 4(R11)(R12*1)); \
+	SCALE_ROW_32_SUB(Z16, Z17, Z4, Z5, 0(R11)(R12*2), 4(R11)(R12*2)); \
+	SCALE_ROW_32_SUB(Z18, Z19, Z6, Z7, 0(R13), 4(R13)); \
+	SCALE_ROW_32_SUB(Z20, Z21, Z8, Z9, 0(R13)(R12*1), 4(R13)(R12*1)); \
+	SCALE_ROW_32_SUB(Z22, Z23, Z10, Z11, 0(R13)(R12*2), 4(R13)(R12*2))
+
+// Sub-block s in 0..3 for 6x32 Q4_K:
+//   BX -> strip0 super-block header, DX -> strip1 super-block header
+//   SI -> strip0 current sub-block weights (256 B), DI -> strip1 current sub-block weights
+#define Q4K_SUBBLOCK_LO_6x32(S_IDX) \
+	ZERO_I32_ACC_6x32; \
+	QUAD_PAIR_STEP_6x32_U4(0, 0); \
+	QUAD_PAIR_STEP_6x32_U4(64, 8); \
+	QUAD_PAIR_STEP_6x32_U4(128, 16); \
+	QUAD_PAIR_STEP_6x32_U4(192, 24); \
+	ADDQ $256, SI; \
+	ADDQ $256, DI; \
+	ADDQ $32, R8; \
+	ADDQ $32, R10; \
+	VPBROADCASTD ·qdAVX512Mask3F(SB), Z30; \
+	VPMOVZXBD (64+S_IDX*16)(BX), Z24; \
+	VPMOVZXBD (64+S_IDX*16)(DX), Z25; \
+	VPMOVZXBD (128+S_IDX*16)(BX), Z26; \
+	VPMOVZXBD (128+S_IDX*16)(DX), Z27; \
+	VPANDD Z30, Z24, Z24; \
+	VPANDD Z30, Z25, Z25; \
+	VPANDD Z30, Z26, Z26; \
+	VPANDD Z30, Z27, Z27; \
+	VCVTDQ2PS Z24, Z24; \
+	VCVTDQ2PS Z25, Z25; \
+	VCVTDQ2PS Z26, Z26; \
+	VCVTDQ2PS Z27, Z27; \
+	VCVTPH2PS 0(BX), Z28; \
+	VCVTPH2PS 0(DX), Z29; \
+	VMULPS Z28, Z24, Z24; \
+	VMULPS Z29, Z25, Z25; \
+	VCVTPH2PS 32(BX), Z28; \
+	VCVTPH2PS 32(DX), Z29; \
+	VMULPS Z28, Z26, Z26; \
+	VMULPS Z29, Z27, Z27; \
+	CVT_AND_SCALE_6x32_ROWS_SUB; \
+	ADDQ $8, R11; \
+	ADDQ $8, R13
+
+// Sub-block s = 4+K_IDX (K_IDX in 0..3) for 6x32 Q4_K.
+#define Q4K_SUBBLOCK_HI_6x32(K_IDX) \
+	ZERO_I32_ACC_6x32; \
+	QUAD_PAIR_STEP_6x32_U4(0, 0); \
+	QUAD_PAIR_STEP_6x32_U4(64, 8); \
+	QUAD_PAIR_STEP_6x32_U4(128, 16); \
+	QUAD_PAIR_STEP_6x32_U4(192, 24); \
+	ADDQ $256, SI; \
+	ADDQ $256, DI; \
+	ADDQ $32, R8; \
+	ADDQ $32, R10; \
+	VPMOVZXBD (192+K_IDX*16)(BX), Z28; \
+	VPMOVZXBD (64+K_IDX*16)(BX), Z29; \
+	VPMOVZXBD (128+K_IDX*16)(BX), Z30; \
+	VPANDD Z31, Z28, Z24; \
+	VPSRLD $6, Z29, Z29; \
+	VPSLLD $4, Z29, Z29; \
+	VPORD Z29, Z24, Z24; \
+	VPSRLD $4, Z28, Z26; \
+	VPSRLD $6, Z30, Z30; \
+	VPSLLD $4, Z30, Z30; \
+	VPORD Z30, Z26, Z26; \
+	VPMOVZXBD (192+K_IDX*16)(DX), Z28; \
+	VPMOVZXBD (64+K_IDX*16)(DX), Z29; \
+	VPMOVZXBD (128+K_IDX*16)(DX), Z30; \
+	VPANDD Z31, Z28, Z25; \
+	VPSRLD $6, Z29, Z29; \
+	VPSLLD $4, Z29, Z29; \
+	VPORD Z29, Z25, Z25; \
+	VPSRLD $4, Z28, Z27; \
+	VPSRLD $6, Z30, Z30; \
+	VPSLLD $4, Z30, Z30; \
+	VPORD Z30, Z27, Z27; \
+	VCVTDQ2PS Z24, Z24; \
+	VCVTDQ2PS Z25, Z25; \
+	VCVTDQ2PS Z26, Z26; \
+	VCVTDQ2PS Z27, Z27; \
+	VCVTPH2PS 0(BX), Z28; \
+	VCVTPH2PS 0(DX), Z29; \
+	VMULPS Z28, Z24, Z24; \
+	VMULPS Z29, Z25, Z25; \
+	VCVTPH2PS 32(BX), Z28; \
+	VCVTPH2PS 32(DX), Z29; \
+	VMULPS Z28, Z26, Z26; \
+	VMULPS Z29, Z27, Z27; \
+	CVT_AND_SCALE_6x32_ROWS_SUB; \
+	ADDQ $8, R11; \
+	ADDQ $8, R13
+
+// ============================================================================
+// func quantizedPanelKernel6x32Q4KAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     qxRowBytes int,           // +8(FP)
+//     dxPairPtr unsafe.Pointer, // +16(FP)
+//     dxRowBytes int,           // +24(FP)
+//     strip0Ptr unsafe.Pointer, // +32(FP)
+//     strip1Ptr unsafe.Pointer, // +40(FP)
+//     biasPtr unsafe.Pointer,   // +48(FP)
+//     outPtr unsafe.Pointer,    // +56(FP)
+//     outRowBytes int,          // +64(FP)
+//     numSuperBlocks int,       // +72(FP)
+//     numMBlocks int,           // +80(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel6x32Q4KAVX512VNNIAsm(SB), NOSPLIT, $0-88
+	MOVQ numMBlocks+80(FP), R15
+	TESTQ R15, R15
+	JLE qd6x32q4k_done
+
+	VPBROADCASTD ·qdAVX512Mask0F(SB), Z31
+
+qd6x32q4k_mblock_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ qxRowBytes+8(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	MOVQ dxPairPtr+16(FP), R11
+	MOVQ dxRowBytes+24(FP), R12
+	LEAQ (R11)(R12*2), R13
+	ADDQ R12, R13
+
+	MOVQ strip0Ptr+32(FP), SI
+	MOVQ strip1Ptr+40(FP), DI
+	MOVQ numSuperBlocks+72(FP), CX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+	VXORPS Z2, Z2, Z2
+	VXORPS Z3, Z3, Z3
+	VXORPS Z4, Z4, Z4
+	VXORPS Z5, Z5, Z5
+	VXORPS Z6, Z6, Z6
+	VXORPS Z7, Z7, Z7
+	VXORPS Z8, Z8, Z8
+	VXORPS Z9, Z9, Z9
+	VXORPS Z10, Z10, Z10
+	VXORPS Z11, Z11, Z11
+
+	TESTQ CX, CX
+	JLE qd6x32q4k_epilogue
+
+	PCALIGN $32
+qd6x32q4k_super_loop:
+	MOVQ SI, BX
+	MOVQ DI, DX
+	ADDQ $256, SI
+	ADDQ $256, DI
+
+	Q4K_SUBBLOCK_LO_6x32(0)
+	Q4K_SUBBLOCK_LO_6x32(1)
+	Q4K_SUBBLOCK_LO_6x32(2)
+	Q4K_SUBBLOCK_LO_6x32(3)
+	Q4K_SUBBLOCK_HI_6x32(0)
+	Q4K_SUBBLOCK_HI_6x32(1)
+	Q4K_SUBBLOCK_HI_6x32(2)
+	Q4K_SUBBLOCK_HI_6x32(3)
+
+	DECQ CX
+	JNZ qd6x32q4k_super_loop
+
+qd6x32q4k_epilogue:
+	MOVQ biasPtr+48(FP), BX
+	MOVQ outPtr+56(FP), R8
+	MOVQ outRowBytes+64(FP), R9
+	LEAQ (R8)(R9*2), R10
+	ADDQ R9, R10
+
+	TESTQ BX, BX
+	JZ qd6x32q4k_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+	VADDPS Z24, Z2, Z2
+	VADDPS Z25, Z3, Z3
+	VADDPS Z24, Z4, Z4
+	VADDPS Z25, Z5, Z5
+	VADDPS Z24, Z6, Z6
+	VADDPS Z25, Z7, Z7
+	VADDPS Z24, Z8, Z8
+	VADDPS Z25, Z9, Z9
+	VADDPS Z24, Z10, Z10
+	VADDPS Z25, Z11, Z11
+
+qd6x32q4k_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VMOVUPS Z2, 0(R8)(R9*1)
+	VMOVUPS Z3, 64(R8)(R9*1)
+	VMOVUPS Z4, 0(R8)(R9*2)
+	VMOVUPS Z5, 64(R8)(R9*2)
+	VMOVUPS Z6, 0(R10)
+	VMOVUPS Z7, 64(R10)
+	VMOVUPS Z8, 0(R10)(R9*1)
+	VMOVUPS Z9, 64(R10)(R9*1)
+	VMOVUPS Z10, 0(R10)(R9*2)
+	VMOVUPS Z11, 64(R10)(R9*2)
+
+	DECQ R15
+	JZ qd6x32q4k_done
+
+	LEAQ (R10)(R9*2), R8
+	ADDQ R9, R8
+	MOVQ R8, outPtr+56(FP)
+
+	MOVQ qxRowBytes+8(FP), AX
+	LEAQ (AX)(AX*2), AX
+	ADDQ AX, AX
+	ADDQ AX, qxPtr+0(FP)
+
+	LEAQ (R12)(R12*2), AX
+	ADDQ AX, AX
+	ADDQ AX, dxPairPtr+16(FP)
+	JMP qd6x32q4k_mblock_loop
+
+qd6x32q4k_done:
+	VZEROUPPER
+	RET
+
+// One 32-K sub-block for 1x32 Q4_K with pure int32 sc*dot accumulation into (Z4, Z5)
+// and float32 m*dxSum accumulation into (Z6, Z7).
+#define Q4K_SUBBLOCK_1x32(LANE, SC0_Z, SC1_Z, M0_Z, M1_Z, DXSUM_OFF) \
+	VPXORD Z12, Z12, Z12; \
+	VPXORD Z13, Z13, Z13; \
+	VPXORD Z14, Z14, Z14; \
+	VPXORD Z15, Z15, Z15; \
+	QUAD_PAIR_STEP_1x32_U4(0, 0); \
+	QUAD_PAIR_STEP_1x32_U4(64, 8); \
+	QUAD_PAIR_STEP_1x32_U4(128, 16); \
+	QUAD_PAIR_STEP_1x32_U4(192, 24); \
+	ADDQ $256, SI; \
+	ADDQ $256, DI; \
+	ADDQ $32, R8; \
+	VPADDD Z14, Z12, Z12; \
+	VPADDD Z15, Z13, Z13; \
+	VEXTRACTI32X4 $LANE, SC0_Z, X24; \
+	VEXTRACTI32X4 $LANE, SC1_Z, X25; \
+	VPMOVZXBD X24, Z24; \
+	VPMOVZXBD X25, Z25; \
+	VPMULLD Z24, Z12, Z12; \
+	VPMULLD Z25, Z13, Z13; \
+	VPADDD Z12, Z4, Z4; \
+	VPADDD Z13, Z5, Z5; \
+	VEXTRACTI32X4 $LANE, M0_Z, X26; \
+	VEXTRACTI32X4 $LANE, M1_Z, X27; \
+	VPMOVZXBD X26, Z26; \
+	VPMOVZXBD X27, Z27; \
+	VCVTDQ2PS Z26, Z26; \
+	VCVTDQ2PS Z27, Z27; \
+	VBROADCASTSS DXSUM_OFF(R11), Z28; \
+	VFMADD231PS Z26, Z28, Z6; \
+	VFMADD231PS Z27, Z28, Z7
+
+// ============================================================================
+// func quantizedPanelKernel1x32Q4KAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     strip0Ptr unsafe.Pointer, // +16(FP)
+//     strip1Ptr unsafe.Pointer, // +24(FP)
+//     biasPtr unsafe.Pointer,   // +32(FP)
+//     outPtr unsafe.Pointer,    // +40(FP)
+//     numSuperBlocks int,       // +48(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x32Q4KAVX512VNNIAsm(SB), NOSPLIT, $0-56
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ strip0Ptr+16(FP), SI
+	MOVQ strip1Ptr+24(FP), DI
+	MOVQ numSuperBlocks+48(FP), CX
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+
+	TESTQ CX, CX
+	JLE qd1x32q4k_epilogue
+
+	VPBROADCASTD ·qdAVX512Mask0F(SB), Z31
+	VPBROADCASTD ·qdAVX512Mask3F(SB), Z30
+	VPBROADCASTD ·qdAVX512Mask30(SB), Z23
+
+	PCALIGN $32
+qd1x32q4k_super_loop:
+	// Unpack all 8 6-bit scales and 8 6-bit mins for strip0 -> (Z16,Z20,Z18,Z22)
+	// and strip1 -> (Z17,Z21,Z19,Z11) once per 256-K super-block.
+	VMOVDQU32 64(SI), Z8
+	VMOVDQU32 128(SI), Z9
+	VMOVDQU32 192(SI), Z10
+	VPANDD Z30, Z8, Z16
+	VPANDD Z30, Z9, Z18
+	VPSRLD $2, Z8, Z8
+	VPANDD Z23, Z8, Z8
+	VPANDD Z31, Z10, Z20
+	VPORD Z8, Z20, Z20
+	VPSRLD $2, Z9, Z9
+	VPANDD Z23, Z9, Z9
+	VPSRLD $4, Z10, Z22
+	VPANDD Z31, Z22, Z22
+	VPORD Z9, Z22, Z22
+
+	VMOVDQU32 64(DI), Z8
+	VMOVDQU32 128(DI), Z9
+	VMOVDQU32 192(DI), Z10
+	VPANDD Z30, Z8, Z17
+	VPANDD Z30, Z9, Z19
+	VPSRLD $2, Z8, Z8
+	VPANDD Z23, Z8, Z8
+	VPANDD Z31, Z10, Z21
+	VPORD Z8, Z21, Z21
+	VPSRLD $2, Z9, Z9
+	VPANDD Z23, Z9, Z9
+	VPSRLD $4, Z10, Z11
+	VPANDD Z31, Z11, Z11
+	VPORD Z9, Z11, Z11
+
+	ADDQ $256, SI
+	ADDQ $256, DI
+
+	VPXORD Z4, Z4, Z4
+	VPXORD Z5, Z5, Z5
+	VXORPS Z6, Z6, Z6
+	VXORPS Z7, Z7, Z7
+
+	Q4K_SUBBLOCK_1x32(0, Z16, Z17, Z18, Z19, 4)
+	Q4K_SUBBLOCK_1x32(1, Z16, Z17, Z18, Z19, 12)
+	Q4K_SUBBLOCK_1x32(2, Z16, Z17, Z18, Z19, 20)
+	Q4K_SUBBLOCK_1x32(3, Z16, Z17, Z18, Z19, 28)
+	Q4K_SUBBLOCK_1x32(0, Z20, Z21, Z22, Z11, 36)
+	Q4K_SUBBLOCK_1x32(1, Z20, Z21, Z22, Z11, 44)
+	Q4K_SUBBLOCK_1x32(2, Z20, Z21, Z22, Z11, 52)
+	Q4K_SUBBLOCK_1x32(3, Z20, Z21, Z22, Z11, 60)
+
+	// One FP16->FP32 conversion & FMA pair per 256-K super-block:
+	// acc += (dx * d) * float32(sumScDot) - dmin * sumM.
+	VCVTDQ2PS Z4, Z4
+	VCVTDQ2PS Z5, Z5
+	VCVTPH2PS -2304(SI), Z24
+	VCVTPH2PS -2304(DI), Z25
+	VBROADCASTSS 0(R11), Z28
+	VMULPS Z28, Z24, Z24
+	VMULPS Z28, Z25, Z25
+	VFMADD231PS Z24, Z4, Z0
+	VFMADD231PS Z25, Z5, Z1
+	VCVTPH2PS -2272(SI), Z26
+	VCVTPH2PS -2272(DI), Z27
+	VFNMADD231PS Z26, Z6, Z0
+	VFNMADD231PS Z27, Z7, Z1
+
+	ADDQ $64, R11
+	DECQ CX
+	JNZ qd1x32q4k_super_loop
+
+qd1x32q4k_epilogue:
+	MOVQ biasPtr+32(FP), BX
+	MOVQ outPtr+40(FP), R8
+
+	TESTQ BX, BX
+	JZ qd1x32q4k_store
+
+	VMOVUPS 0(BX), Z24
+	VMOVUPS 64(BX), Z25
+	VADDPS Z24, Z0, Z0
+	VADDPS Z25, Z1, Z1
+
+qd1x32q4k_store:
+	VMOVUPS Z0, 0(R8)
+	VMOVUPS Z1, 64(R8)
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// Multi-strip contiguous 1x16 decode kernels with PREFETCHNTA (+512 B):
+//
+// For M == 1 (autoregressive decode), each worker streams a single contiguous
+// memory region across numStrips consecutive 16-column strips with zero
+// strip-boundary jumps, monotonic forward header/weight loads, one VZEROUPPER
+// per worker chunk, and PREFETCHNTA to bypass L3 victim-cache pollution.
+// ============================================================================
+
+#define QUAD_PAIR_STEP_1x16_U4_NTA(WOFF, XOFF) \
+	PREFETCHNTA (WOFF+512)(SI); \
+	VMOVDQU32 WOFF(SI), Z24; \
+	VPANDD Z31, Z24, Z26; \
+	VPSRLD $4, Z24, Z28; \
+	VPANDD Z31, Z28, Z28; \
+	VPBROADCASTD XOFF(R8), Z2; \
+	VPBROADCASTD (XOFF+4)(R8), Z3; \
+	VPDPBUSD Z2, Z26, Z12; \
+	VPDPBUSD Z3, Z28, Z14
+
+#define QUAD_STEP_1x16_NTA(WOFF, XOFF, ACC) \
+	PREFETCHNTA (WOFF+512)(SI); \
+	VMOVDQU32 WOFF(SI), Z24; \
+	VPBROADCASTD XOFF(R8), Z26; \
+	VPDPBUSD Z26, Z24, ACC
+
+#define SCALE_ROW_16(ACCI, ACCF, DX0, DX1) \
+	VBROADCASTSS DX0, Z28; \
+	VBROADCASTSS DX1, Z29; \
+	VMULPS Z28, ACCI, ACCI; \
+	VFMADD231PS Z24, ACCI, ACCF; \
+	VFMADD231PS Z26, Z29, ACCF
+
+#define Q4K_SUBBLOCK_1x16_NTA(LANE, SC_Z, M_Z, DXSUM_OFF) \
+	VPXORD Z12, Z12, Z12; \
+	VPXORD Z14, Z14, Z14; \
+	QUAD_PAIR_STEP_1x16_U4_NTA(0, 0); \
+	QUAD_PAIR_STEP_1x16_U4_NTA(64, 8); \
+	QUAD_PAIR_STEP_1x16_U4_NTA(128, 16); \
+	QUAD_PAIR_STEP_1x16_U4_NTA(192, 24); \
+	ADDQ $256, SI; \
+	ADDQ $32, R8; \
+	VPADDD Z14, Z12, Z12; \
+	VEXTRACTI32X4 $LANE, SC_Z, X24; \
+	VPMOVZXBD X24, Z24; \
+	VPMULLD Z24, Z12, Z12; \
+	VPADDD Z12, Z4, Z4; \
+	VEXTRACTI32X4 $LANE, M_Z, X26; \
+	VPMOVZXBD X26, Z26; \
+	VCVTDQ2PS Z26, Z26; \
+	VBROADCASTSS DXSUM_OFF(R11), Z28; \
+	VFMADD231PS Z26, Z28, Z6
+
+// ============================================================================
+// func quantizedPanelKernel1x16Q4KContigAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     stripPtr unsafe.Pointer,  // +16(FP)
+//     biasPtr unsafe.Pointer,   // +24(FP)
+//     outPtr unsafe.Pointer,    // +32(FP)
+//     numSuperBlocks int,       // +40(FP)
+//     numStrips int,            // +48(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x16Q4KContigAVX512VNNIAsm(SB), NOSPLIT, $0-56
+	MOVQ stripPtr+16(FP), SI
+	MOVQ biasPtr+24(FP), BX
+	MOVQ outPtr+32(FP), DI
+	MOVQ numSuperBlocks+40(FP), DX
+	MOVQ numStrips+48(FP), R9
+
+	TESTQ R9, R9
+	JLE qd1x16q4kc_done
+
+	VPBROADCASTD ·qdAVX512Mask0F(SB), Z31
+	VPBROADCASTD ·qdAVX512Mask3F(SB), Z30
+	VPBROADCASTD ·qdAVX512Mask30(SB), Z23
+
+	PCALIGN $32
+qd1x16q4kc_strip_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ DX, CX
+	VXORPS Z0, Z0, Z0
+
+	TESTQ CX, CX
+	JLE qd1x16q4kc_store
+
+qd1x16q4kc_super_loop:
+	PREFETCHNTA 512(SI)
+	PREFETCHNTA 576(SI)
+	PREFETCHNTA 640(SI)
+	PREFETCHNTA 704(SI)
+	// Strictly monotonic forward loads: FP16 d[16], dmin[16], then 12-byte packed 6-bit scales/mins.
+	VCVTPH2PS 0(SI), Z17
+	VCVTPH2PS 32(SI), Z19
+	VMOVDQU32 64(SI), Z8
+	VMOVDQU32 128(SI), Z9
+	VMOVDQU32 192(SI), Z10
+	VPANDD Z30, Z8, Z16
+	VPANDD Z30, Z9, Z18
+	VPSRLD $2, Z8, Z8
+	VPANDD Z23, Z8, Z8
+	VPANDD Z31, Z10, Z20
+	VPORD Z8, Z20, Z20
+	VPSRLD $2, Z9, Z9
+	VPANDD Z23, Z9, Z9
+	VPSRLD $4, Z10, Z22
+	VPANDD Z31, Z22, Z22
+	VPORD Z9, Z22, Z22
+
+	ADDQ $256, SI
+	VPXORD Z4, Z4, Z4
+	VXORPS Z6, Z6, Z6
+
+	Q4K_SUBBLOCK_1x16_NTA(0, Z16, Z18, 4)
+	Q4K_SUBBLOCK_1x16_NTA(1, Z16, Z18, 12)
+	Q4K_SUBBLOCK_1x16_NTA(2, Z16, Z18, 20)
+	Q4K_SUBBLOCK_1x16_NTA(3, Z16, Z18, 28)
+	Q4K_SUBBLOCK_1x16_NTA(0, Z20, Z22, 36)
+	Q4K_SUBBLOCK_1x16_NTA(1, Z20, Z22, 44)
+	Q4K_SUBBLOCK_1x16_NTA(2, Z20, Z22, 52)
+	Q4K_SUBBLOCK_1x16_NTA(3, Z20, Z22, 60)
+
+	VCVTDQ2PS Z4, Z4
+	VBROADCASTSS 0(R11), Z28
+	VMULPS Z28, Z17, Z17
+	VFMADD231PS Z17, Z4, Z0
+	VFNMADD231PS Z19, Z6, Z0
+
+	ADDQ $64, R11
+	DECQ CX
+	JNZ qd1x16q4kc_super_loop
+
+qd1x16q4kc_store:
+	TESTQ BX, BX
+	JZ qd1x16q4kc_nobias
+	VADDPS 0(BX), Z0, Z0
+	ADDQ $64, BX
+qd1x16q4kc_nobias:
+	VMOVUPS Z0, 0(DI)
+	ADDQ $64, DI
+	DECQ R9
+	JNZ qd1x16q4kc_strip_loop
+
+qd1x16q4kc_done:
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel1x16Uint8F16SymContigAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     stripPtr unsafe.Pointer,  // +16(FP)
+//     biasPtr unsafe.Pointer,   // +24(FP)
+//     outPtr unsafe.Pointer,    // +32(FP)
+//     numPairs int,             // +40(FP)
+//     quadsPerSubBlk int,       // +48(FP)
+//     numStrips int,            // +56(FP)
+//     symOffset float32,        // +64(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x16Uint8F16SymContigAVX512VNNIAsm(SB), NOSPLIT, $0-68
+	MOVQ stripPtr+16(FP), SI
+	MOVQ biasPtr+24(FP), R12
+	MOVQ outPtr+32(FP), DI
+	MOVQ numPairs+40(FP), R10
+	MOVQ quadsPerSubBlk+48(FP), DX
+	MOVQ numStrips+56(FP), R9
+
+	TESTQ R9, R9
+	JLE qd1x16symc_done
+
+	VBROADCASTSS symOffset+64(FP), Z31
+	MOVQ DX, BX
+	SHLQ $6, BX                   // BX = quads * 64 (for generic loop)
+
+	PCALIGN $32
+qd1x16symc_strip_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ R10, CX
+	VXORPS Z0, Z0, Z0
+
+	TESTQ CX, CX
+	JLE qd1x16symc_store
+
+	CMPQ DX, $8
+	JEQ qd1x16symc_pair8_loop
+	CMPQ DX, $4
+	JEQ qd1x16symc_pair4_loop
+
+qd1x16symc_gen_loop:
+	VPXORD Z12, Z12, Z12
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd1x16symc_gen_scale0
+qd1x16symc_gen_q0:
+	QUAD_STEP_1x16_NTA(0, 0, Z12)
+	ADDQ $64, SI
+	ADDQ $4, R8
+	DECQ AX
+	JNZ qd1x16symc_gen_q0
+qd1x16symc_gen_scale0:
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 0(SI)(BX*1), Z24
+	VMULPS Z31, Z24, Z26
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+
+	VPXORD Z12, Z12, Z12
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd1x16symc_gen_scale1
+qd1x16symc_gen_q1:
+	QUAD_STEP_1x16_NTA(0, 0, Z12)
+	ADDQ $64, SI
+	ADDQ $4, R8
+	DECQ AX
+	JNZ qd1x16symc_gen_q1
+qd1x16symc_gen_scale1:
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 32(SI), Z24
+	VMULPS Z31, Z24, Z26
+	ADDQ $64, SI
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x16symc_gen_loop
+	JMP qd1x16symc_store
+
+	PCALIGN $32
+qd1x16symc_pair8_loop:
+	PREFETCHNTA 1024(SI)
+	VPXORD Z12, Z12, Z12
+	VPXORD Z14, Z14, Z14
+	QUAD_STEP_1x16_NTA(0, 0, Z12)
+	QUAD_STEP_1x16_NTA(64, 4, Z14)
+	QUAD_STEP_1x16_NTA(128, 8, Z12)
+	QUAD_STEP_1x16_NTA(192, 12, Z14)
+	QUAD_STEP_1x16_NTA(256, 16, Z12)
+	QUAD_STEP_1x16_NTA(320, 20, Z14)
+	QUAD_STEP_1x16_NTA(384, 24, Z12)
+	QUAD_STEP_1x16_NTA(448, 28, Z14)
+	ADDQ $32, R8
+	VPADDD Z14, Z12, Z12
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 1024(SI), Z24
+	VMULPS Z31, Z24, Z26
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+
+	VPXORD Z12, Z12, Z12
+	VPXORD Z14, Z14, Z14
+	QUAD_STEP_1x16_NTA(512, 0, Z12)
+	QUAD_STEP_1x16_NTA(576, 4, Z14)
+	QUAD_STEP_1x16_NTA(640, 8, Z12)
+	QUAD_STEP_1x16_NTA(704, 12, Z14)
+	QUAD_STEP_1x16_NTA(768, 16, Z12)
+	QUAD_STEP_1x16_NTA(832, 20, Z14)
+	QUAD_STEP_1x16_NTA(896, 24, Z12)
+	QUAD_STEP_1x16_NTA(960, 28, Z14)
+	ADDQ $32, R8
+	VPADDD Z14, Z12, Z12
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 1056(SI), Z24
+	VMULPS Z31, Z24, Z26
+	ADDQ $1088, SI
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x16symc_pair8_loop
+	JMP qd1x16symc_store
+
+	PCALIGN $32
+qd1x16symc_pair4_loop:
+	PREFETCHNTA 512(SI)
+	VPXORD Z12, Z12, Z12
+	VPXORD Z14, Z14, Z14
+	QUAD_STEP_1x16_NTA(0, 0, Z12)
+	QUAD_STEP_1x16_NTA(64, 4, Z14)
+	QUAD_STEP_1x16_NTA(128, 8, Z12)
+	QUAD_STEP_1x16_NTA(192, 12, Z14)
+	ADDQ $16, R8
+	VPADDD Z14, Z12, Z12
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 512(SI), Z24
+	VMULPS Z31, Z24, Z26
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+
+	VPXORD Z12, Z12, Z12
+	VPXORD Z14, Z14, Z14
+	QUAD_STEP_1x16_NTA(256, 0, Z12)
+	QUAD_STEP_1x16_NTA(320, 4, Z14)
+	QUAD_STEP_1x16_NTA(384, 8, Z12)
+	QUAD_STEP_1x16_NTA(448, 12, Z14)
+	ADDQ $16, R8
+	VPADDD Z14, Z12, Z12
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 544(SI), Z24
+	VMULPS Z31, Z24, Z26
+	ADDQ $576, SI
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x16symc_pair4_loop
+
+qd1x16symc_store:
+	TESTQ R12, R12
+	JZ qd1x16symc_nobias
+	VADDPS 0(R12), Z0, Z0
+	ADDQ $64, R12
+qd1x16symc_nobias:
+	VMOVUPS Z0, 0(DI)
+	ADDQ $64, DI
+	DECQ R9
+	JNZ qd1x16symc_strip_loop
+
+qd1x16symc_done:
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel1x16Uint4F16ContigAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     stripPtr unsafe.Pointer,  // +16(FP)
+//     biasPtr unsafe.Pointer,   // +24(FP)
+//     outPtr unsafe.Pointer,    // +32(FP)
+//     numSubBlocks int,         // +40(FP)
+//     quadsPerSubBlk int,       // +48(FP)
+//     numStrips int,            // +56(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x16Uint4F16ContigAVX512VNNIAsm(SB), NOSPLIT, $0-64
+	MOVQ stripPtr+16(FP), SI
+	MOVQ biasPtr+24(FP), R12
+	MOVQ outPtr+32(FP), DI
+	MOVQ numSubBlocks+40(FP), R10
+	MOVQ quadsPerSubBlk+48(FP), DX
+	MOVQ numStrips+56(FP), R9
+
+	TESTQ R9, R9
+	JLE qd1x16u4c_done
+
+	VPBROADCASTD ·qdAVX512Mask0F(SB), Z31
+
+	PCALIGN $32
+qd1x16u4c_strip_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ R10, CX
+	VXORPS Z0, Z0, Z0
+
+	TESTQ CX, CX
+	JLE qd1x16u4c_store
+
+qd1x16u4c_subblock_loop:
+	VPXORD Z12, Z12, Z12
+	VPXORD Z14, Z14, Z14
+
+	CMPQ DX, $8
+	JEQ qd1x16u4c_quads8
+	CMPQ DX, $4
+	JEQ qd1x16u4c_quads4
+
+	MOVQ DX, AX
+	SHRQ $1, AX
+	TESTQ AX, AX
+	JLE qd1x16u4c_scale
+qd1x16u4c_quad_loop:
+	QUAD_PAIR_STEP_1x16_U4_NTA(0, 0)
+	ADDQ $64, SI
+	ADDQ $8, R8
+	DECQ AX
+	JNZ qd1x16u4c_quad_loop
+	JMP qd1x16u4c_scale
+
+qd1x16u4c_quads8:
+	QUAD_PAIR_STEP_1x16_U4_NTA(0, 0)
+	QUAD_PAIR_STEP_1x16_U4_NTA(64, 8)
+	QUAD_PAIR_STEP_1x16_U4_NTA(128, 16)
+	QUAD_PAIR_STEP_1x16_U4_NTA(192, 24)
+	ADDQ $256, SI
+	ADDQ $32, R8
+	JMP qd1x16u4c_scale
+
+qd1x16u4c_quads4:
+	QUAD_PAIR_STEP_1x16_U4_NTA(0, 0)
+	QUAD_PAIR_STEP_1x16_U4_NTA(64, 8)
+	ADDQ $128, SI
+	ADDQ $16, R8
+
+qd1x16u4c_scale:
+	PREFETCHNTA 512(SI)
+	VPADDD Z14, Z12, Z12
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 0(SI), Z24
+	VCVTPH2PS 32(SI), Z26
+	ADDQ $64, SI
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x16u4c_subblock_loop
+
+qd1x16u4c_store:
+	TESTQ R12, R12
+	JZ qd1x16u4c_nobias
+	VADDPS 0(R12), Z0, Z0
+	ADDQ $64, R12
+qd1x16u4c_nobias:
+	VMOVUPS Z0, 0(DI)
+	ADDQ $64, DI
+	DECQ R9
+	JNZ qd1x16u4c_strip_loop
+
+qd1x16u4c_done:
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// func quantizedPanelKernel1x16Uint8F16ContigAVX512VNNIAsm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     stripPtr unsafe.Pointer,  // +16(FP)
+//     biasPtr unsafe.Pointer,   // +24(FP)
+//     outPtr unsafe.Pointer,    // +32(FP)
+//     numSubBlocks int,         // +40(FP)
+//     quadsPerSubBlk int,       // +48(FP)
+//     numStrips int,            // +56(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x16Uint8F16ContigAVX512VNNIAsm(SB), NOSPLIT, $0-64
+	MOVQ stripPtr+16(FP), SI
+	MOVQ biasPtr+24(FP), R12
+	MOVQ outPtr+32(FP), DI
+	MOVQ numSubBlocks+40(FP), R10
+	MOVQ quadsPerSubBlk+48(FP), DX
+	MOVQ numStrips+56(FP), R9
+
+	TESTQ R9, R9
+	JLE qd1x16u8c_done
+
+	PCALIGN $32
+qd1x16u8c_strip_loop:
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ R10, CX
+	VXORPS Z0, Z0, Z0
+
+	TESTQ CX, CX
+	JLE qd1x16u8c_store
+
+qd1x16u8c_subblock_loop:
+	VPXORD Z12, Z12, Z12
+	VPXORD Z14, Z14, Z14
+
+	CMPQ DX, $8
+	JEQ qd1x16u8c_quads8
+	CMPQ DX, $4
+	JEQ qd1x16u8c_quads4
+
+	MOVQ DX, AX
+	TESTQ AX, AX
+	JLE qd1x16u8c_scale
+qd1x16u8c_quad_loop:
+	QUAD_STEP_1x16_NTA(0, 0, Z12)
+	ADDQ $64, SI
+	ADDQ $4, R8
+	DECQ AX
+	JNZ qd1x16u8c_quad_loop
+	JMP qd1x16u8c_scale
+
+qd1x16u8c_quads8:
+	QUAD_STEP_1x16_NTA(0, 0, Z12)
+	QUAD_STEP_1x16_NTA(64, 4, Z14)
+	QUAD_STEP_1x16_NTA(128, 8, Z12)
+	QUAD_STEP_1x16_NTA(192, 12, Z14)
+	QUAD_STEP_1x16_NTA(256, 16, Z12)
+	QUAD_STEP_1x16_NTA(320, 20, Z14)
+	QUAD_STEP_1x16_NTA(384, 24, Z12)
+	QUAD_STEP_1x16_NTA(448, 28, Z14)
+	ADDQ $512, SI
+	ADDQ $32, R8
+	JMP qd1x16u8c_scale
+
+qd1x16u8c_quads4:
+	QUAD_STEP_1x16_NTA(0, 0, Z12)
+	QUAD_STEP_1x16_NTA(64, 4, Z14)
+	QUAD_STEP_1x16_NTA(128, 8, Z12)
+	QUAD_STEP_1x16_NTA(192, 12, Z14)
+	ADDQ $256, SI
+	ADDQ $16, R8
+
+qd1x16u8c_scale:
+	PREFETCHNTA 512(SI)
+	VPADDD Z14, Z12, Z12
+	VCVTDQ2PS Z12, Z12
+	VCVTPH2PS 0(SI), Z24
+	VCVTPH2PS 32(SI), Z26
+	ADDQ $64, SI
+	SCALE_ROW_16(Z12, Z0, 0(R11), 4(R11))
+	ADDQ $8, R11
+	DECQ CX
+	JNZ qd1x16u8c_subblock_loop
+
+qd1x16u8c_store:
+	TESTQ R12, R12
+	JZ qd1x16u8c_nobias
+	VADDPS 0(R12), Z0, Z0
+	ADDQ $64, R12
+qd1x16u8c_nobias:
+	VMOVUPS Z0, 0(DI)
+	ADDQ $64, DI
+	DECQ R9
+	JNZ qd1x16u8c_strip_loop
+
+qd1x16u8c_done:
 	VZEROUPPER
 	RET

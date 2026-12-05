@@ -3,6 +3,7 @@
 package shapeinference
 
 import (
+	"math"
 	"testing"
 
 	"github.com/gomlx/compute"
@@ -24,6 +25,7 @@ func TestFusedActivation(t *testing.T) {
 			compute.ActivationTanh,
 			compute.ActivationGelu,
 			compute.ActivationGeluApproximate,
+			compute.ActivationSoftplus,
 		}
 		for _, act := range acts {
 			cfg := compute.ActivationConfig{Type: act}
@@ -88,6 +90,24 @@ func TestFusedActivation(t *testing.T) {
 			t.Fatalf("expected error when SwiGLU last dim is dynamic, got nil")
 		}
 	})
+
+	t.Run("SoftplusBetaValidation", func(t *testing.T) {
+		x := S(F32, 2, 3)
+		for _, validBeta := range []float64{0, 0.5, 1.0, 2.5} {
+			out, err := FusedActivation(x, compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: validBeta})
+			if err != nil {
+				t.Fatalf("unexpected error for beta=%v: %+v", validBeta, err)
+			}
+			if !out.Equal(x) {
+				t.Fatalf("expected %s, got %s", x, out)
+			}
+		}
+		for _, badBeta := range []float64{-0.1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+			if _, err := FusedActivation(x, compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: badBeta}); err == nil {
+				t.Fatalf("expected error for invalid Softplus beta=%v, got nil", badBeta)
+			}
+		}
+	})
 }
 
 func TestFusedActivationVJP(t *testing.T) {
@@ -121,21 +141,31 @@ func TestFusedActivationVJP(t *testing.T) {
 
 	t.Run("RequiresInputRequiresX", func(t *testing.T) {
 		y := S(F32, 2, 4)
-		dOutput := S(F32, 2, 4)
-		cfg := compute.ActivationConfig{Type: compute.ActivationGelu}
-
-		_, err := FusedActivationVJP(y, shapes.Invalid(), dOutput, cfg)
-		if err == nil {
-			t.Fatalf("expected error when x is missing for Gelu, got nil")
-		}
-
 		x := S(F32, 2, 4)
-		out, err := FusedActivationVJP(y, x, dOutput, cfg)
-		if err != nil {
-			t.Fatalf("unexpected error: %+v", err)
+		dOutput := S(F32, 2, 4)
+		for _, act := range []compute.ActivationType{compute.ActivationGelu, compute.ActivationSilu, compute.ActivationSoftplus} {
+			cfg := compute.ActivationConfig{Type: act}
+
+			_, err := FusedActivationVJP(y, shapes.Invalid(), dOutput, cfg)
+			if err == nil {
+				t.Fatalf("expected error when x is missing for %s, got nil", act)
+			}
+
+			out, err := FusedActivationVJP(y, x, dOutput, cfg)
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %+v", act, err)
+			}
+			if !out.Equal(x) {
+				t.Fatalf("expected %s, got %s", x, out)
+			}
 		}
-		if !out.Equal(x) {
-			t.Fatalf("expected %s, got %s", x, out)
+
+		// Softplus VJP rejects invalid beta.
+		if _, err := FusedActivationVJP(y, x, dOutput, compute.ActivationConfig{
+			Type: compute.ActivationSoftplus,
+			Beta: -1.0,
+		}); err == nil {
+			t.Fatalf("expected error for negative Softplus beta in VJP, got nil")
 		}
 	})
 

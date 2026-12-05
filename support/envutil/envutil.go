@@ -31,6 +31,8 @@ const (
 	GoBackendDotMatmul     = "GOMLX_GO_DOT_MATMUL"
 	GoBackendConstantArena = "GOMLX_GO_CONSTANT_ARENA"
 	GoBackendSpinPool      = "GOMLX_GO_SPIN_POOL"
+	GoBackendNoProbe       = "GOMLX_GO_NO_PROBE"
+	GoBackendDRAMWorkers   = "GOMLX_GO_DRAM_WORKERS"
 	GoBackendAVX512_ASM  = "GOMLX_GO_AVX512_ASM"
 	GoBackendAVX512_KC   = "GOMLX_GO_AVX512_KC"
 	GoBackendAVX512_MC   = "GOMLX_GO_AVX512_MC"

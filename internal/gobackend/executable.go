@@ -57,11 +57,25 @@ type FunctionExecutable struct {
 	skipIfFoldedFrontier []int32
 	foldedConstants      []atomic.Pointer[Buffer]
 
+	// Precomputed parallel execution plan (populated by initParallelPlan after InitSchedule).
+	// Constants, parameters, and captured values are pre-resolved before parallel dispatch so
+	// they never traverse readyQueue, touch remainingDeps atomics, or wake branch executors.
+	parallelConstantNodes   []int
+	parallelActiveNodes     []int
+	parallelActiveDepCounts []int32
+	parallelInitialReady    []int
+	parallelExpected        int32
+
 	// ExecutionBuffersPool allows reuse of execution buffers.
 	ExecutionBuffersPool sync.Pool
 
 	// profileRuns counts top-level executions of this FunctionExecutable when GOMLX_OP_PROFILE is enabled.
 	profileRuns atomic.Int64
+
+	// hasLargeStreamingOp is true if any live node in this function streams >= DefaultDRAMProbeMinOpBytes
+	// of weights (FusedQuantizedDense / FusedDense), so top-level Execute warms the cached DRAM probe
+	// once in a quiet state before launching parallel graph/worker execution.
+	hasLargeStreamingOp bool
 }
 
 // newFunctionExecutable creates a FunctionExecutable for the given function.
@@ -111,6 +125,19 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		fe.countNodeUsesAndDependents(output)
 	}
 
+	for nodeIdx := range numNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		node := f.Nodes[nodeIdx]
+		if (node.OpType == compute.OpTypeFusedQuantizedDense || node.OpType == compute.OpTypeFusedDense) &&
+			len(node.Inputs) >= 2 && !node.Inputs[1].Shape.IsDynamic() &&
+			node.Inputs[1].Shape.ByteSize() >= DefaultDRAMProbeMinOpBytes {
+			fe.hasLargeStreamingOp = true
+			break
+		}
+	}
+
 	// Fuse single-consumer FusedDense(ActivationNone) + FusedActivation(cfg) pairs
 	// into a single FusedDense(cfg) with a zero-cost pass-through FusedActivation(None).
 	fe.fuseSingleConsumerDenseActivations()
@@ -127,11 +154,13 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		}
 	}
 
-	// Fuse sibling FusedDense projections sharing the same activation input x
-	// (e.g., gate_proj + up_proj, or q_proj + k_proj + v_proj) into a single
-	// multi-output OpTypeFusedDense node so LHS is read/packed once and M=1
-	// decode runs all siblings in a single SaturateUpTo parallel wave.
-	if fe.fuseSiblingFusedDenseNodes() {
+	// Fuse sibling FusedDense / FusedQuantizedDense projections sharing the same activation
+	// input x (e.g., gate_proj + up_proj, or q_proj + k_proj + v_proj) into a single
+	// multi-output node so LHS is read/packed/quantized once and M<=6 decode runs all
+	// siblings in a single parallel wave with one barrier instead of N.
+	fusedDense := fe.fuseSiblingFusedDenseNodes()
+	fusedQDense := fe.fuseSiblingFusedQuantizedDenseNodes()
+	if fusedDense || fusedQDense {
 		if err := f.DAGSort(); err != nil {
 			return nil, errors.WithMessage(err, "DAG sorting after sibling FusedDense fusion failed")
 		}
@@ -169,16 +198,18 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 	fe.ExecutionBuffersPool = sync.Pool{
 		New: func() any {
 			return &funcExecBuffers{
-				results:       make([]*Buffer, numNodesToProcess),
-				numUsed:       make([]atomic.Int32, numNodesToProcess),
-				owned:         make([]bool, numNodesToProcess),
-				remainingDeps: make([]atomic.Int32, numNodesToProcess),
-				readyQueue:    make(chan int, numNodesToProcess+10),
+				results:        make([]*Buffer, numNodesToProcess),
+				numUsed:        make([]atomic.Int32, numNodesToProcess),
+				owned:          make([]bool, numNodesToProcess),
+				remainingDeps:  make([]atomic.Int32, numNodesToProcess),
+				opInputBuffers: make([]*Buffer, fe.MaxInputs),
+				opInputsOwned:  make([]bool, fe.MaxInputs),
 			}
 		},
 	}
 
 	fe.InitSchedule()
+	fe.initParallelPlan()
 	if fe.Function.RawParent == nil {
 		fe.setupFoldedConstants()
 	}
@@ -235,9 +266,9 @@ type FusedActivationSource interface {
 	MarkFusedIntoInput()
 }
 
-// fuseSingleConsumerDenseActivations fuses FusedDense(ActivationNone) -> FusedActivation(cfg)
-// when the FusedDense node has only a single consumer (the FusedActivation node) and is not
-// a function output (so no FusedActivationVJP or other node ever reads the pre-activation tensor).
+// fuseSingleConsumerDenseActivations fuses FusedDense(ActivationNone) -> [Reshape*] -> FusedActivation(cfg)
+// when the FusedDense node (and any intervening shape-only Reshape/DynamicReshape views) has only a single
+// consumer and is not a function output (so no FusedActivationVJP or other node ever reads the pre-activation tensor).
 func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() {
 	for nodeIdx := range fe.NumNodesToProcess {
 		if fe.NumUses[nodeIdx] == 0 {
@@ -247,20 +278,35 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() {
 		if actNode.OpType != compute.OpTypeFusedActivation || len(actNode.Inputs) != 1 {
 			continue
 		}
+		actSource, ok1 := actNode.Data.(FusedActivationSource)
+		if !ok1 {
+			continue
+		}
+		cfg := actSource.ActivationConfig()
+		consumerIdx := nodeIdx
 		denseNode := actNode.Inputs[0]
+		// Elementwise activations commute with shape-only views (Reshape / DynamicReshape).
+		for cfg.Type != compute.ActivationSwiGLU &&
+			(denseNode.OpType == compute.OpTypeReshape || denseNode.OpType == compute.OpTypeDynamicReshape) &&
+			len(denseNode.Inputs) >= 1 &&
+			fe.NumUses[denseNode.Index] == 1 &&
+			len(fe.Dependents[denseNode.Index]) == 1 &&
+			fe.Dependents[denseNode.Index][0] == consumerIdx {
+			consumerIdx = denseNode.Index
+			denseNode = denseNode.Inputs[0]
+		}
 		if denseNode.OpType != compute.OpTypeFusedDense && denseNode.OpType != compute.OpTypeFusedQuantizedDense {
 			continue
 		}
-		// Ensure actNode is the sole consumer of denseNode (and denseNode is not in fe.OutputNodes).
-		if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != nodeIdx {
+		// Ensure consumerIdx is the sole consumer of denseNode (and denseNode is not in fe.OutputNodes).
+		if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != consumerIdx {
 			continue
 		}
-		actSource, ok1 := actNode.Data.(FusedActivationSource)
 		denseTarget, ok2 := denseNode.Data.(FusedDenseActivationTarget)
-		if !ok1 || !ok2 {
+		if !ok2 {
 			continue
 		}
-		if denseTarget.TryFuseActivation(actSource.ActivationConfig()) {
+		if denseTarget.TryFuseActivation(cfg) {
 			actSource.MarkFusedIntoInput()
 		}
 	}
@@ -396,6 +442,152 @@ func (fe *FunctionExecutable) fuseSiblingFusedDenseNodes() bool {
 			leaderNode := &Node{
 				Builder:            f.RawBuilder,
 				OpType:             compute.OpTypeFusedDense,
+				Index:              len(f.Nodes),
+				Shape:              shapes.Invalid(),
+				Inputs:             leaderInputs,
+				Function:           f,
+				Data:               multiData,
+				MultiOutputsShapes: multiShapes,
+				MultiOutputsNodes:  slices.Clone(group),
+			}
+			f.Nodes = append(f.Nodes, leaderNode)
+
+			for i, sib := range group {
+				sib.Inputs = []*Node{leaderNode}
+				sib.IsNodeSelectOutput = true
+				sib.SelectOutputIdx = i
+				sib.Data = nil
+			}
+			fusedAny = true
+		}
+	}
+	return fusedAny
+}
+
+// FusedQuantizedDenseMultiSibling is implemented by nodeFusedQuantizedDense so
+// compile-time graph optimization can merge sibling GGML FusedQuantizedDense projections
+// sharing the same activation input x (e.g., gate+up, q+k+v, or qkv+z+a+b) into a single
+// multi-output OpTypeFusedQuantizedDense node.
+type FusedQuantizedDenseMultiSibling interface {
+	MultiQuantizedDenseShareKey() (key string, ok bool)
+}
+
+// BuildFusedMultiQuantizedDenseDataFn constructs the multi-output Node.Data for a fused
+// group of sibling FusedQuantizedDense nodes sharing node.Inputs[0] (x). Registered by fusedops.
+var BuildFusedMultiQuantizedDenseDataFn func(siblings []*Node, weightInputSlots, biasInputSlots []int) any
+
+// fuseSiblingFusedQuantizedDenseNodes merges groups of >= 2 live single-output
+// FusedQuantizedDense nodes sharing the same non-constant activation input xNode and
+// compatible GGML activation quantization key into a single multi-output node.
+func (fe *FunctionExecutable) fuseSiblingFusedQuantizedDenseNodes() bool {
+	if BuildFusedMultiQuantizedDenseDataFn == nil {
+		return false
+	}
+	f := fe.Function
+	fusedAny := false
+
+	origCount := fe.NumNodesToProcess
+	for srcIdx := range origCount {
+		deps := fe.Dependents[srcIdx]
+		if len(deps) < 2 {
+			continue
+		}
+		srcNode := f.Nodes[srcIdx]
+		if srcNode == nil || srcNode.IsConstant() {
+			continue
+		}
+
+		var groups map[string][]*Node
+		var groupOrder []string
+		var seenBuf [8]int
+		seen := seenBuf[:0]
+		for _, depIdx := range deps {
+			if depIdx < 0 || depIdx >= origCount || fe.NumUses[depIdx] == 0 {
+				continue
+			}
+			if slices.Contains(seen, depIdx) {
+				continue
+			}
+			seen = append(seen, depIdx)
+
+			depNode := f.Nodes[depIdx]
+			if depNode == nil ||
+				depNode.OpType != compute.OpTypeFusedQuantizedDense ||
+				depNode.IsMultiOutputs() ||
+				depNode.IsNodeSelectOutput ||
+				depNode.Function != f ||
+				len(depNode.CapturedInputs) > 0 ||
+				len(depNode.Inputs) < 2 ||
+				depNode.Inputs[0] != srcNode {
+				continue
+			}
+			selfInput := false
+			for _, in := range depNode.Inputs[1:] {
+				if in == srcNode {
+					selfInput = true
+					break
+				}
+			}
+			if selfInput {
+				continue
+			}
+
+			sib, ok := depNode.Data.(FusedQuantizedDenseMultiSibling)
+			if !ok {
+				continue
+			}
+			key, ok := sib.MultiQuantizedDenseShareKey()
+			if !ok {
+				continue
+			}
+			if groups == nil {
+				groups = make(map[string][]*Node, 2)
+			}
+			if _, exists := groups[key]; !exists {
+				groupOrder = append(groupOrder, key)
+			}
+			groups[key] = append(groups[key], depNode)
+		}
+
+		for _, key := range groupOrder {
+			group := groups[key]
+			if len(group) < 2 {
+				continue
+			}
+			slices.SortFunc(group, func(a, b *Node) int {
+				return a.Index - b.Index
+			})
+
+			group = filterCycleFreeSiblingGroup(f, group)
+			if len(group) < 2 {
+				continue
+			}
+
+			leaderInputs := make([]*Node, 0, 1+2*len(group))
+			leaderInputs = append(leaderInputs, srcNode)
+			weightSlots := make([]int, len(group))
+			biasSlots := make([]int, len(group))
+			multiShapes := make([]shapes.Shape, len(group))
+			for i, sib := range group {
+				weightSlots[i] = len(leaderInputs)
+				leaderInputs = append(leaderInputs, sib.Inputs[1])
+				if len(sib.Inputs) > 2 {
+					biasSlots[i] = len(leaderInputs)
+					leaderInputs = append(leaderInputs, sib.Inputs[2])
+				} else {
+					biasSlots[i] = -1
+				}
+				multiShapes[i] = sib.Shape
+			}
+
+			multiData := BuildFusedMultiQuantizedDenseDataFn(group, weightSlots, biasSlots)
+			if multiData == nil {
+				continue
+			}
+
+			leaderNode := &Node{
+				Builder:            f.RawBuilder,
+				OpType:             compute.OpTypeFusedQuantizedDense,
 				Index:              len(f.Nodes),
 				Shape:              shapes.Invalid(),
 				Inputs:             leaderInputs,
@@ -727,13 +919,11 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 
 	// Get execution buffers from pool and reset
 	execBuf := fe.ExecutionBuffersPool.Get().(*funcExecBuffers)
-	execBuf.readyQueue = make(chan int, fe.NumNodesToProcess+10)
 	execBuf.readyClosed = false
+	clear(execBuf.owned)
+	clear(execBuf.results)
 	for i := range fe.NumNodesToProcess {
 		execBuf.numUsed[i].Store(0)
-		execBuf.owned[i] = false
-		execBuf.results[i] = nil
-		execBuf.remainingDeps[i].Store(0)
 	}
 
 	// Set up parameters from inputs using idx directly
@@ -764,6 +954,9 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 	}
 
 	// Decide execution mode
+	if fe.hasLargeStreamingOp && len(capturedInputs) == 0 {
+		backend.WarmDRAMProbe()
+	}
 	executionMode := backend.OpsExecutionType
 	if executionMode == OpsExecutionDynamic {
 		if backend.NumLiveExecutions.Load() <= 1 {
@@ -846,13 +1039,8 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 
 // executeSequentially executes nodes one after another in topological order.
 func (fe *FunctionExecutable) executeSequentially(backend *Backend, execBuf *funcExecBuffers, spec *ShapeSpecialization) error {
-	// Pre-allocate input buffers for reuse
-	execBuf.opInputBuffers = make([]*Buffer, fe.MaxInputs)
-	execBuf.opInputsOwned = make([]bool, fe.MaxInputs)
-	defer func() {
-		execBuf.opInputBuffers = nil
-		execBuf.opInputsOwned = nil
-	}()
+	opInputBuffers := execBuf.opInputBuffers
+	opInputsOwned := execBuf.opInputsOwned
 
 	for _, nodeIdx := range fe.Schedule {
 		if execBuf.results[nodeIdx] != nil {
@@ -868,11 +1056,55 @@ func (fe *FunctionExecutable) executeSequentially(backend *Backend, execBuf *fun
 		if spec != nil {
 			node = spec.resolvedNodes[nodeIdx]
 		}
-		if err := fe.executeNode(backend, node, execBuf, spec); err != nil {
+		if err := fe.executeNode(backend, node, execBuf, spec, opInputBuffers, opInputsOwned); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func isPreResolvedLeafNode(node *Node) bool {
+	return node.OpType == compute.OpTypeConstant ||
+		node.OpType == compute.OpTypeParameter ||
+		node.OpType == compute.OpTypeCapturedValue
+}
+
+// initParallelPlan precomputes the static dependency counts and root sets for executeParallel
+// once at compile time, excluding leaf data nodes (constants, parameters, captured values) that
+// can be populated directly without traversing readyQueue or waking branch executors.
+func (fe *FunctionExecutable) initParallelPlan() {
+	for _, nodeIdx := range fe.Schedule {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		node := fe.Function.Nodes[nodeIdx]
+		if node.OpType == compute.OpTypeConstant {
+			fe.parallelConstantNodes = append(fe.parallelConstantNodes, nodeIdx)
+			continue
+		}
+		if node.OpType == compute.OpTypeParameter || node.OpType == compute.OpTypeCapturedValue {
+			continue
+		}
+		fe.parallelExpected++
+		var depCount int32
+		for _, in := range node.Inputs {
+			if !isPreResolvedLeafNode(in) {
+				depCount++
+			}
+		}
+		for _, closureCaptures := range node.CapturedInputs {
+			for _, in := range closureCaptures {
+				if !isPreResolvedLeafNode(in) {
+					depCount++
+				}
+			}
+		}
+		fe.parallelActiveNodes = append(fe.parallelActiveNodes, nodeIdx)
+		fe.parallelActiveDepCounts = append(fe.parallelActiveDepCounts, depCount)
+		if depCount == 0 {
+			fe.parallelInitialReady = append(fe.parallelInitialReady, nodeIdx)
+		}
+	}
 }
 
 // nodeCompleted records completion of nodeIdx and its sub-outputs (for multi-output ops),
@@ -906,7 +1138,8 @@ func (fe *FunctionExecutable) nodeCompleted(execBuf *funcExecBuffers, nodeIdx in
 
 	// Phase 1: Lock-free dependency tracking using atomic decrements.
 	// Collect dependent nodes whose remaining dependency count has reached zero.
-	var newReady []int
+	var newReadyBuf [8]int
+	newReady := newReadyBuf[:0]
 	if node.IsMultiOutputs() {
 		// Handle multi-output nodes: update dependents of each output.
 		for _, outputNode := range node.MultiOutputsNodes {
@@ -931,7 +1164,8 @@ func (fe *FunctionExecutable) nodeCompleted(execBuf *funcExecBuffers, nodeIdx in
 
 	// Phase 2: Dispatch ready nodes. Local continuations do not use readyQueue,
 	// so only additional ready nodes need the channel lock.
-	var queued []int
+	var queuedBuf [8]int
+	queued := queuedBuf[:0]
 	for _, depIdx := range newReady {
 		if localContinuation != nil && *localContinuation == -1 {
 			*localContinuation = depIdx
@@ -977,6 +1211,17 @@ func (fe *FunctionExecutable) nodeCompleted(execBuf *funcExecBuffers, nodeIdx in
 func (fe *FunctionExecutable) runExecutor(backend *Backend, execBuf *funcExecBuffers, spec *ShapeSpecialization,
 	completed *atomic.Int32, expected int32, stopExecutionFn func(), spawnBranchExecutorFn func(),
 	appendErrorFn func(error), isBranchWorker bool) {
+	var (
+		opInputBuffers []*Buffer
+		opInputsOwned  []bool
+	)
+	if !isBranchWorker {
+		opInputBuffers = execBuf.opInputBuffers
+		opInputsOwned = execBuf.opInputsOwned
+	} else if fe.MaxInputs > 0 {
+		opInputBuffers = make([]*Buffer, fe.MaxInputs)
+		opInputsOwned = make([]bool, fe.MaxInputs)
+	}
 	currNode := -1
 
 	for {
@@ -1010,7 +1255,7 @@ func (fe *FunctionExecutable) runExecutor(backend *Backend, execBuf *funcExecBuf
 
 		var execErr error
 		if execBuf.results[nodeIdx] == nil && fe.NumUses[nodeIdx] > 0 {
-			execErr = fe.executeNode(backend, node, execBuf, spec)
+			execErr = fe.executeNode(backend, node, execBuf, spec, opInputBuffers, opInputsOwned)
 		}
 
 		if execErr != nil {
@@ -1028,15 +1273,28 @@ func (fe *FunctionExecutable) runExecutor(backend *Backend, execBuf *funcExecBuf
 // directly on the same goroutine (preserving CPU cache locality), only pushing to the ready channel
 // and submitting an on-demand inter-op task when branching causes multiple nodes to become ready simultaneously.
 func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExecBuffers, spec *ShapeSpecialization) error {
+	// Pre-populate all live constant nodes inline (parameters and captured values are already
+	// populated in Execute) so leaf data nodes never traverse readyQueue or wake branch workers.
+	for _, constIdx := range fe.parallelConstantNodes {
+		execBuf.owned[constIdx] = false
+		execBuf.results[constIdx] = fe.Function.Nodes[constIdx].Data.(*ConstantData).Buffer()
+	}
+
+	expected := fe.parallelExpected
+	if expected == 0 {
+		return nil
+	}
+
 	var (
 		collectErrors   []error
 		errMu           sync.Mutex
 		wg              sync.WaitGroup
-		expected        int32
 		completed       atomic.Int32
 		activeExecutors atomic.Int32
 		stopExecutionFn func()
 	)
+
+	execBuf.readyQueue = make(chan int, int(expected)+10)
 
 	stopExecutionFn = sync.OnceFunc(func() {
 		execBuf.readyMu.Lock()
@@ -1052,27 +1310,9 @@ func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExe
 		stopExecutionFn()
 	}
 
-	// Count expected nodes and initialize dependencies.
-	// Dependencies include both regular inputs and captured inputs.
-	var initialReady []int
-	for _, nodeIdx := range fe.Schedule {
-		if fe.NumUses[nodeIdx] > 0 {
-			expected++
-			node := fe.Function.Nodes[nodeIdx]
-			totalCaptured := 0
-			for _, closureCaptures := range node.CapturedInputs {
-				totalCaptured += len(closureCaptures)
-			}
-			depCount := int32(len(node.Inputs) + totalCaptured)
-			execBuf.remainingDeps[nodeIdx].Store(depCount)
-			if depCount == 0 {
-				initialReady = append(initialReady, nodeIdx)
-			}
-		}
-	}
-
-	if expected == 0 {
-		return nil
+	// Initialize remaining dependency counts from the precomputed compile-time plan.
+	for i, nodeIdx := range fe.parallelActiveNodes {
+		execBuf.remainingDeps[nodeIdx].Store(fe.parallelActiveDepCounts[i])
 	}
 
 	// Determine maximum number of concurrent inter-op executor goroutines:
@@ -1117,8 +1357,8 @@ func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExe
 		}
 	}
 
-	// Enqueue initial ready nodes and spawn branch executors if there are multiple roots.
-	for i, nodeIdx := range initialReady {
+	// Enqueue initial ready compute roots and spawn branch executors only if multiple real roots exist.
+	for i, nodeIdx := range fe.parallelInitialReady {
 		execBuf.readyQueue <- nodeIdx
 		if i > 0 {
 			spawnBranchExecutorFn()
@@ -1130,6 +1370,7 @@ func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExe
 
 	// Wait for all background branch executors to finish.
 	wg.Wait()
+	execBuf.readyQueue = nil
 
 	if len(collectErrors) > 0 {
 		return collectErrors[0]
@@ -1138,7 +1379,8 @@ func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExe
 }
 
 // executeNode executes a single node and stores its result.
-func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf *funcExecBuffers, spec *ShapeSpecialization) error {
+func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf *funcExecBuffers, spec *ShapeSpecialization,
+	opInputBuffers []*Buffer, opInputsOwned []bool) error {
 	nodeIdx := node.Index
 
 	// Handle constants specially
@@ -1192,9 +1434,9 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		inputBuffers []*Buffer
 		inputsOwned  []bool
 	)
-	if execBuf.opInputBuffers != nil {
-		inputBuffers = execBuf.opInputBuffers[:numInputs]
-		inputsOwned = execBuf.opInputsOwned[:numInputs]
+	if len(opInputBuffers) >= numInputs {
+		inputBuffers = opInputBuffers[:numInputs]
+		inputsOwned = opInputsOwned[:numInputs]
 	} else {
 		inputBuffers = make([]*Buffer, numInputs)
 		inputsOwned = make([]bool, numInputs)

@@ -17,9 +17,8 @@ func FusedActivation(x shapes.Shape, cfg compute.ActivationConfig) (shapes.Shape
 	if !x.Ok() {
 		return shapes.Invalid(), errors.Errorf("FusedActivation: invalid input shape %s", x)
 	}
-	if cfg.Type < compute.ActivationNone || cfg.Type > compute.ActivationSwiGLU {
-		return shapes.Invalid(), errors.Wrapf(compute.ErrNotImplemented,
-			"FusedActivation: unsupported activation %v", cfg.Type)
+	if err := cfg.Validate(); err != nil {
+		return shapes.Invalid(), errors.WithMessage(err, "FusedActivation")
 	}
 
 	if cfg.Type == compute.ActivationSwiGLU {
@@ -56,9 +55,8 @@ func FusedActivationVJP(y, x, dOutput shapes.Shape, cfg compute.ActivationConfig
 	if !dOutput.Ok() {
 		return shapes.Invalid(), errors.Errorf("FusedActivationVJP: dOutput cannot be invalid")
 	}
-	if cfg.Type < compute.ActivationNone || cfg.Type > compute.ActivationSwiGLU {
-		return shapes.Invalid(), errors.Wrapf(compute.ErrNotImplemented,
-			"FusedActivationVJP: unsupported activation %v", cfg.Type)
+	if err := cfg.Validate(); err != nil {
+		return shapes.Invalid(), errors.WithMessage(err, "FusedActivationVJP")
 	}
 	if cfg.Type.VJPRequiresInput() && !x.Ok() {
 		return shapes.Invalid(), errors.Errorf("FusedActivationVJP: activation %s requires input x, got invalid shape", cfg.Type)

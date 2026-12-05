@@ -4,11 +4,13 @@ package fusedops
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapeinference"
@@ -1118,10 +1120,16 @@ func TestQuantizedCacheBalancedPolicy(t *testing.T) {
 	}
 
 	t.Run("RatioCap_Q2K_ModeB", func(t *testing.T) {
-		// Q2_K (+3.57x extra) exceeds 2.0x ratio: skipped in balanced, cached in always.
-		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 256, 32, true, true, false, false)
-		checkGGML(t, "quantized_cache=always", compute.GGMLQ2_K, 256, 32, true, true, true, true)
+		// Q2_K in compact Uint4F16 is 2.29x raw:
+		// - non-donated (+2.29x extra > 2.0x): skipped in balanced, cached (raw kept) in always.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 256, 32, true, false, false, false)
+		checkGGML(t, "quantized_cache=always", compute.GGMLQ2_K, 256, 32, true, false, true, false)
 		checkGGML(t, "quantized_cache=never", compute.GGMLQ2_K, 256, 32, true, true, false, false)
+		// - small donated (+1.29x extra <= 2.0x and <= 4 MiB): cached and raw released in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 256, 32, true, true, true, true)
+		// - large donated (K=1024, N=8192 -> 6.0 MiB > 4 MiB and +1.29x extra > 0.5x compact threshold): skipped in balanced, cached in always.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ2_K, 1024, 8192, true, true, false, false)
+		checkGGML(t, "quantized_cache=always", compute.GGMLQ2_K, 1024, 8192, true, true, true, true)
 	})
 
 	t.Run("RatioCap_ModeA_Float32", func(t *testing.T) {
@@ -1131,20 +1139,27 @@ func TestQuantizedCacheBalancedPolicy(t *testing.T) {
 		checkGGML(t, "quantized_cache=never", compute.GGMLQ4_K, 256, 32, false, true, false, false)
 	})
 
-	t.Run("PerWeightSizeCap_4MiB", func(t *testing.T) {
-		// Q8_0 with K=1024, N=3584 -> 224 strips * 32 subblocks * 640 B = 4,587,520 B (> 4 MiB),
-		// even though net extra ratio is only +0.18x!
-		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 1024, 3584, true, true, false, false)
-		checkGGML(t, "quantized_cache=always", compute.GGMLQ8_0, 1024, 3584, true, true, true, true)
+	t.Run("CompactLargeDonatedVsNonDonated", func(t *testing.T) {
+		// Large donated Q8_0 (K=1024, N=4608 -> ~5.0 MiB > 4 MiB) is 1.00x raw in Uint8F16Sym (<= 1.75x):
+		// cached and raw released in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 1024, 4608, true, true, true, true)
+		// Large donated Q4_K (K=1024, N=8192 -> ~5.2 MiB > 4 MiB) is 1.11x raw in Uint4F16 (<= 1.75x):
+		// cached and raw released in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_K, 1024, 8192, true, true, true, true)
+		// Large non-donated Q4_K (e.g. tied token_embd/lm_head, 1.11x raw <= 1.75x):
+		// cached (raw kept for gather) in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_K, 1024, 8192, true, false, true, false)
+		// Large non-donated Q8_0 (1.00x raw <= 1.75x): cached (raw kept) in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 1024, 4608, true, false, true, false)
+		checkGGML(t, "quantized_cache=never", compute.GGMLQ8_0, 1024, 4608, true, false, false, false)
 	})
 
 	t.Run("DonatedVsNonDonated", func(t *testing.T) {
-		// Q4_0 donated: +1.22x extra <= 2.0x -> cached and raw released in balanced.
+		// Small Q4_0 donated (+0.11x extra): cached and raw released in balanced.
 		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_0, 64, 32, true, true, true, true)
-		// Q4_0 non-donated: raw not freed -> +2.22x extra > 2.0x -> skipped in balanced, cached (raw kept) in always.
-		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_0, 64, 32, true, false, false, false)
-		checkGGML(t, "quantized_cache=always", compute.GGMLQ4_0, 64, 32, true, false, true, false)
-		// Q8_0 non-donated: +1.18x extra <= 2.0x -> cached (raw kept!) in balanced.
+		// Small Q4_0 non-donated (+1.11x extra <= 2.0x and <= 4 MiB): cached (raw kept) in balanced.
+		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ4_0, 64, 32, true, false, true, false)
+		// Small Q8_0 non-donated (+1.00x extra <= 2.0x and <= 4 MiB): cached (raw kept) in balanced.
 		checkGGML(t, "quantized_cache=balanced", compute.GGMLQ8_0, 64, 32, true, false, true, false)
 	})
 }
@@ -1458,4 +1473,483 @@ func TestQuantizedCacheQuantLinearAndSupportConstants(t *testing.T) {
 			t.Errorf("Mode B1: donated Float16 bias raw buffer should be released after caching")
 		}
 	})
+}
+
+// TestFusedMultiQuantizedDenseSiblingFusion verifies compile-time sibling fusion for
+// OpTypeFusedQuantizedDense across mixed activations (e.g., gate+SiLU & up), mixed GGML
+// formats with identical activation quantization keys, optional biases, donated raw buffer
+// release under balanced caching, dynamic batch sizes (M=1/4 single-wave vs M=16 prefill),
+// uncached fallback (quantized_cache=never), and Float16/BFloat16 inputs.
+func TestFusedMultiQuantizedDenseSiblingFusion(t *testing.T) {
+	type sibSpec struct {
+		N       int
+		wType   compute.GGMLQuantType
+		hasBias bool
+		act     compute.ActivationType
+		postAct bool // fuse via trailing FusedActivation node (mirrors SwiGLU gate)
+		seed    int
+	}
+	cases := []struct {
+		name     string
+		cfg      string
+		K        int
+		dtype    dtypes.DType
+		siblings []sibSpec
+		ms       []int
+	}{
+		{
+			name:  "SwiGLU_Q4K_Q5K_Balanced_F32",
+			cfg:   "quantized_cache=balanced",
+			K:     256,
+			dtype: dtypes.Float32,
+			siblings: []sibSpec{
+				{N: 192, wType: compute.GGMLQ4_K, hasBias: false, postAct: true, act: compute.ActivationSilu, seed: 11},
+				{N: 160, wType: compute.GGMLQ5_K, hasBias: true, act: compute.ActivationNone, seed: 22},
+			},
+			ms: []int{1, 4, 16},
+		},
+		{
+			name:  "InProj_Q40_Q50_Q80_Balanced_F32",
+			cfg:   "quantized_cache=balanced",
+			K:     256,
+			dtype: dtypes.Float32,
+			siblings: []sibSpec{
+				{N: 160, wType: compute.GGMLQ4_0, hasBias: true, act: compute.ActivationNone, seed: 31},
+				{N: 96, wType: compute.GGMLQ5_0, hasBias: false, act: compute.ActivationGelu, seed: 32},
+				{N: 32, wType: compute.GGMLQ8_0, hasBias: true, act: compute.ActivationNone, seed: 33},
+				{N: 19, wType: compute.GGMLQ8_0, hasBias: false, act: compute.ActivationNone, seed: 34},
+			},
+			ms: []int{1, 5, 16},
+		},
+		{
+			name:  "SwiGLU_Q4K_Uncached_Never_F32",
+			cfg:   "quantized_cache=never",
+			K:     256,
+			dtype: dtypes.Float32,
+			siblings: []sibSpec{
+				{N: 96, wType: compute.GGMLQ4_K, hasBias: true, act: compute.ActivationSilu, seed: 41},
+				{N: 80, wType: compute.GGMLQ4_K, hasBias: false, act: compute.ActivationNone, seed: 42},
+			},
+			ms: []int{1, 12},
+		},
+		{
+			name:  "Q80_Balanced_Float16",
+			cfg:   "quantized_cache=balanced",
+			K:     256,
+			dtype: dtypes.Float16,
+			siblings: []sibSpec{
+				{N: 96, wType: compute.GGMLQ8_0, hasBias: true, act: compute.ActivationSilu, seed: 51},
+				{N: 64, wType: compute.GGMLQ8_0, hasBias: false, act: compute.ActivationNone, seed: 52},
+			},
+			ms: []int{1, 10},
+		},
+		{
+			name:  "Q80_Balanced_BFloat16",
+			cfg:   "quantized_cache=balanced",
+			K:     256,
+			dtype: dtypes.BFloat16,
+			siblings: []sibSpec{
+				{N: 96, wType: compute.GGMLQ8_0, hasBias: false, act: compute.ActivationNone, seed: 61},
+				{N: 64, wType: compute.GGMLQ8_0, hasBias: true, act: compute.ActivationSilu, seed: 62},
+			},
+			ms: []int{1, 10},
+		},
+	}
+
+	makeTypedX := func(vals []float32, dt dtypes.DType) any {
+		switch dt {
+		case dtypes.Float32:
+			return vals
+		case dtypes.Float16:
+			out := make([]float16.Float16, len(vals))
+			for i, v := range vals {
+				out[i] = float16.FromFloat32(v)
+			}
+			return out
+		case dtypes.BFloat16:
+			out := make([]bfloat16.BFloat16, len(vals))
+			for i, v := range vals {
+				out[i] = bfloat16.FromFloat32(v)
+			}
+			return out
+		default:
+			panic(dt)
+		}
+	}
+	readAsF32 := func(t *testing.T, buf compute.Buffer, n int) []float32 {
+		t.Helper()
+		dt := buf.(*gobackend.Buffer).RawShape.DType
+		switch dt {
+		case dtypes.Float32:
+			out := make([]float32, n)
+			if err := buf.ToFlatData(out); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			return out
+		case dtypes.Float16:
+			raw := make([]float16.Float16, n)
+			if err := buf.ToFlatData(raw); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			out := make([]float32, n)
+			for i, v := range raw {
+				out[i] = v.Float32()
+			}
+			return out
+		case dtypes.BFloat16:
+			raw := make([]bfloat16.BFloat16, n)
+			if err := buf.ToFlatData(raw); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			out := make([]float32, n)
+			for i, v := range raw {
+				out[i] = v.Float32()
+			}
+			return out
+		default:
+			t.Fatalf("unexpected dtype %s", dt)
+			return nil
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bRaw, err := gobackend.New(tc.cfg)
+			if err != nil {
+				t.Fatalf("gobackend.New(%q): %+v", tc.cfg, err)
+			}
+			defer bRaw.Finalize()
+
+			wRawSlices := make([][]uint8, len(tc.siblings))
+			biasSlices := make([][]float32, len(tc.siblings))
+			for i, s := range tc.siblings {
+				wRawSlices[i] = makeTestGGMLWeightMatrix(s.N, tc.K, s.wType, s.seed)
+				if s.hasBias {
+					biasSlices[i] = make([]float32, s.N)
+					for j := range biasSlices[i] {
+						biasSlices[i][j] = float32((j%11)-5) * 0.03
+					}
+				}
+			}
+
+			// Build fused graph (all siblings share xParam).
+			builder := bRaw.Builder(tc.name)
+			fn := builder.Main()
+			xParam, err := fn.Parameter("x", shapes.MakeDynamic(tc.dtype, []int{shapes.DynamicDim, tc.K}, []string{"M", ""}), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wNodes := make([]*gobackend.Node, len(tc.siblings))
+			sibNodes := make([]*gobackend.Node, len(tc.siblings))
+			outVals := make([]compute.Value, len(tc.siblings))
+			for i, s := range tc.siblings {
+				bytesPerRow := (tc.K / s.wType.ValuesPerBlock()) * s.wType.BytesPerBlock()
+				wBuf, bErr := bRaw.BufferFromFlatData(0, append([]uint8(nil), wRawSlices[i]...), shapes.Make(dtypes.Uint8, s.N, bytesPerRow))
+				if bErr != nil {
+					t.Fatal(bErr)
+				}
+				wConst, cErr := fn.ConstantFromBuffer(wBuf, true)
+				if cErr != nil {
+					t.Fatal(cErr)
+				}
+				wNodes[i] = wConst.(*gobackend.Node)
+
+				var biasVal compute.Value
+				if s.hasBias {
+					bBuf, bErr := bRaw.BufferFromFlatData(0, makeTypedX(biasSlices[i], tc.dtype), shapes.Make(tc.dtype, s.N))
+					if bErr != nil {
+						t.Fatal(bErr)
+					}
+					biasVal, cErr = fn.ConstantFromBuffer(bBuf, true)
+					if cErr != nil {
+						t.Fatal(cErr)
+					}
+				}
+
+				cfg := compute.FusedQuantizedDenseConfig{
+					WeightQuantization: &compute.Quantization{
+						Scheme:   compute.QuantGGML,
+						GGMLType: s.wType,
+					},
+					WeightLayout:    compute.DenseLayoutOutputsInput,
+					QuantizedMatmul: true,
+				}
+				if !s.postAct {
+					cfg.Activation = compute.ActivationConfig{Type: s.act}
+				}
+				y, yErr := fn.FusedQuantizedDense(xParam, wConst, biasVal, cfg)
+				if yErr != nil {
+					t.Fatal(yErr)
+				}
+				sibNodes[i] = y.(*gobackend.Node)
+				if s.postAct {
+					y, yErr = fn.FusedActivation(y, compute.ActivationConfig{Type: s.act})
+					if yErr != nil {
+						t.Fatal(yErr)
+					}
+				}
+				outVals[i] = y
+			}
+			if err := fn.Return(outVals, nil); err != nil {
+				t.Fatal(err)
+			}
+			fusedExec, err := builder.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fusedExec.Finalize()
+
+			// Verify compile-time sibling fusion created one multi-output leader node.
+			var leader *gobackend.Node
+			for i, sn := range sibNodes {
+				if !sn.IsNodeSelectOutput || len(sn.Inputs) != 1 {
+					t.Fatalf("sibling %d was not converted to select-output node", i)
+				}
+				if i == 0 {
+					leader = sn.Inputs[0]
+				} else if sn.Inputs[0] != leader {
+					t.Fatalf("sibling %d points to different leader than sibling 0", i)
+				}
+			}
+			if leader == nil || leader.OpType != compute.OpTypeFusedQuantizedDense || !leader.IsMultiOutputs() {
+				t.Fatalf("expected multi-output OpTypeFusedQuantizedDense leader, got %+v", leader)
+			}
+			if _, ok := leader.Data.(*nodeFusedMultiQuantizedDense); !ok {
+				t.Fatalf("expected leader.Data to be *nodeFusedMultiQuantizedDense, got %T", leader.Data)
+			}
+
+			// Build independent single-sibling reference executables (no sibling fusion possible).
+			refExecs := make([]compute.Executable, len(tc.siblings))
+			for i, s := range tc.siblings {
+				rb := bRaw.Builder(fmt.Sprintf("%s_ref_%d", tc.name, i))
+				rfn := rb.Main()
+				rx, _ := rfn.Parameter("x", shapes.MakeDynamic(tc.dtype, []int{shapes.DynamicDim, tc.K}, []string{"M", ""}), nil)
+				bytesPerRow := (tc.K / s.wType.ValuesPerBlock()) * s.wType.BytesPerBlock()
+				rwBuf, _ := bRaw.BufferFromFlatData(0, append([]uint8(nil), wRawSlices[i]...), shapes.Make(dtypes.Uint8, s.N, bytesPerRow))
+				rwConst, _ := rfn.ConstantFromBuffer(rwBuf, true)
+				var rBias compute.Value
+				if s.hasBias {
+					rbBuf, _ := bRaw.BufferFromFlatData(0, makeTypedX(biasSlices[i], tc.dtype), shapes.Make(tc.dtype, s.N))
+					rBias, _ = rfn.ConstantFromBuffer(rbBuf, true)
+				}
+				ry, yErr := rfn.FusedQuantizedDense(rx, rwConst, rBias, compute.FusedQuantizedDenseConfig{
+					WeightQuantization: &compute.Quantization{
+						Scheme:   compute.QuantGGML,
+						GGMLType: s.wType,
+					},
+					WeightLayout:    compute.DenseLayoutOutputsInput,
+					QuantizedMatmul: true,
+					Activation:      compute.ActivationConfig{Type: s.act},
+				})
+				if yErr != nil {
+					t.Fatal(yErr)
+				}
+				_ = rfn.Return([]compute.Value{ry}, nil)
+				re, cErr := rb.Compile()
+				if cErr != nil {
+					t.Fatal(cErr)
+				}
+				refExecs[i] = re
+				defer re.Finalize()
+			}
+
+			tol := 1e-4
+			if tc.dtype == dtypes.Float16 {
+				tol = 5e-3
+			} else if tc.dtype == dtypes.BFloat16 {
+				tol = 2e-2
+			}
+
+			for _, M := range tc.ms {
+				xF32 := make([]float32, M*tc.K)
+				for idx := range xF32 {
+					xF32[idx] = float32(((idx*7+13)%23)-11) * 0.05
+				}
+				xBuf, err := bRaw.BufferFromFlatData(0, makeTypedX(xF32, tc.dtype), shapes.Make(tc.dtype, M, tc.K))
+				if err != nil {
+					t.Fatal(err)
+				}
+				fusedOuts, err := fusedExec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+				if err != nil {
+					xBuf.Finalize()
+					t.Fatalf("M=%d fused Execute: %+v", M, err)
+				}
+				for i, s := range tc.siblings {
+					got := readAsF32(t, fusedOuts[i], M*s.N)
+					fusedOuts[i].Finalize()
+
+					refOuts, err := refExecs[i].Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+					if err != nil {
+						t.Fatalf("M=%d ref[%d] Execute: %+v", M, i, err)
+					}
+					want := readAsF32(t, refOuts[0], M*s.N)
+					refOuts[0].Finalize()
+
+					if ok, diff := testutil.IsInDelta(want, got, tol); !ok {
+						t.Fatalf("M=%d sibling %d (%s) mismatch:\n%s", M, i, s.wType, diff)
+					}
+				}
+				xBuf.Finalize()
+			}
+
+			// Under balanced caching, all donated raw weight buffers should have been released.
+			if tc.cfg == "quantized_cache=balanced" {
+				for i, wn := range wNodes {
+					cd := wn.Data.(*gobackend.ConstantData)
+					if cd.CachedForm() == nil {
+						t.Errorf("sibling %d: expected cached panel under balanced policy", i)
+					}
+					if cd.Buffer() != nil {
+						t.Errorf("sibling %d: expected donated raw weight buffer to be freed after panel caching", i)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestFusedQuantizedDenseReshapeActivationFusion verifies that compile-time
+// single-consumer activation fusion walks through intermediate Reshape views
+// (e.g., in_proj_z -> Reshape -> SiLU) and preserves parameterized activations
+// such as Softplus with custom Beta.
+func TestFusedQuantizedDenseReshapeActivationFusion(t *testing.T) {
+	bRaw, err := gobackend.New("quantized_cache=balanced")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	defer bRaw.Finalize()
+
+	const (
+		K = 256
+		N = 64
+	)
+	wRaw := makeTestGGMLWeightMatrix(N, K, compute.GGMLQ4_K, 77)
+	bytesPerRow := (K / compute.GGMLQ4_K.ValuesPerBlock()) * compute.GGMLQ4_K.BytesPerBlock()
+
+	cases := []struct {
+		name string
+		cfg  compute.ActivationConfig
+	}{
+		{name: "SiluThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSilu}},
+		{name: "SigmoidThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSigmoid}},
+		{name: "SoftplusDefaultThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSoftplus}},
+		{name: "SoftplusBeta2_5ThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: 2.5}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Graph under test: FusedQuantizedDense -> Reshape([M, 4, 16]) -> FusedActivation.
+			builder := bRaw.Builder(tc.name)
+			fn := builder.Main()
+			xParam, err := fn.Parameter("x", shapes.Make(dtypes.Float32, 3, K), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wBuf, err := bRaw.BufferFromFlatData(0, append([]uint8(nil), wRaw...), shapes.Make(dtypes.Uint8, N, bytesPerRow))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wConst, err := fn.ConstantFromBuffer(wBuf, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			denseOut, err := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:   compute.QuantGGML,
+					GGMLType: compute.GGMLQ4_K,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reshaped, err := fn.Reshape(denseOut, 3, 4, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			activated, err := fn.FusedActivation(reshaped, tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{activated}, nil); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exec.Finalize()
+
+			// Verify activation was absorbed into FusedQuantizedDense and the
+			// FusedActivation node became an alias to Reshape.
+			denseNode := denseOut.(*gobackend.Node)
+			qd := denseNode.Data.(*nodeFusedQuantizedDense)
+			if qd.activation != tc.cfg {
+				t.Fatalf("expected FusedQuantizedDense activation to be fused as %+v, got %+v", tc.cfg, qd.activation)
+			}
+
+			// Reference graph: FusedQuantizedDense(Activation: tc.cfg) -> Reshape([3, 4, 16]).
+			rb := bRaw.Builder(tc.name + "_ref")
+			rfn := rb.Main()
+			rx, _ := rfn.Parameter("x", shapes.Make(dtypes.Float32, 3, K), nil)
+			rwBuf, _ := bRaw.BufferFromFlatData(0, append([]uint8(nil), wRaw...), shapes.Make(dtypes.Uint8, N, bytesPerRow))
+			rwConst, _ := rfn.ConstantFromBuffer(rwBuf, true)
+			rDense, err := rfn.FusedQuantizedDense(rx, rwConst, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:   compute.QuantGGML,
+					GGMLType: compute.GGMLQ4_K,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+				Activation:      tc.cfg,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rReshaped, err := rfn.Reshape(rDense, 3, 4, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = rfn.Return([]compute.Value{rReshaped}, nil)
+			refExec, err := rb.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refExec.Finalize()
+
+			xData := make([]float32, 3*K)
+			for i := range xData {
+				xData[i] = float32(((i*11+5)%29)-14) * 0.05
+			}
+			xBuf, err := bRaw.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, 3, K))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer xBuf.Finalize()
+
+			gotOuts, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gotOuts[0].Finalize()
+			refOuts, err := refExec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refOuts[0].Finalize()
+
+			got := make([]float32, 3*N)
+			want := make([]float32, 3*N)
+			if err := gotOuts[0].ToFlatData(got); err != nil {
+				t.Fatal(err)
+			}
+			if err := refOuts[0].ToFlatData(want); err != nil {
+				t.Fatal(err)
+			}
+			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+				t.Fatalf("fused output mismatch:\n%s", diff)
+			}
+		})
+	}
 }

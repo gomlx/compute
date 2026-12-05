@@ -433,6 +433,14 @@ func (s *Scheduler) RunIntraOpTasks(tasks []func()) {
 // cache locality. If EffectiveParallelism() <= 1 or totalItems <= minChunkSize, it calls
 // fn(0, totalItems) directly inline with zero allocations.
 func (s *Scheduler) ParallelizeChunks(totalItems, minChunkSize int, fn func(start, end int)) {
+	s.ParallelizeChunksUpTo(totalItems, minChunkSize, 0, fn)
+}
+
+// ParallelizeChunksUpTo is like ParallelizeChunks, but caps the total number of participating
+// workers (including the calling goroutine) to maxWorkers when maxWorkers > 0.
+// This is used by memory-bandwidth-bound ops (e.g. M == 1 decode) to avoid waking extra workers
+// past DRAM saturation.
+func (s *Scheduler) ParallelizeChunksUpTo(totalItems, minChunkSize, maxWorkers int, fn func(start, end int)) {
 	if totalItems <= 0 {
 		return
 	}
@@ -443,6 +451,9 @@ func (s *Scheduler) ParallelizeChunks(totalItems, minChunkSize int, fn func(star
 	}
 
 	numWorkers := s.EffectiveParallelism()
+	if maxWorkers > 0 && maxWorkers < numWorkers {
+		numWorkers = maxWorkers
+	}
 	if numWorkers <= 1 {
 		fn(0, totalItems)
 		return

@@ -287,19 +287,73 @@ func Apply[T gotype.Supported](backend *gobackend.Backend, act compute.Activatio
 
 // Execute applies the given activation function from in to out (in and out can be the same slice).
 func Execute[T gotype.Supported](backend *gobackend.Backend, act compute.ActivationType, in, out []T) {
+	ExecuteConfig[T](backend, compute.ActivationConfig{Type: act}, in, out)
+}
+
+// GetKernelForConfig returns the kernel and metadata for cfg, supporting parameterized
+// activations such as ActivationSoftplus with custom Beta != 1.0.
+func GetKernelForConfig[T gotype.Supported](cfg compute.ActivationConfig) (KernelFn[T], *KernelMetadata) {
+	if cfg.Type == compute.ActivationSoftplus && cfg.EffectiveBeta() != 1.0 {
+		beta := cfg.EffectiveBeta()
+		switch dtypes.FromGenericsType[T]() {
+		case dtypes.Float32:
+			fn := KernelFn[float32](func(in, out []float32) { SoftplusWithBetaNoSIMD(in, out, beta) })
+			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
+		case dtypes.Float64:
+			fn := KernelFn[float64](func(in, out []float64) { SoftplusWithBetaNoSIMD(in, out, beta) })
+			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
+		case dtypes.BFloat16:
+			fn := KernelFn[bfloat16.BFloat16](func(in, out []bfloat16.BFloat16) { softplusBF16WithBetaNoSIMD(in, out, beta) })
+			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
+		case dtypes.Float16:
+			fn := KernelFn[float16.Float16](func(in, out []float16.Float16) { softplusF16WithBetaNoSIMD(in, out, beta) })
+			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
+		}
+	}
+	return GetKernelWithMetadata[T](cfg.Type)
+}
+
+// GetForConfig returns the in-place activation function and metadata for cfg.
+func GetForConfig[T gotype.Supported](cfg compute.ActivationConfig) (InPlaceFn[T], *KernelMetadata) {
+	if cfg.Type == compute.ActivationSoftplus && cfg.EffectiveBeta() != 1.0 {
+		fn, meta := GetKernelForConfig[T](cfg)
+		if fn == nil {
+			return nil, nil
+		}
+		return func(data []T) { fn(data, data) }, meta
+	}
+	return GetWithMetadata[T](cfg.Type)
+}
+
+// GetBiasTileForConfig returns a fused bias+activation 2D tile kernel for cfg, or nil if
+// none applies (including parameterized activations with non-default parameters).
+func GetBiasTileForConfig[T gotype.Supported](cfg compute.ActivationConfig) BiasTileFn[T] {
+	if cfg.Type == compute.ActivationSoftplus && cfg.EffectiveBeta() != 1.0 {
+		return nil
+	}
+	return GetBiasTile[T](cfg.Type)
+}
+
+// ApplyConfig applies cfg in-place across data.
+func ApplyConfig[T gotype.Supported](backend *gobackend.Backend, cfg compute.ActivationConfig, data []T) {
+	ExecuteConfig[T](backend, cfg, data, data)
+}
+
+// ExecuteConfig applies cfg from in to out (in and out may alias).
+func ExecuteConfig[T gotype.Supported](backend *gobackend.Backend, cfg compute.ActivationConfig, in, out []T) {
 	if len(in) == 0 {
 		return
 	}
-	if act == compute.ActivationNone {
+	if cfg.Type == compute.ActivationNone {
 		if &in[0] != &out[0] {
 			copy(out, in)
 		}
 		return
 	}
-	fn, meta := GetKernelWithMetadata[T](act)
+	fn, meta := GetKernelForConfig[T](cfg)
 	if fn == nil {
 		klog.Warningf("No registered activation implementation for act=%s dtype=%s",
-			act, dtypes.FromGenericsType[T]())
+			cfg.Type, dtypes.FromGenericsType[T]())
 		return
 	}
 
@@ -427,6 +481,29 @@ func GetSwiGLUVJPWithMetadata[T gotype.Supported]() (SwiGLUVJPFn[T], *KernelMeta
 	return impl.kernel.(SwiGLUVJPFn[T]), impl.meta
 }
 
+// GetVJPKernelForConfig returns the VJP kernel and metadata for cfg, supporting parameterized
+// activations such as ActivationSoftplus with custom Beta != 1.0.
+func GetVJPKernelForConfig[T gotype.Supported](cfg compute.ActivationConfig) (VJPKernelFn[T], *KernelMetadata) {
+	if cfg.Type == compute.ActivationSoftplus && cfg.EffectiveBeta() != 1.0 {
+		beta := cfg.EffectiveBeta()
+		switch dtypes.FromGenericsType[T]() {
+		case dtypes.Float32:
+			fn := VJPKernelFn[float32](func(y, x, dOutput, dx []float32) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
+			return any(fn).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
+		case dtypes.Float64:
+			fn := VJPKernelFn[float64](func(y, x, dOutput, dx []float64) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
+			return any(fn).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
+		case dtypes.BFloat16:
+			f32Fn := VJPKernelFn[float32](func(y, x, dOutput, dx []float32) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
+			return any(MakeBF16VJPKernelFromF32(f32Fn)).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
+		case dtypes.Float16:
+			f32Fn := VJPKernelFn[float32](func(y, x, dOutput, dx []float32) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
+			return any(MakeF16VJPKernelFromF32(f32Fn)).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
+		}
+	}
+	return GetVJPKernelWithMetadata[T](cfg.Type)
+}
+
 // ExecuteVJP applies the VJP of the given activation function:
 //
 //	dx = dOutput * f'(y or x)
@@ -435,19 +512,24 @@ func GetSwiGLUVJPWithMetadata[T gotype.Supported]() (SwiGLUVJPFn[T], *KernelMeta
 // LeakyRelu, Selu, Tanh, None), the parameter x is optional (can be nil or empty), and the calculation
 // will use only y.
 func ExecuteVJP[T gotype.Supported](backend *gobackend.Backend, act compute.ActivationType, y, x, dOutput, dx []T) {
+	ExecuteConfigVJP[T](backend, compute.ActivationConfig{Type: act}, y, x, dOutput, dx)
+}
+
+// ExecuteConfigVJP applies the VJP of cfg: dx = dOutput * f'(y or x).
+func ExecuteConfigVJP[T gotype.Supported](backend *gobackend.Backend, cfg compute.ActivationConfig, y, x, dOutput, dx []T) {
 	if len(dOutput) == 0 {
 		return
 	}
-	if act == compute.ActivationNone {
+	if cfg.Type == compute.ActivationNone {
 		if len(dx) > 0 && len(dOutput) > 0 && &dOutput[0] != &dx[0] {
 			copy(dx, dOutput)
 		}
 		return
 	}
-	fn, meta := GetVJPKernelWithMetadata[T](act)
+	fn, meta := GetVJPKernelForConfig[T](cfg)
 	if fn == nil {
 		klog.Warningf("No registered activation VJP implementation for act=%s dtype=%s",
-			act, dtypes.FromGenericsType[T]())
+			cfg.Type, dtypes.FromGenericsType[T]())
 		return
 	}
 

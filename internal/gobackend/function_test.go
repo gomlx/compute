@@ -1861,3 +1861,114 @@ func TestConstantFromBuffer_ZeroCopyAndReuse(t *testing.T) {
 		t.Errorf("Unexpected result:\n%s", diff)
 	}
 }
+
+// TestParallelPlanLeafPreResolution verifies executeParallel when graphs consist solely of
+// constants or parameters (parallelExpected == 0), or combine many leaf constants with
+// multi-step compute chains.
+func TestParallelPlanLeafPreResolution(t *testing.T) {
+	be, err := gobackend.New("ops_parallel")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	defer be.Finalize()
+
+	t.Run("ConstantOnly", func(t *testing.T) {
+		b := be.Builder("const_only")
+		fn := b.Main()
+		c, err := fn.Constant([]float32{3, 4, 5}, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fn.Return([]compute.Value{c}, nil); err != nil {
+			t.Fatal(err)
+		}
+		exec, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+
+		outs, err := exec.Execute(nil, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer outs[0].Finalize()
+		got := make([]float32, 3)
+		_ = outs[0].ToFlatData(got)
+		if ok, diff := testutil.IsEqual([]float32{3, 4, 5}, got); !ok {
+			t.Fatalf("mismatch:\n%s", diff)
+		}
+	})
+
+	t.Run("ParameterPassthrough", func(t *testing.T) {
+		b := be.Builder("param_only")
+		fn := b.Main()
+		p, err := fn.Parameter("x", shapes.Make(dtypes.Float32, 4), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fn.Return([]compute.Value{p}, nil); err != nil {
+			t.Fatal(err)
+		}
+		exec, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+
+		for _, donate := range []bool{false, true} {
+			inBuf, _ := be.BufferFromFlatData(0, []float32{1, 2, 3, 4}, shapes.Make(dtypes.Float32, 4))
+			outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{donate}, 0)
+			if err != nil {
+				t.Fatalf("donate=%v: %+v", donate, err)
+			}
+			got := make([]float32, 4)
+			_ = outs[0].ToFlatData(got)
+			outs[0].Finalize()
+			if !donate {
+				inBuf.Finalize()
+			}
+			if ok, diff := testutil.IsEqual([]float32{1, 2, 3, 4}, got); !ok {
+				t.Fatalf("donate=%v mismatch:\n%s", donate, diff)
+			}
+		}
+	})
+
+	t.Run("ManyConstantsChain", func(t *testing.T) {
+		b := be.Builder("many_consts")
+		fn := b.Main()
+		x, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, 4), nil)
+		cur := x
+		for i := range 32 {
+			c, err := fn.Constant([]float32{float32(i), float32(i), float32(i), float32(i)}, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur, err = fn.Add(cur, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = fn.Return([]compute.Value{cur}, nil)
+		exec, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+
+		inBuf, _ := be.BufferFromFlatData(0, []float32{1, 2, 3, 4}, shapes.Make(dtypes.Float32, 4))
+		defer inBuf.Finalize()
+		outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer outs[0].Finalize()
+		got := make([]float32, 4)
+		_ = outs[0].ToFlatData(got)
+		// sum(0..31) = 496
+		want := []float32{497, 498, 499, 500}
+		if ok, diff := testutil.IsEqual(want, got); !ok {
+			t.Fatalf("mismatch:\n%s", diff)
+		}
+	})
+}
