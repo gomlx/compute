@@ -72,6 +72,22 @@ Profiling the remaining `~9 ms/tok` gap vs Ollama (`15.43` vs `17.74 tok/s`) ide
 - **Decode**: `15.43 → 15.62 tok/s` (`CPUTime/tok` `1.1s → 1.0s`, `avg_cores=15.80`; `15.82 tok/s` with `go:ops_sequential`, vs Ollama `17.74 tok/s`).
 - **Remaining gap vs Ollama (`~7.6 ms/tok`)**: `FusedQuantizedDense` now accounts for **93.7%** (`60.3 / 64.3 ms/tok`) of total op wall time (`3.20 GB` streamed per token at `52.9–55.2 GB/s`), of which **`+3.3 ms/tok` (`+181 MB/tok`)** comes from `QuantizedPanelUint4F16` storing per-32-value FP16 scales/mins (`0.625 B/w`) vs raw `Q4_K`'s 6-bit sub-block scales (`0.5625 B/w`), **`~1.8 ms/tok`** from per-op wave/bandwidth overhead (`52.9` vs `55.2 GB/s`), and **`~2.5 ms/tok`** from remaining non-matmul ops (`FusedLinearAttention` `1.5 ms`, `SDPA` `0.3 ms`, conv1d/decay/norm `~2.2 ms`).
 
+### Follow-up Optimization (2026-12-05): Exact-Size `QuantizedPanelQ4K` (`1.00×` Raw `Q4_K` with Packed 6-Bit Scales)
+
+To eliminate the `+181 MB/tok` (`+3.3 ms/tok`) FP16 scale overhead of `QuantizedPanelUint4F16` on `Q4_K` weights while keeping full K4-interleaved matmul layout and 64-byte alignment, added `QuantizedPanelQ4K`:
+
+- **Layout per 16-column × 256-K super-block (`2,304 B = 36 × 64 B`, exact `1.00×` raw `Q4_K`)**:
+  - `[0..63]` (`1 × 64 B`): raw FP16 `d[16]` (`32 B`) + raw FP16 `dmin[16]` (`32 B`) — zero float conversion during panel packing (`writeStripSuperBlockQ4K`).
+  - `[64..255]` (`3 × 64 B`): GGML's 12 packed 6-bit scale/min bytes transposed column-major across the 16 columns (`12 × 16 B` vectors).
+  - `[256..2303]` (`32 × 64 B`): 8 × `256 B` K4-interleaved packed uint4 weight sub-blocks (identical nibble layout to `QuantizedPanelUint4F16`).
+- **Kernels (`avx512`, `avx2`, `neon`, scalar)**:
+  - Decode kernels (`1x32` AVX-512 VNNI, `1x16` AVX2, `1x16` ARM64 NEON) unpack the 6-bit scales/mins in vector registers, accumulate `sum(sc[s] * dot[s])` in pure `int32` across all 8 sub-blocks (max `~3.1e7 ≪ 2^31`, overflow-free), and perform only **one** FP16→FP32 conversion (`d`, `dmin`) and FMA/FNMADD pair per 256-K super-block.
+  - Prefill kernels (`6x32` AVX-512 VNNI, `3x16` AVX2, `3x16` ARM64 NEON) unpack 6-bit scales/mins directly from the super-block header with zero register spills.
+- **Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, AMD Ryzen 9 9950X3D, 16 physical cores)**:
+  - **Cached model panel size**: `3.20 GB` (`1.06×` raw) → **`3.02 GB` (`1.00×` raw)** (`-181 MB`; 10-warm `MaxRSS` `5.9 → 5.7 GiB`).
+  - **10-warm Decode (`GOMLX_BACKEND=go`)**: `15.62 → 16.52 tok/s` (**`+5.8%`**, `CPUTime/tok` `1.0s → 956 ms`, **93.1% of Ollama CPU's `17.74 tok/s`**; `16.63 tok/s` with `go:ops_sequential`, `-3.6 ms/tok` matching the predicted `-3.3 ms/tok` DRAM savings).
+  - **Prefill**: `552.70 tok/s` (`2.8s`, **61% faster than Ollama CPU** `344.27 tok/s`); short-prompt Ex #2 prefill improved `99.2 ms → 94.8 ms` (`200.47 tok/s`, `+29%` faster than Ollama `155.12 tok/s`).
+
 ---
 
 ## 2026-12-04: `FusedLinearAttention` Optimization (Qwen3.5-4B BF16 & Q4_K_M)

@@ -47,7 +47,12 @@ func init() {
 
 func ggmlPanelSpec(wType compute.GGMLQuantType, K int) (subBlockSize int, format gobackend.QuantizedPanelFormat, symOffset float32, wideUnsigned bool, ok bool) {
 	switch wType {
-	case compute.GGMLQ4_0, compute.GGMLQ4_1, compute.GGMLQ4_K:
+	case compute.GGMLQ4_0, compute.GGMLQ4_1:
+		return 32, gobackend.QuantizedPanelUint4F16, 0, false, true
+	case compute.GGMLQ4_K:
+		if K%256 == 0 {
+			return 32, gobackend.QuantizedPanelQ4K, 0, false, true
+		}
 		return 32, gobackend.QuantizedPanelUint4F16, 0, false, true
 	case compute.GGMLQ2_K, compute.GGMLQ3_K:
 		return 16, gobackend.QuantizedPanelUint4F16, 0, false, true
@@ -513,6 +518,50 @@ func writeStripSubBlockPair16Uint8F16Sym(pb []uint8, half, col int, u0, u1 uint6
 	h[half*16+col] = dwBits
 }
 
+func writeStripSuperBlockQ4K(sb []uint8, col int, wb []uint8) {
+	_ = sb[2303]
+	_ = wb[143]
+	col &= 15
+	// Copy raw FP16 d and dmin directly (zero float conversions).
+	h := (*[32]uint16)(unsafe.Pointer(&sb[0]))
+	h[col] = binary.LittleEndian.Uint16(wb[0:2])
+	h[16+col] = binary.LittleEndian.Uint16(wb[2:4])
+	// Transpose 12 packed 6-bit scale/min bytes into 12 x 16-byte vectors at offset 64..255.
+	scales := wb[4:16]
+	for j := range 12 {
+		sb[64+j*16+col] = scales[j]
+	}
+	// Write 8 sub-blocks of K4-interleaved packed uint4 weights at offset 256..2303 (256 B each).
+	qs := wb[16:144]
+	for chunk := range 4 {
+		qOff := chunk * 32
+		q0 := binary.LittleEndian.Uint64(qs[qOff : qOff+8])
+		q1 := binary.LittleEndian.Uint64(qs[qOff+8 : qOff+16])
+		q2 := binary.LittleEndian.Uint64(qs[qOff+16 : qOff+24])
+		q3 := binary.LittleEndian.Uint64(qs[qOff+24 : qOff+32])
+
+		u0 := q0 & swarMask0F
+		u1 := q1 & swarMask0F
+		u2 := q2 & swarMask0F
+		u3 := q3 & swarMask0F
+		p0 := (*[64]uint32)(unsafe.Pointer(&sb[256+(chunk*2)*256]))
+		p0[0*16+col] = uint32(u0) | (uint32(u0>>32) << 4)
+		p0[1*16+col] = uint32(u1) | (uint32(u1>>32) << 4)
+		p0[2*16+col] = uint32(u2) | (uint32(u2>>32) << 4)
+		p0[3*16+col] = uint32(u3) | (uint32(u3>>32) << 4)
+
+		v0 := (q0 >> 4) & swarMask0F
+		v1 := (q1 >> 4) & swarMask0F
+		v2 := (q2 >> 4) & swarMask0F
+		v3 := (q3 >> 4) & swarMask0F
+		p1 := (*[64]uint32)(unsafe.Pointer(&sb[256+(chunk*2+1)*256]))
+		p1[0*16+col] = uint32(v0) | (uint32(v0>>32) << 4)
+		p1[1*16+col] = uint32(v1) | (uint32(v1>>32) << 4)
+		p1[2*16+col] = uint32(v2) | (uint32(v2>>32) << 4)
+		p1[3*16+col] = uint32(v3) | (uint32(v3>>32) << 4)
+	}
+}
+
 func unpackGGMLWeightStrips(
 	backend *gobackend.Backend,
 	weights []uint8,
@@ -534,6 +583,19 @@ func unpackGGMLWeightStrips(
 			}
 			// L1d-friendly block-outer loops for the dominant LLM weight formats (Q4_K and Q8_0):
 			// keeps each sub-block / super-block slice (1-2.5 KiB) hot in L1d across all 16 columns.
+			if wType == compute.GGMLQ4_K && panelFmt == gobackend.QuantizedPanelQ4K {
+				const wBytes = 144
+				nblocks := bytesPerRowW / wBytes
+				for b := range nblocks {
+					sb := strip[b*2304 : (b+1)*2304]
+					bOff := b * wBytes
+					for c := range validCols {
+						rowBase := (col0+c)*bytesPerRowW + bOff
+						writeStripSuperBlockQ4K(sb, c, weights[rowBase:rowBase+wBytes])
+					}
+				}
+				continue
+			}
 			if wType == compute.GGMLQ4_K && panelFmt == gobackend.QuantizedPanelUint4F16 {
 				const wBytes = 144
 				nblocks := bytesPerRowW / wBytes
@@ -870,6 +932,12 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, panelFmt
 	case compute.GGMLQ4_K:
 		const wBytes = 144
 		nblocks := len(wRow) / wBytes
+		if panelFmt == gobackend.QuantizedPanelQ4K {
+			for b := range nblocks {
+				writeStripSuperBlockQ4K(strip[b*2304:(b+1)*2304], col, wRow[b*wBytes:(b+1)*wBytes])
+			}
+			return
+		}
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
 			dW := ggmlFp16LE(wb[0], wb[1])

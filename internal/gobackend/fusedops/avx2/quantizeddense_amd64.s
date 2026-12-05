@@ -7,11 +7,13 @@
 // Read-only scalar 32-bit constants broadcast via VPBROADCASTD:
 //   +0: 0x00010001 (int16 pairs of 1 for VPMADDWD)
 //   +4: 0x7F7F7F7F (7-bit mask for overflow-free 8-bit unsigned split)
-//   +8: 0x0F0F0F0F (4-bit nibble mask for QuantizedPanelUint4F16)
+//   +8:  0x0F0F0F0F (4-bit nibble mask for QuantizedPanelUint4F16 / Q4K)
+//   +12: 0x3F3F3F3F (6-bit scale mask for QuantizedPanelQ4K)
 DATA ·qdAVX2Consts+0(SB)/4, $0x00010001
 DATA ·qdAVX2Consts+4(SB)/4, $0x7F7F7F7F
 DATA ·qdAVX2Consts+8(SB)/4, $0x0F0F0F0F
-GLOBL ·qdAVX2Consts(SB), RODATA|NOPTR, $12
+DATA ·qdAVX2Consts+12(SB)/4, $0x3F3F3F3F
+GLOBL ·qdAVX2Consts(SB), RODATA|NOPTR, $16
 
 #define AVX2_3x16_QUAD_NARROW \
 	VMOVDQU 0(SI), Y12; \
@@ -1577,5 +1579,390 @@ q8k_avx2_zero16:
 	ADDQ $128, DX
 	DECQ CX
 	JNZ q8k_avx2_super_loop
+	VZEROUPPER
+	RET
+
+// ============================================================================
+// QuantizedPanelQ4K AVX2 kernels (2304 B / 16-col x 256-K super-block)
+// ============================================================================
+
+#define AVX2_3x16_APPLY_MW_SUB \
+	VBROADCASTSS 4(R11), Y14; \
+	VFNMADD231PS Y12, Y14, Y0; \
+	VFNMADD231PS Y13, Y14, Y1; \
+	VBROADCASTSS 4(R11)(R12*1), Y14; \
+	VFNMADD231PS Y12, Y14, Y2; \
+	VFNMADD231PS Y13, Y14, Y3; \
+	VBROADCASTSS 4(R11)(R12*2), Y14; \
+	VFNMADD231PS Y12, Y14, Y4; \
+	VFNMADD231PS Y13, Y14, Y5
+
+#define AVX2_3x16_U4_PAIR_STEP(WOFF, XOFF) \
+	VMOVDQU WOFF(SI), Y12; \
+	VPBROADCASTD ·qdAVX2Consts+8(SB), Y14; \
+	VPAND Y14, Y12, Y12; \
+	VPBROADCASTD XOFF(R8), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y6, Y6; \
+	VPBROADCASTD XOFF(R8)(R9*1), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y8, Y8; \
+	VPBROADCASTD XOFF(R8)(R9*2), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y10, Y10; \
+	VMOVDQU WOFF(SI), Y12; \
+	VPSRLD $4, Y12, Y12; \
+	VPBROADCASTD ·qdAVX2Consts+8(SB), Y14; \
+	VPAND Y14, Y12, Y12; \
+	VPBROADCASTD (XOFF+4)(R8), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y6, Y6; \
+	VPBROADCASTD (XOFF+4)(R8)(R9*1), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y8, Y8; \
+	VPBROADCASTD (XOFF+4)(R8)(R9*2), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y10, Y10; \
+	VMOVDQU (WOFF+32)(SI), Y12; \
+	VPBROADCASTD ·qdAVX2Consts+8(SB), Y14; \
+	VPAND Y14, Y12, Y12; \
+	VPBROADCASTD XOFF(R8), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y7, Y7; \
+	VPBROADCASTD XOFF(R8)(R9*1), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y9, Y9; \
+	VPBROADCASTD XOFF(R8)(R9*2), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y11, Y11; \
+	VMOVDQU (WOFF+32)(SI), Y12; \
+	VPSRLD $4, Y12, Y12; \
+	VPBROADCASTD ·qdAVX2Consts+8(SB), Y14; \
+	VPAND Y14, Y12, Y12; \
+	VPBROADCASTD (XOFF+4)(R8), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y7, Y7; \
+	VPBROADCASTD (XOFF+4)(R8)(R9*1), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y9, Y9; \
+	VPBROADCASTD (XOFF+4)(R8)(R9*2), Y13; \
+	VPMADDUBSW Y13, Y12, Y14; VPMADDWD Y15, Y14, Y14; VPADDD Y14, Y11, Y11
+
+#define AVX2_3x16_U4_SUB32 \
+	VPXOR Y6, Y6, Y6; \
+	VPXOR Y7, Y7, Y7; \
+	VPXOR Y8, Y8, Y8; \
+	VPXOR Y9, Y9, Y9; \
+	VPXOR Y10, Y10, Y10; \
+	VPXOR Y11, Y11, Y11; \
+	AVX2_3x16_U4_PAIR_STEP(0, 0); \
+	AVX2_3x16_U4_PAIR_STEP(64, 8); \
+	AVX2_3x16_U4_PAIR_STEP(128, 16); \
+	AVX2_3x16_U4_PAIR_STEP(192, 24); \
+	ADDQ $256, SI; \
+	ADDQ $32, R8
+
+#define AVX2_3x16_Q4K_LO(S_IDX) \
+	AVX2_3x16_U4_SUB32; \
+	VPBROADCASTD ·qdAVX2Consts+12(SB), Y14; \
+	VPMOVZXBD (64+S_IDX*16)(DI), Y12; \
+	VPMOVZXBD (64+S_IDX*16+8)(DI), Y13; \
+	VPAND Y14, Y12, Y12; \
+	VPAND Y14, Y13, Y13; \
+	VCVTDQ2PS Y12, Y12; \
+	VCVTDQ2PS Y13, Y13; \
+	VCVTPH2PS 0(DI), Y14; \
+	VMULPS Y14, Y12, Y12; \
+	VCVTPH2PS 16(DI), Y14; \
+	VMULPS Y14, Y13, Y13; \
+	AVX2_3x16_APPLY_DW; \
+	VPBROADCASTD ·qdAVX2Consts+12(SB), Y14; \
+	VPMOVZXBD (128+S_IDX*16)(DI), Y12; \
+	VPMOVZXBD (128+S_IDX*16+8)(DI), Y13; \
+	VPAND Y14, Y12, Y12; \
+	VPAND Y14, Y13, Y13; \
+	VCVTDQ2PS Y12, Y12; \
+	VCVTDQ2PS Y13, Y13; \
+	VCVTPH2PS 32(DI), Y14; \
+	VMULPS Y14, Y12, Y12; \
+	VCVTPH2PS 48(DI), Y14; \
+	VMULPS Y14, Y13, Y13; \
+	AVX2_3x16_APPLY_MW_SUB; \
+	ADDQ $8, R11
+
+#define AVX2_3x16_Q4K_HI(K_IDX) \
+	AVX2_3x16_U4_SUB32; \
+	VPBROADCASTD ·qdAVX2Consts+8(SB), Y14; \
+	VPMOVZXBD (192+K_IDX*16)(DI), Y12; \
+	VPMOVZXBD (192+K_IDX*16+8)(DI), Y13; \
+	VPAND Y14, Y12, Y12; \
+	VPAND Y14, Y13, Y13; \
+	VPMOVZXBD (64+K_IDX*16)(DI), Y14; \
+	VPSRLD $6, Y14, Y14; \
+	VPSLLD $4, Y14, Y14; \
+	VPOR Y14, Y12, Y12; \
+	VPMOVZXBD (64+K_IDX*16+8)(DI), Y14; \
+	VPSRLD $6, Y14, Y14; \
+	VPSLLD $4, Y14, Y14; \
+	VPOR Y14, Y13, Y13; \
+	VCVTDQ2PS Y12, Y12; \
+	VCVTDQ2PS Y13, Y13; \
+	VCVTPH2PS 0(DI), Y14; \
+	VMULPS Y14, Y12, Y12; \
+	VCVTPH2PS 16(DI), Y14; \
+	VMULPS Y14, Y13, Y13; \
+	AVX2_3x16_APPLY_DW; \
+	VPMOVZXBD (192+K_IDX*16)(DI), Y12; \
+	VPMOVZXBD (192+K_IDX*16+8)(DI), Y13; \
+	VPSRLD $4, Y12, Y12; \
+	VPSRLD $4, Y13, Y13; \
+	VPMOVZXBD (128+K_IDX*16)(DI), Y14; \
+	VPSRLD $6, Y14, Y14; \
+	VPSLLD $4, Y14, Y14; \
+	VPOR Y14, Y12, Y12; \
+	VPMOVZXBD (128+K_IDX*16+8)(DI), Y14; \
+	VPSRLD $6, Y14, Y14; \
+	VPSLLD $4, Y14, Y14; \
+	VPOR Y14, Y13, Y13; \
+	VCVTDQ2PS Y12, Y12; \
+	VCVTDQ2PS Y13, Y13; \
+	VCVTPH2PS 32(DI), Y14; \
+	VMULPS Y14, Y12, Y12; \
+	VCVTPH2PS 48(DI), Y14; \
+	VMULPS Y14, Y13, Y13; \
+	AVX2_3x16_APPLY_MW_SUB; \
+	ADDQ $8, R11
+
+// ============================================================================
+// func quantizedPanelKernel3x16Q4KAVX2Asm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     qxRowBytes int,           // +8(FP)
+//     dxPairPtr unsafe.Pointer, // +16(FP)
+//     dxRowBytes int,           // +24(FP)
+//     stripPtr unsafe.Pointer,  // +32(FP)
+//     biasPtr unsafe.Pointer,   // +40(FP)
+//     outPtr unsafe.Pointer,    // +48(FP)
+//     outRowBytes int,          // +56(FP)
+//     numSuperBlocks int,       // +64(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel3x16Q4KAVX2Asm(SB), NOSPLIT, $0-72
+	MOVQ qxPtr+0(FP), R8
+	MOVQ qxRowBytes+8(FP), R9
+	MOVQ dxPairPtr+16(FP), R11
+	MOVQ dxRowBytes+24(FP), R12
+	MOVQ stripPtr+32(FP), SI
+	MOVQ numSuperBlocks+64(FP), CX
+
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2
+	VXORPS Y3, Y3, Y3
+	VXORPS Y4, Y4, Y4
+	VXORPS Y5, Y5, Y5
+
+	TESTQ CX, CX
+	JLE qd3x16q4k_epilogue
+
+	VPBROADCASTD ·qdAVX2Consts+0(SB), Y15
+
+qd3x16q4k_super_loop:
+	MOVQ SI, DI
+	ADDQ $256, SI
+
+	AVX2_3x16_Q4K_LO(0)
+	AVX2_3x16_Q4K_LO(1)
+	AVX2_3x16_Q4K_LO(2)
+	AVX2_3x16_Q4K_LO(3)
+	AVX2_3x16_Q4K_HI(0)
+	AVX2_3x16_Q4K_HI(1)
+	AVX2_3x16_Q4K_HI(2)
+	AVX2_3x16_Q4K_HI(3)
+
+	DECQ CX
+	JNZ qd3x16q4k_super_loop
+
+qd3x16q4k_epilogue:
+	MOVQ biasPtr+40(FP), BX
+	MOVQ outPtr+48(FP), R8
+	MOVQ outRowBytes+56(FP), R9
+
+	TESTQ BX, BX
+	JZ qd3x16q4k_store
+
+	VMOVUPS 0(BX), Y12
+	VMOVUPS 32(BX), Y13
+	VADDPS Y12, Y0, Y0
+	VADDPS Y13, Y1, Y1
+	VADDPS Y12, Y2, Y2
+	VADDPS Y13, Y3, Y3
+	VADDPS Y12, Y4, Y4
+	VADDPS Y13, Y5, Y5
+
+qd3x16q4k_store:
+	VMOVUPS Y0, 0(R8)
+	VMOVUPS Y1, 32(R8)
+	VMOVUPS Y2, 0(R8)(R9*1)
+	VMOVUPS Y3, 32(R8)(R9*1)
+	VMOVUPS Y4, 0(R8)(R9*2)
+	VMOVUPS Y5, 32(R8)(R9*2)
+	VZEROUPPER
+	RET
+
+#define AVX2_1x16_U4_PAIR_STEP(WOFF, XOFF) \
+	VMOVDQU WOFF(SI), Y8; \
+	VMOVDQU (WOFF+32)(SI), Y9; \
+	VPAND Y14, Y8, Y10; \
+	VPAND Y14, Y9, Y11; \
+	VPSRLD $4, Y8, Y8; \
+	VPSRLD $4, Y9, Y9; \
+	VPAND Y14, Y8, Y8; \
+	VPAND Y14, Y9, Y9; \
+	VPBROADCASTD XOFF(R8), Y12; \
+	VPBROADCASTD (XOFF+4)(R8), Y13; \
+	VPMADDUBSW Y12, Y10, Y10; \
+	VPMADDUBSW Y12, Y11, Y11; \
+	VPMADDWD Y15, Y10, Y10; \
+	VPMADDWD Y15, Y11, Y11; \
+	VPADDD Y10, Y6, Y6; \
+	VPADDD Y11, Y7, Y7; \
+	VPMADDUBSW Y13, Y8, Y8; \
+	VPMADDUBSW Y13, Y9, Y9; \
+	VPMADDWD Y15, Y8, Y8; \
+	VPMADDWD Y15, Y9, Y9; \
+	VPADDD Y8, Y6, Y6; \
+	VPADDD Y9, Y7, Y7
+
+#define AVX2_1x16_U4_SUB32 \
+	VPXOR Y6, Y6, Y6; \
+	VPXOR Y7, Y7, Y7; \
+	AVX2_1x16_U4_PAIR_STEP(0, 0); \
+	AVX2_1x16_U4_PAIR_STEP(64, 8); \
+	AVX2_1x16_U4_PAIR_STEP(128, 16); \
+	AVX2_1x16_U4_PAIR_STEP(192, 24); \
+	ADDQ $256, SI; \
+	ADDQ $32, R8
+
+#define AVX2_1x16_Q4K_LO(S_IDX, DXSUM_OFF) \
+	AVX2_1x16_U4_SUB32; \
+	VPBROADCASTD ·qdAVX2Consts+12(SB), Y12; \
+	VPMOVZXBD (64+S_IDX*16)(DI), Y8; \
+	VPMOVZXBD (64+S_IDX*16+8)(DI), Y9; \
+	VPAND Y12, Y8, Y8; \
+	VPAND Y12, Y9, Y9; \
+	VPMULLD Y8, Y6, Y6; \
+	VPMULLD Y9, Y7, Y7; \
+	VPADDD Y6, Y2, Y2; \
+	VPADDD Y7, Y3, Y3; \
+	VPMOVZXBD (128+S_IDX*16)(DI), Y10; \
+	VPMOVZXBD (128+S_IDX*16+8)(DI), Y11; \
+	VPAND Y12, Y10, Y10; \
+	VPAND Y12, Y11, Y11; \
+	VCVTDQ2PS Y10, Y10; \
+	VCVTDQ2PS Y11, Y11; \
+	VBROADCASTSS DXSUM_OFF(R11), Y13; \
+	VFMADD231PS Y10, Y13, Y4; \
+	VFMADD231PS Y11, Y13, Y5
+
+#define AVX2_1x16_Q4K_HI(K_IDX, DXSUM_OFF) \
+	AVX2_1x16_U4_SUB32; \
+	VPMOVZXBD (192+K_IDX*16)(DI), Y8; \
+	VPMOVZXBD (192+K_IDX*16+8)(DI), Y9; \
+	VPAND Y14, Y8, Y10; \
+	VPAND Y14, Y9, Y11; \
+	VPMOVZXBD (64+K_IDX*16)(DI), Y12; \
+	VPMOVZXBD (64+K_IDX*16+8)(DI), Y13; \
+	VPSRLD $6, Y12, Y12; \
+	VPSRLD $6, Y13, Y13; \
+	VPSLLD $4, Y12, Y12; \
+	VPSLLD $4, Y13, Y13; \
+	VPOR Y12, Y10, Y10; \
+	VPOR Y13, Y11, Y11; \
+	VPMULLD Y10, Y6, Y6; \
+	VPMULLD Y11, Y7, Y7; \
+	VPADDD Y6, Y2, Y2; \
+	VPADDD Y7, Y3, Y3; \
+	VPSRLD $4, Y8, Y8; \
+	VPSRLD $4, Y9, Y9; \
+	VPMOVZXBD (128+K_IDX*16)(DI), Y12; \
+	VPMOVZXBD (128+K_IDX*16+8)(DI), Y13; \
+	VPSRLD $6, Y12, Y12; \
+	VPSRLD $6, Y13, Y13; \
+	VPSLLD $4, Y12, Y12; \
+	VPSLLD $4, Y13, Y13; \
+	VPOR Y12, Y8, Y8; \
+	VPOR Y13, Y9, Y9; \
+	VCVTDQ2PS Y8, Y8; \
+	VCVTDQ2PS Y9, Y9; \
+	VBROADCASTSS DXSUM_OFF(R11), Y13; \
+	VFMADD231PS Y8, Y13, Y4; \
+	VFMADD231PS Y9, Y13, Y5
+
+// ============================================================================
+// func quantizedPanelKernel1x16Q4KAVX2Asm(
+//     qxPtr unsafe.Pointer,     // +0(FP)
+//     dxPairPtr unsafe.Pointer, // +8(FP)
+//     stripPtr unsafe.Pointer,  // +16(FP)
+//     biasPtr unsafe.Pointer,   // +24(FP)
+//     outPtr unsafe.Pointer,    // +32(FP)
+//     numSuperBlocks int,       // +40(FP)
+// )
+// ============================================================================
+TEXT ·quantizedPanelKernel1x16Q4KAVX2Asm(SB), NOSPLIT, $0-48
+	MOVQ qxPtr+0(FP), R8
+	MOVQ dxPairPtr+8(FP), R11
+	MOVQ stripPtr+16(FP), SI
+	MOVQ numSuperBlocks+40(FP), CX
+
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+
+	TESTQ CX, CX
+	JLE qd1x16q4k_epilogue
+
+	VPBROADCASTD ·qdAVX2Consts+0(SB), Y15
+	VPBROADCASTD ·qdAVX2Consts+8(SB), Y14
+
+qd1x16q4k_super_loop:
+	MOVQ SI, DI
+	ADDQ $256, SI
+
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VXORPS Y4, Y4, Y4
+	VXORPS Y5, Y5, Y5
+
+	AVX2_1x16_Q4K_LO(0, 4)
+	AVX2_1x16_Q4K_LO(1, 12)
+	AVX2_1x16_Q4K_LO(2, 20)
+	AVX2_1x16_Q4K_LO(3, 28)
+	AVX2_1x16_Q4K_HI(0, 36)
+	AVX2_1x16_Q4K_HI(1, 44)
+	AVX2_1x16_Q4K_HI(2, 52)
+	AVX2_1x16_Q4K_HI(3, 60)
+
+	VCVTDQ2PS Y2, Y2
+	VCVTDQ2PS Y3, Y3
+	VCVTPH2PS 0(DI), Y10
+	VCVTPH2PS 16(DI), Y11
+	VBROADCASTSS 0(R11), Y12
+	VMULPS Y12, Y10, Y10
+	VMULPS Y12, Y11, Y11
+	VFMADD231PS Y10, Y2, Y0
+	VFMADD231PS Y11, Y3, Y1
+
+	VCVTPH2PS 32(DI), Y10
+	VCVTPH2PS 48(DI), Y11
+	VFNMADD231PS Y10, Y4, Y0
+	VFNMADD231PS Y11, Y5, Y1
+
+	ADDQ $64, R11
+	DECQ CX
+	JNZ qd1x16q4k_super_loop
+
+qd1x16q4k_epilogue:
+	MOVQ biasPtr+24(FP), BX
+	MOVQ outPtr+32(FP), R8
+
+	TESTQ BX, BX
+	JZ qd1x16q4k_store
+
+	VMOVUPS 0(BX), Y12
+	VMOVUPS 32(BX), Y13
+	VADDPS Y12, Y0, Y0
+	VADDPS Y13, Y1, Y1
+
+qd1x16q4k_store:
+	VMOVUPS Y0, 0(R8)
+	VMOVUPS Y1, 32(R8)
 	VZEROUPPER
 	RET

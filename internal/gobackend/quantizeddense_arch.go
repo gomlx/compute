@@ -41,6 +41,16 @@ const (
 	//   [32 B float16 d_w for 2p][32 B float16 d_w for 2p+1]
 	// The offset is reconstructed on the fly as m_w = SymOffset * d_w (e.g. -128 for Q8_0, -32 for Q6_K).
 	QuantizedPanelUint8F16Sym
+
+	// QuantizedPanelQ4K is the exact-size (1.00x raw Q4_K, 2304 B = 36*64 B) K4-interleaved
+	// super-block layout for 256-value Q4_K super-blocks (8 sub-blocks of 32 values, quads == 8):
+	// per super-block (16 cols x 256 K):
+	//   [0..31]:    32 B float16 d[16]     (super-block scale per col)
+	//   [32..63]:   32 B float16 dmin[16]  (super-block min scale per col, positive; subtracted in dot)
+	//   [64..255]:  192 B packed 6-bit scales/mins: 12 x 16-byte vectors (GGML Q4_K scales[0..11]
+	//               transposed across the 16 columns so byte j for col c is at offset 64+j*16+c)
+	//   [256..2303]: 8 x 256 B K4-interleaved packed uint4 weights (same nibble layout as Uint4F16).
+	QuantizedPanelQ4K
 )
 
 // QuantizedPanelStripSubBlockBytes returns the byte size of one sub-block in a 16-column strip
@@ -59,6 +69,8 @@ func QuantizedPanelStripBytes(format QuantizedPanelFormat, numSubBlocks, quadsPe
 		return numSubBlocks * (quadsPerSubBlk*64 + 64)
 	case QuantizedPanelUint8F16Sym:
 		return (numSubBlocks / 2) * (2*quadsPerSubBlk*64 + 64)
+	case QuantizedPanelQ4K:
+		return (numSubBlocks / 8) * 2304
 	default:
 		return numSubBlocks * QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
 	}
@@ -294,6 +306,67 @@ func ExecQuantizedPanelGEMMScalar(cfg *QuantizedPanelGEMMConfig) {
 								dw := readF16(pb, dwOff+2*c)
 								accF32[c] += (dx*dw)*float32(dot[c]) + dxSum*(symOff*dw)
 							}
+						}
+					}
+
+				case QuantizedPanelQ4K:
+					const (
+						superBytes = 2304
+						scOff      = 64
+						wBaseOff   = 256
+					)
+					numSuper := cfg.NumSubBlocks / 8
+					for sbIdx := range numSuper {
+						sb := strip[sbIdx*superBytes : (sbIdx+1)*superBytes]
+						var dCol, dminCol [QuantizedPanelStripCols]float32
+						for c := range validCols {
+							dCol[c] = readF16(sb, 2*c)
+							dminCol[c] = readF16(sb, 32+2*c)
+						}
+						dx := dxRow[2*(sbIdx*8)]
+						var sumScDot [QuantizedPanelStripCols]int32
+						var sumM [QuantizedPanelStripCols]float32
+						for sIdx := range 8 {
+							b := sbIdx*8 + sIdx
+							dxSum := dxRow[2*b+1]
+							qxSub := qxRow[b*32 : (b+1)*32]
+							wSub := sb[wBaseOff+sIdx*256 : wBaseOff+(sIdx+1)*256]
+
+							var dot [QuantizedPanelStripCols]int32
+							for p := range 4 {
+								pOff := p * 64
+								xe0 := int32(qxSub[8*p+0])
+								xe1 := int32(qxSub[8*p+1])
+								xe2 := int32(qxSub[8*p+2])
+								xe3 := int32(qxSub[8*p+3])
+								xo0 := int32(qxSub[8*p+4])
+								xo1 := int32(qxSub[8*p+5])
+								xo2 := int32(qxSub[8*p+6])
+								xo3 := int32(qxSub[8*p+7])
+								for c := range validCols {
+									wOff := pOff + 4*c
+									b0, b1, b2, b3 := wSub[wOff+0], wSub[wOff+1], wSub[wOff+2], wSub[wOff+3]
+									dot[c] += int32(b0&0x0F)*xe0 + int32(b1&0x0F)*xe1 + int32(b2&0x0F)*xe2 + int32(b3&0x0F)*xe3 +
+										int32(b0>>4)*xo0 + int32(b1>>4)*xo1 + int32(b2>>4)*xo2 + int32(b3>>4)*xo3
+								}
+							}
+							for c := range validCols {
+								var sc, m uint8
+								if sIdx < 4 {
+									sc = sb[scOff+sIdx*16+c] & 0x3F
+									m = sb[scOff+(sIdx+4)*16+c] & 0x3F
+								} else {
+									k := sIdx - 4
+									b8 := sb[scOff+(8+k)*16+c]
+									sc = (b8 & 0x0F) | ((sb[scOff+k*16+c] & 0xC0) >> 2)
+									m = (b8 >> 4) | ((sb[scOff+(4+k)*16+c] & 0xC0) >> 2)
+								}
+								sumScDot[c] += int32(sc) * dot[c]
+								sumM[c] += float32(m) * dxSum
+							}
+						}
+						for c := range validCols {
+							accF32[c] += (dx*dCol[c])*float32(sumScDot[c]) - dminCol[c]*sumM[c]
 						}
 					}
 

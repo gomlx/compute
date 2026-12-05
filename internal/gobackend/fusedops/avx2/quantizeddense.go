@@ -128,6 +128,29 @@ func quantizedPanelKernel1x16Uint8F16SymAVX2Asm(
 )
 
 //go:noescape
+func quantizedPanelKernel3x16Q4KAVX2Asm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numSuperBlocks int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Q4KAVX2Asm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSuperBlocks int,
+)
+
+//go:noescape
 func quantizeGGMLQ8_0RowsAVX2Asm(
 	xPtr unsafe.Pointer,
 	qxPtr unsafe.Pointer,
@@ -175,6 +198,7 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 	format := cfg.Format
 	numSubBlocks := cfg.NumSubBlocks
 	numPairs := numSubBlocks / 2
+	numSuperBlocks := numSubBlocks / 8
 	quads := cfg.QuadsPerSubBlk
 	symOffset := cfg.SymOffset
 
@@ -186,6 +210,8 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 			quantizedPanelKernel3x16Uint8F16AVX2Asm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, wideFlag)
 		case gobackend.QuantizedPanelUint8F16Sym:
 			quantizedPanelKernel3x16Uint8F16SymAVX2Asm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, wideFlag, symOffset)
+		case gobackend.QuantizedPanelQ4K:
+			quantizedPanelKernel3x16Q4KAVX2Asm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSuperBlocks)
 		default:
 			quantizedPanelKernel3x16AVX2Asm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, wideFlag)
 		}
@@ -199,6 +225,8 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 			quantizedPanelKernel1x16Uint8F16AVX2Asm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, wideFlag)
 		case gobackend.QuantizedPanelUint8F16Sym:
 			quantizedPanelKernel1x16Uint8F16SymAVX2Asm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, wideFlag, symOffset)
+		case gobackend.QuantizedPanelQ4K:
+			quantizedPanelKernel1x16Q4KAVX2Asm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSuperBlocks)
 		default:
 			quantizedPanelKernel1x16AVX2Asm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, wideFlag)
 		}

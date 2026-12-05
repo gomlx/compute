@@ -218,13 +218,19 @@ func TestQuantizedPanelGEMMAVX2_CompactFormats(t *testing.T) {
 		{"Uint8F16_wide", gobackend.QuantizedPanelUint8F16, true, 0},
 		{"Uint8F16Sym_narrow", gobackend.QuantizedPanelUint8F16Sym, false, -32},
 		{"Uint8F16Sym_wide", gobackend.QuantizedPanelUint8F16Sym, true, -128},
+		{"Q4K", gobackend.QuantizedPanelQ4K, false, 0},
 	}
 
 	for _, tc := range cases {
-		for _, quads := range []int{4, 8, 6} {
+		quadList := []int{4, 8, 6}
+		numSubBlocks := 4
+		if tc.format == gobackend.QuantizedPanelQ4K {
+			quadList = []int{8}
+			numSubBlocks = 16
+		}
+		for _, quads := range quadList {
 			for _, M := range []int{1, 2, 3, 7} {
 				for _, N := range []int{1, 15, 16, 17, 33} {
-					const numSubBlocks = 4
 					kPadded := numSubBlocks * quads * 4
 					qx := make([]int8, M*kPadded)
 					for i := range qx {
@@ -232,9 +238,13 @@ func TestQuantizedPanelGEMMAVX2_CompactFormats(t *testing.T) {
 					}
 					dxPairs := make([]float32, M*numSubBlocks*2)
 					for i := range M * numSubBlocks {
-						dx := float32((i%5)+1) * 0.02
 						m := i / numSubBlocks
 						b := i % numSubBlocks
+						dxKey := i
+						if tc.format == gobackend.QuantizedPanelQ4K {
+							dxKey = m*(numSubBlocks/8) + (b / 8)
+						}
+						dx := float32((dxKey%5)+1) * 0.02
 						var sumQ int32
 						for k := range quads * 4 {
 							sumQ += int32(qx[m*kPadded+b*quads*4+k])
@@ -314,6 +324,32 @@ func TestQuantizedPanelGEMMAVX2_CompactFormats(t *testing.T) {
 									for c := range validC {
 										dw := float16.FromFloat32(float32((c%5)+1+half) * 0.015).Bits()
 										binary.LittleEndian.PutUint16(pb[2*wBytes+half*32+2*c:], dw)
+									}
+								}
+							}
+						case gobackend.QuantizedPanelQ4K:
+							for sbIdx := range numSubBlocks / 8 {
+								sb := strip[sbIdx*2304 : (sbIdx+1)*2304]
+								for c := range validC {
+									d := float16.FromFloat32(float32((c%5)+1) * 0.01).Bits()
+									dmin := float16.FromFloat32(float32((c%3)+1) * 0.008).Bits()
+									binary.LittleEndian.PutUint16(sb[2*c:], d)
+									binary.LittleEndian.PutUint16(sb[32+2*c:], dmin)
+									for j := range 12 {
+										sb[64+j*16+c] = uint8((s*37 + sbIdx*19 + j*23 + c*11 + 5) & 0xFF)
+									}
+								}
+								for sIdx := range 8 {
+									wSub := sb[256+sIdx*256 : 256+(sIdx+1)*256]
+									for p := range 4 {
+										for c := range validC {
+											off := p*64 + 4*c
+											for k := range 4 {
+												lo := uint8((s*7 + sbIdx*13 + sIdx*5 + p*3 + c + k) & 0x0F)
+												hi := uint8((s*11 + sbIdx*17 + sIdx*3 + p*7 + c*2 + k) & 0x0F)
+												wSub[off+k] = lo | (hi << 4)
+											}
+										}
 									}
 								}
 							}

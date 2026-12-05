@@ -136,6 +136,32 @@ func quantizedPanelKernel1x32Uint8F16SymAVX512VNNIAsm(
 )
 
 //go:noescape
+func quantizedPanelKernel6x32Q4KAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numSuperBlocks int,
+	numMBlocks int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x32Q4KAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSuperBlocks int,
+)
+
+//go:noescape
 func quantizeGGMLQ8_0RowsAVX512Asm(
 	xPtr unsafe.Pointer,
 	qxPtr unsafe.Pointer,
@@ -180,6 +206,7 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 	format := cfg.Format
 	numSubBlocks := cfg.NumSubBlocks
 	numPairs := numSubBlocks / 2
+	numSuperBlocks := numSubBlocks / 8
 	quads := cfg.QuadsPerSubBlk
 	symOffset := cfg.SymOffset
 
@@ -191,6 +218,8 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 			quantizedPanelKernel6x32Uint8F16AVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
 		case gobackend.QuantizedPanelUint8F16Sym:
 			quantizedPanelKernel6x32Uint8F16SymAVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, symOffset)
+		case gobackend.QuantizedPanelQ4K:
+			quantizedPanelKernel6x32Q4KAVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSuperBlocks, numMBlocks)
 		default:
 			quantizedPanelKernel6x32AVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
 		}
@@ -204,6 +233,8 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 			quantizedPanelKernel1x32Uint8F16AVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSubBlocks, quads)
 		case gobackend.QuantizedPanelUint8F16Sym:
 			quantizedPanelKernel1x32Uint8F16SymAVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numPairs, quads, symOffset)
+		case gobackend.QuantizedPanelQ4K:
+			quantizedPanelKernel1x32Q4KAVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSuperBlocks)
 		default:
 			quantizedPanelKernel1x32AVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSubBlocks, quads)
 		}

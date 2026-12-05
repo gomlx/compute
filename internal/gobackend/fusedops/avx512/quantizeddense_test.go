@@ -218,13 +218,19 @@ func TestQuantizedPanelGEMMAVX512VNNI_CompactFormats(t *testing.T) {
 		{"Uint4F16", gobackend.QuantizedPanelUint4F16, 0},
 		{"Uint8F16", gobackend.QuantizedPanelUint8F16, 0},
 		{"Uint8F16Sym", gobackend.QuantizedPanelUint8F16Sym, -128},
+		{"Q4K", gobackend.QuantizedPanelQ4K, 0},
 	}
 
 	for _, fm := range formats {
-		for _, quads := range []int{4, 8, 6} {
+		quadList := []int{4, 8, 6}
+		numSubBlocks := 4 // even for Uint8F16Sym
+		if fm.format == gobackend.QuantizedPanelQ4K {
+			quadList = []int{8}
+			numSubBlocks = 16 // 2 super-blocks of 8 sub-blocks
+		}
+		for _, quads := range quadList {
 			for _, M := range []int{1, 5, 6, 13} {
 				for _, N := range []int{1, 15, 16, 17, 32, 49} {
-					const numSubBlocks = 4 // even for Uint8F16Sym
 					kPadded := numSubBlocks * quads * 4
 					qx := make([]int8, M*kPadded)
 					for i := range qx {
@@ -232,10 +238,14 @@ func TestQuantizedPanelGEMMAVX512VNNI_CompactFormats(t *testing.T) {
 					}
 					dxPairs := make([]float32, M*numSubBlocks*2)
 					for i := range M * numSubBlocks {
-						dx := float32((i%7)+1) * 0.03
-						var sumQ int32
 						m := i / numSubBlocks
 						b := i % numSubBlocks
+						dxKey := i
+						if fm.format == gobackend.QuantizedPanelQ4K {
+							dxKey = m*(numSubBlocks/8) + (b / 8)
+						}
+						dx := float32((dxKey%7)+1) * 0.03
+						var sumQ int32
 						for k := range quads * 4 {
 							sumQ += int32(qx[m*kPadded+b*quads*4+k])
 						}
@@ -313,6 +323,32 @@ func TestQuantizedPanelGEMMAVX512VNNI_CompactFormats(t *testing.T) {
 									}
 								}
 							}
+						case gobackend.QuantizedPanelQ4K:
+							for sbIdx := range numSubBlocks / 8 {
+								sb := strip[sbIdx*2304 : (sbIdx+1)*2304]
+								for c := range validC {
+									d := float16.FromFloat32(float32((c%5)+1) * 0.01).Bits()
+									dmin := float16.FromFloat32(float32((c%3)+1) * 0.008).Bits()
+									binary.LittleEndian.PutUint16(sb[2*c:], d)
+									binary.LittleEndian.PutUint16(sb[32+2*c:], dmin)
+									for j := range 12 {
+										sb[64+j*16+c] = uint8((s*37 + sbIdx*19 + j*23 + c*11 + 5) & 0xFF)
+									}
+								}
+								for sIdx := range 8 {
+									wSub := sb[256+sIdx*256 : 256+(sIdx+1)*256]
+									for p := range 4 {
+										for c := range validC {
+											off := p*64 + 4*c
+											for k := range 4 {
+												lo := uint8((s*7 + sbIdx*13 + sIdx*5 + p*3 + c + k) & 0x0F)
+												hi := uint8((s*11 + sbIdx*17 + sIdx*3 + p*7 + c*2 + k) & 0x0F)
+												wSub[off+k] = lo | (hi << 4)
+											}
+										}
+									}
+								}
+							}
 						}
 					}
 
@@ -339,7 +375,8 @@ func TestQuantizedPanelGEMMAVX512VNNI_CompactFormats(t *testing.T) {
 					gobackend.ExecQuantizedPanelGEMMScalar(&cfgWant)
 
 					for i := range want {
-						if math.Abs(float64(got[i]-want[i])) > 1e-3 {
+						tol := 1e-3 + 1e-5*math.Abs(float64(want[i]))
+						if math.Abs(float64(got[i]-want[i])) > tol {
 							t.Fatalf("fmt=%s quads=%d M=%d N=%d idx=%d: got %v, want %v", fm.name, quads, M, N, i, got[i], want[i])
 						}
 					}

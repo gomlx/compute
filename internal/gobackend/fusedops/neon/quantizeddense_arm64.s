@@ -124,6 +124,56 @@
 #define USHR_16B_4(Vd, Vn) \
 	WORD $(0x6F0C0400 | ((Vn)<<5) | (Vd))
 
+// FMLS Vd.4S, Vn.4S, Vm.4S (Vd.4S -= Vn.4S * Vm.4S)
+#define FMLS_4S(Vd, Vn, Vm) \
+	WORD $(0x4EA0CC00 | ((Vm)<<16) | ((Vn)<<5) | (Vd))
+
+// FMLS Vd.4S, Vn.4S, Vm.S[lane] (Vm in 0..15)
+#define FMLS_4S_LANE(Vd, Vn, Vm, lane) \
+	WORD $(0x4F805000 | (((lane)&1)<<21) | (((lane)&2)<<10) | ((Vm)<<16) | ((Vn)<<5) | (Vd))
+
+// MLA Vd.4S, Vn.4S, Vm.4S (int32 Vd += Vn * Vm)
+#define MLA_4S(Vd, Vn, Vm) \
+	WORD $(0x4EA09400 | ((Vm)<<16) | ((Vn)<<5) | (Vd))
+
+// MOVI Vd.16B, #0x3F
+#define MOVI_16B_3F(Vd) \
+	WORD $(0x4F01E7E0 | (Vd))
+
+// USHR Vd.16B, Vn.16B, #6
+#define USHR_16B_6(Vd, Vn) \
+	WORD $(0x6F0A0400 | ((Vn)<<5) | (Vd))
+
+// SHL Vd.16B, Vn.16B, #4
+#define SHL_16B_4(Vd, Vn) \
+	WORD $(0x4F0C5400 | ((Vn)<<5) | (Vd))
+
+// ORR Vd.16B, Vn.16B, Vm.16B
+#define ORR_16B(Vd, Vn, Vm) \
+	WORD $(0x4EA01C00 | ((Vm)<<16) | ((Vn)<<5) | (Vd))
+
+// UXTL / UXTL2 unsigned widening helpers (8B->8H, 16B->8H, 4H->4S, 8H->4S)
+#define UXTL_8H_8B(Vd, Vn) \
+	WORD $(0x2F08A400 | ((Vn)<<5) | (Vd))
+
+#define UXTL2_8H_16B(Vd, Vn) \
+	WORD $(0x6F08A400 | ((Vn)<<5) | (Vd))
+
+#define UXTL_4S_4H(Vd, Vn) \
+	WORD $(0x2F10A400 | ((Vn)<<5) | (Vd))
+
+#define UXTL2_4S_8H(Vd, Vn) \
+	WORD $(0x6F10A400 | ((Vn)<<5) | (Vd))
+
+// Widen 16 unsigned bytes in V28.16B in-place into 4x4 uint32 in V28..V31.
+#define WIDEN_U8x16_TO_U32x16_28 \
+	UXTL2_8H_16B(30, 28); \
+	UXTL_8H_8B(28, 28); \
+	UXTL2_4S_8H(31, 30); \
+	UXTL_4S_4H(30, 30); \
+	UXTL2_4S_8H(29, 28); \
+	UXTL_4S_4H(28, 28)
+
 // FCVTL Vd.4S, Vn.4H (low 4 FP16 -> 4 FP32)
 #define FCVTL_4S_4H(Vd, Vn) \
 	WORD $(0x0E217800 | ((Vn)<<5) | (Vd))
@@ -2041,4 +2091,309 @@ q8_k_zero_dx:
 	BNE q8_k_super_loop
 
 q8_k_done:
+	RET
+
+// ============================================================================
+// QuantizedPanelQ4K ARM64 NEON kernels (2304 B / 16-col x 256-K super-block)
+// ============================================================================
+
+#define NEON_3x16_Q4K_DOTS \
+	ZERO_I32_ACC_3x16_NEON; \
+	VLD1.P 16(R12), [V0.B16]; \
+	VLD1.P 16(R13), [V1.B16]; \
+	VLD1.P 16(R14), [V2.B16]; \
+	QUAD_PAIR_STEP_3x16_U4(0, 1); \
+	QUAD_PAIR_STEP_3x16_U4(2, 3); \
+	VLD1.P 16(R12), [V0.B16]; \
+	VLD1.P 16(R13), [V1.B16]; \
+	VLD1.P 16(R14), [V2.B16]; \
+	QUAD_PAIR_STEP_3x16_U4(0, 1); \
+	QUAD_PAIR_STEP_3x16_U4(2, 3); \
+	VLD1.P 8(R15), [V0.S2]; \
+	VLD1.P 8(R16), [V1.S2]; \
+	VLD1.P 8(R17), [V2.S2]
+
+// Given float32 sc[0..15] in V28..V31, multiply int32 dots (converted to float32) by sc,
+// then load d[0..15] from (R22) and apply dx * d * (sc * dot) to V4..V15.
+#define NEON_3x16_Q4K_APPLY_SC \
+	SCVTF_4S(16, 16); SCVTF_4S(17, 17); SCVTF_4S(18, 18); SCVTF_4S(19, 19); \
+	FMUL_4S(16, 16, 28); FMUL_4S(17, 17, 29); FMUL_4S(18, 18, 30); FMUL_4S(19, 19, 31); \
+	SCVTF_4S(20, 20); SCVTF_4S(21, 21); SCVTF_4S(22, 22); SCVTF_4S(23, 23); \
+	FMUL_4S(20, 20, 28); FMUL_4S(21, 21, 29); FMUL_4S(22, 22, 30); FMUL_4S(23, 23, 31); \
+	SCVTF_4S(24, 24); SCVTF_4S(25, 25); SCVTF_4S(26, 26); SCVTF_4S(27, 27); \
+	FMUL_4S(24, 24, 28); FMUL_4S(25, 25, 29); FMUL_4S(26, 26, 30); FMUL_4S(27, 27, 31); \
+	LOAD_F16x16_28(R22); \
+	FMUL_4S_LANE(16, 16, 0, 0); FMUL_4S_LANE(17, 17, 0, 0); FMUL_4S_LANE(18, 18, 0, 0); FMUL_4S_LANE(19, 19, 0, 0); \
+	FMLA_4S(4, 16, 28); FMLA_4S(5, 17, 29); FMLA_4S(6, 18, 30); FMLA_4S(7, 19, 31); \
+	FMUL_4S_LANE(20, 20, 1, 0); FMUL_4S_LANE(21, 21, 1, 0); FMUL_4S_LANE(22, 22, 1, 0); FMUL_4S_LANE(23, 23, 1, 0); \
+	FMLA_4S(8, 20, 28); FMLA_4S(9, 21, 29); FMLA_4S(10, 22, 30); FMLA_4S(11, 23, 31); \
+	FMUL_4S_LANE(24, 24, 2, 0); FMUL_4S_LANE(25, 25, 2, 0); FMUL_4S_LANE(26, 26, 2, 0); FMUL_4S_LANE(27, 27, 2, 0); \
+	FMLA_4S(12, 24, 28); FMLA_4S(13, 25, 29); FMLA_4S(14, 26, 30); FMLA_4S(15, 27, 31)
+
+// Given float32 m[0..15] in V28..V31, load dmin[0..15] from 32(R22) into V16..V19,
+// multiply m * dmin, and subtract (m * dmin) * dxSum from V4..V15.
+#define NEON_3x16_Q4K_APPLY_M \
+	ADD $32, R22, R23; \
+	VLD1 (R23), [V16.H8, V17.H8]; \
+	FCVTL2_4S_8H(19, 17); \
+	FCVTL_4S_4H(18, 17); \
+	FCVTL2_4S_8H(17, 16); \
+	FCVTL_4S_4H(16, 16); \
+	FMUL_4S(28, 28, 16); FMUL_4S(29, 29, 17); FMUL_4S(30, 30, 18); FMUL_4S(31, 31, 19); \
+	FMLS_4S_LANE(4, 28, 0, 1); FMLS_4S_LANE(5, 29, 0, 1); FMLS_4S_LANE(6, 30, 0, 1); FMLS_4S_LANE(7, 31, 0, 1); \
+	FMLS_4S_LANE(8, 28, 1, 1); FMLS_4S_LANE(9, 29, 1, 1); FMLS_4S_LANE(10, 30, 1, 1); FMLS_4S_LANE(11, 31, 1, 1); \
+	FMLS_4S_LANE(12, 28, 2, 1); FMLS_4S_LANE(13, 29, 2, 1); FMLS_4S_LANE(14, 30, 2, 1); FMLS_4S_LANE(15, 31, 2, 1)
+
+#define NEON_3x16_Q4K_LO(S_IDX) \
+	NEON_3x16_Q4K_DOTS; \
+	ADD $(64+S_IDX*16), R22, R23; \
+	VLD1 (R23), [V28.B16]; \
+	MOVI_16B_3F(29); \
+	AND_16B(28, 28, 29); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	SCVTF_4S(28, 28); SCVTF_4S(29, 29); SCVTF_4S(30, 30); SCVTF_4S(31, 31); \
+	NEON_3x16_Q4K_APPLY_SC; \
+	ADD $(128+S_IDX*16), R22, R23; \
+	VLD1 (R23), [V28.B16]; \
+	MOVI_16B_3F(29); \
+	AND_16B(28, 28, 29); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	SCVTF_4S(28, 28); SCVTF_4S(29, 29); SCVTF_4S(30, 30); SCVTF_4S(31, 31); \
+	NEON_3x16_Q4K_APPLY_M
+
+#define NEON_3x16_Q4K_HI(K_IDX) \
+	NEON_3x16_Q4K_DOTS; \
+	ADD $(192+K_IDX*16), R22, R23; \
+	VLD1 (R23), [V28.B16]; \
+	AND_16B(28, 28, 3); \
+	ADD $(64+K_IDX*16), R22, R23; \
+	VLD1 (R23), [V29.B16]; \
+	USHR_16B_6(29, 29); \
+	SHL_16B_4(29, 29); \
+	ORR_16B(28, 28, 29); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	SCVTF_4S(28, 28); SCVTF_4S(29, 29); SCVTF_4S(30, 30); SCVTF_4S(31, 31); \
+	NEON_3x16_Q4K_APPLY_SC; \
+	ADD $(192+K_IDX*16), R22, R23; \
+	VLD1 (R23), [V28.B16]; \
+	USHR_16B_4(28, 28); \
+	ADD $(128+K_IDX*16), R22, R23; \
+	VLD1 (R23), [V29.B16]; \
+	USHR_16B_6(29, 29); \
+	SHL_16B_4(29, 29); \
+	ORR_16B(28, 28, 29); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	SCVTF_4S(28, 28); SCVTF_4S(29, 29); SCVTF_4S(30, 30); SCVTF_4S(31, 31); \
+	NEON_3x16_Q4K_APPLY_M
+
+// func quantizedPanelKernel3x16Q4KNEONAsm(
+//     qxPtr unsafe.Pointer,       // +0(FP)
+//     qxRowBytes int,             // +8(FP)
+//     dxPairPtr unsafe.Pointer,   // +16(FP)
+//     dxRowBytes int,             // +24(FP)
+//     stripPtr unsafe.Pointer,    // +32(FP)
+//     biasPtr unsafe.Pointer,     // +40(FP)
+//     outPtr unsafe.Pointer,      // +48(FP)
+//     outRowBytes int,            // +56(FP)
+//     numSuperBlocks int,         // +64(FP)
+//     numMBlocks int,             // +72(FP)
+// )
+TEXT ·quantizedPanelKernel3x16Q4KNEONAsm(SB), NOSPLIT, $0-80
+	MOVD qxPtr+0(FP), R0
+	MOVD qxRowBytes+8(FP), R1
+	MOVD dxPairPtr+16(FP), R2
+	MOVD dxRowBytes+24(FP), R3
+	MOVD stripPtr+32(FP), R4
+	MOVD biasPtr+40(FP), R5
+	MOVD outPtr+48(FP), R6
+	MOVD outRowBytes+56(FP), R7
+	MOVD numSuperBlocks+64(FP), R8
+	MOVD numMBlocks+72(FP), R10
+
+	CMP $0, R10
+	BLE done_3x16q4k
+
+	MOVI_16B_0F(3)
+
+mblock_loop_3x16q4k:
+	MOVD R0, R12
+	ADD R1, R12, R13
+	ADD R1, R13, R14
+	MOVD R2, R15
+	ADD R3, R15, R16
+	ADD R3, R16, R17
+	MOVD R4, R19
+	MOVD R8, R20
+
+	CBZ R5, zero_acc_3x16q4k
+	VLD1 (R5), [V4.S4, V5.S4, V6.S4, V7.S4]
+	VMOV V4.B16, V8.B16;  VMOV V5.B16, V9.B16;  VMOV V6.B16, V10.B16; VMOV V7.B16, V11.B16
+	VMOV V4.B16, V12.B16; VMOV V5.B16, V13.B16; VMOV V6.B16, V14.B16; VMOV V7.B16, V15.B16
+	JMP check_super_3x16q4k
+
+zero_acc_3x16q4k:
+	VEOR V4.B16, V4.B16, V4.B16;   VEOR V5.B16, V5.B16, V5.B16;   VEOR V6.B16, V6.B16, V6.B16;   VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16;   VEOR V9.B16, V9.B16, V9.B16;   VEOR V10.B16, V10.B16, V10.B16; VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16; VEOR V13.B16, V13.B16, V13.B16; VEOR V14.B16, V14.B16, V14.B16; VEOR V15.B16, V15.B16, V15.B16
+
+check_super_3x16q4k:
+	CMP $0, R20
+	BLE store_3x16q4k
+
+super_loop_3x16q4k:
+	MOVD R19, R22
+	ADD $256, R19
+
+	NEON_3x16_Q4K_LO(0)
+	NEON_3x16_Q4K_LO(1)
+	NEON_3x16_Q4K_LO(2)
+	NEON_3x16_Q4K_LO(3)
+	NEON_3x16_Q4K_HI(0)
+	NEON_3x16_Q4K_HI(1)
+	NEON_3x16_Q4K_HI(2)
+	NEON_3x16_Q4K_HI(3)
+
+	SUBS $1, R20, R20
+	BNE super_loop_3x16q4k
+
+store_3x16q4k:
+	MOVD R6, R21
+	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R21)
+	ADD R7, R21, R21
+	VST1 [V8.S4, V9.S4, V10.S4, V11.S4], (R21)
+	ADD R7, R21, R21
+	VST1 [V12.S4, V13.S4, V14.S4, V15.S4], (R21)
+
+	ADD R1, R0, R0
+	ADD R1<<1, R0, R0
+	ADD R3, R2, R2
+	ADD R3<<1, R2, R2
+	ADD R7, R21, R6
+	SUBS $1, R10, R10
+	BNE mblock_loop_3x16q4k
+
+done_3x16q4k:
+	RET
+
+#define NEON_1x16_Q4K_DOTS \
+	VEOR V16.B16, V16.B16, V16.B16; \
+	VEOR V17.B16, V17.B16, V17.B16; \
+	VEOR V18.B16, V18.B16, V18.B16; \
+	VEOR V19.B16, V19.B16, V19.B16; \
+	VLD1.P 16(R0), [V0.B16]; \
+	QUAD_PAIR_STEP_1x16_U4(0, 1); \
+	QUAD_PAIR_STEP_1x16_U4(2, 3); \
+	VLD1.P 16(R0), [V0.B16]; \
+	QUAD_PAIR_STEP_1x16_U4(0, 1); \
+	QUAD_PAIR_STEP_1x16_U4(2, 3); \
+	VLD1.P 8(R1), [V0.S2]
+
+#define NEON_1x16_Q4K_LO(S_IDX) \
+	NEON_1x16_Q4K_DOTS; \
+	ADD $(64+S_IDX*16), R6, R7; \
+	VLD1 (R7), [V28.B16]; \
+	AND_16B(28, 28, 2); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	MLA_4S(8, 16, 28); MLA_4S(9, 17, 29); MLA_4S(10, 18, 30); MLA_4S(11, 19, 31); \
+	ADD $(128+S_IDX*16), R6, R7; \
+	VLD1 (R7), [V28.B16]; \
+	AND_16B(28, 28, 2); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	SCVTF_4S(28, 28); SCVTF_4S(29, 29); SCVTF_4S(30, 30); SCVTF_4S(31, 31); \
+	FMLA_4S_LANE(12, 28, 0, 1); FMLA_4S_LANE(13, 29, 0, 1); FMLA_4S_LANE(14, 30, 0, 1); FMLA_4S_LANE(15, 31, 0, 1)
+
+#define NEON_1x16_Q4K_HI(K_IDX) \
+	NEON_1x16_Q4K_DOTS; \
+	ADD $(192+K_IDX*16), R6, R7; \
+	VLD1 (R7), [V20.B16]; \
+	AND_16B(28, 20, 3); \
+	ADD $(64+K_IDX*16), R6, R7; \
+	VLD1 (R7), [V29.B16]; \
+	USHR_16B_6(29, 29); \
+	SHL_16B_4(29, 29); \
+	ORR_16B(28, 28, 29); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	MLA_4S(8, 16, 28); MLA_4S(9, 17, 29); MLA_4S(10, 18, 30); MLA_4S(11, 19, 31); \
+	USHR_16B_4(28, 20); \
+	ADD $(128+K_IDX*16), R6, R7; \
+	VLD1 (R7), [V29.B16]; \
+	USHR_16B_6(29, 29); \
+	SHL_16B_4(29, 29); \
+	ORR_16B(28, 28, 29); \
+	WIDEN_U8x16_TO_U32x16_28; \
+	SCVTF_4S(28, 28); SCVTF_4S(29, 29); SCVTF_4S(30, 30); SCVTF_4S(31, 31); \
+	FMLA_4S_LANE(12, 28, 0, 1); FMLA_4S_LANE(13, 29, 0, 1); FMLA_4S_LANE(14, 30, 0, 1); FMLA_4S_LANE(15, 31, 0, 1)
+
+// func quantizedPanelKernel1x16Q4KNEONAsm(
+//     qxPtr unsafe.Pointer,       // +0(FP)
+//     dxPairPtr unsafe.Pointer,   // +8(FP)
+//     stripPtr unsafe.Pointer,    // +16(FP)
+//     biasPtr unsafe.Pointer,     // +24(FP)
+//     outPtr unsafe.Pointer,      // +32(FP)
+//     numSuperBlocks int,         // +40(FP)
+// )
+TEXT ·quantizedPanelKernel1x16Q4KNEONAsm(SB), NOSPLIT, $0-48
+	MOVD qxPtr+0(FP), R0
+	MOVD dxPairPtr+8(FP), R1
+	MOVD stripPtr+16(FP), R2
+	MOVD biasPtr+24(FP), R3
+	MOVD outPtr+32(FP), R4
+	MOVD numSuperBlocks+40(FP), R5
+
+	MOVI_16B_0F(3)
+	MOVI_16B_3F(2)
+
+	CBZ R3, zero_acc_1x16q4k
+	VLD1 (R3), [V4.S4, V5.S4, V6.S4, V7.S4]
+	JMP check_super_1x16q4k
+
+zero_acc_1x16q4k:
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+
+check_super_1x16q4k:
+	CMP $0, R5
+	BLE store_1x16q4k
+
+super_loop_1x16q4k:
+	MOVD R2, R6
+	ADD $256, R2
+
+	// Load super-block dx into V1.S[0] (shared by all 8 sub-blocks in Q8_K).
+	VLD1 (R1), [V1.S2]
+
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V13.B16, V13.B16, V13.B16
+	VEOR V14.B16, V14.B16, V14.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+	NEON_1x16_Q4K_LO(0)
+	NEON_1x16_Q4K_LO(1)
+	NEON_1x16_Q4K_LO(2)
+	NEON_1x16_Q4K_LO(3)
+	NEON_1x16_Q4K_HI(0)
+	NEON_1x16_Q4K_HI(1)
+	NEON_1x16_Q4K_HI(2)
+	NEON_1x16_Q4K_HI(3)
+
+	// One FP16->FP32 conversion & FMLA/FMLS pair per 256-K super-block.
+	SCVTF_4S(8, 8); SCVTF_4S(9, 9); SCVTF_4S(10, 10); SCVTF_4S(11, 11)
+	FMUL_4S_LANE(8, 8, 1, 0); FMUL_4S_LANE(9, 9, 1, 0); FMUL_4S_LANE(10, 10, 1, 0); FMUL_4S_LANE(11, 11, 1, 0)
+	LOAD_F16x16_POST_28(R6)
+	FMLA_4S(4, 8, 28); FMLA_4S(5, 9, 29); FMLA_4S(6, 10, 30); FMLA_4S(7, 11, 31)
+
+	LOAD_F16x16_POST_28(R6)
+	FMLS_4S(4, 12, 28); FMLS_4S(5, 13, 29); FMLS_4S(6, 14, 30); FMLS_4S(7, 15, 31)
+
+	SUBS $1, R5, R5
+	BNE super_loop_1x16q4k
+
+store_1x16q4k:
+	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R4)
 	RET

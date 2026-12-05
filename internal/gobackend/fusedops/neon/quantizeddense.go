@@ -140,6 +140,30 @@ func quantizedPanelKernel1x16Uint8F16SymNEONAsm(
 )
 
 //go:noescape
+func quantizedPanelKernel3x16Q4KNEONAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numSuperBlocks int,
+	numMBlocks int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Q4KNEONAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSuperBlocks int,
+)
+
+//go:noescape
 func quantizeGGMLQ8_0RowsNEONAsm(
 	xPtr unsafe.Pointer,
 	qxPtr unsafe.Pointer,
@@ -186,6 +210,7 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 	format := cfg.Format
 	numSubBlocks := cfg.NumSubBlocks
 	numPairs := numSubBlocks / 2
+	numSuperBlocks := numSubBlocks / 8
 	quads := cfg.QuadsPerSubBlk
 	effSymOffset := cfg.SymOffset
 	if useUSDOT == 0 {
@@ -201,6 +226,8 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 			quantizedPanelKernel3x16Uint8F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
 		case gobackend.QuantizedPanelUint8F16Sym:
 			quantizedPanelKernel3x16Uint8F16SymNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, useUSDOT, effSymOffset)
+		case gobackend.QuantizedPanelQ4K:
+			quantizedPanelKernel3x16Q4KNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSuperBlocks, numMBlocks)
 		default:
 			quantizedPanelKernel3x16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
 		}
@@ -214,6 +241,8 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 			quantizedPanelKernel1x16Uint8F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
 		case gobackend.QuantizedPanelUint8F16Sym:
 			quantizedPanelKernel1x16Uint8F16SymNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, useUSDOT, effSymOffset)
+		case gobackend.QuantizedPanelQ4K:
+			quantizedPanelKernel1x16Q4KNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSuperBlocks)
 		default:
 			quantizedPanelKernel1x16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
 		}
