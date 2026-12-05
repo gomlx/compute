@@ -162,6 +162,54 @@ func quantizedPanelKernel1x32Q4KAVX512VNNIAsm(
 )
 
 //go:noescape
+func quantizedPanelKernel1x16Q4KContigAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSuperBlocks int,
+	numStrips int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint8F16SymContigAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numPairs int,
+	quadsPerSubBlk int,
+	numStrips int,
+	symOffset float32,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint4F16ContigAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+	numStrips int,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint8F16ContigAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numSubBlocks int,
+	quadsPerSubBlk int,
+	numStrips int,
+)
+
+//go:noescape
 func quantizeGGMLQ8_0RowsAVX512Asm(
 	xPtr unsafe.Pointer,
 	qxPtr unsafe.Pointer,
@@ -240,6 +288,24 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 		}
 	}
 
+	exec1x16Contig := func(qxPtr, dxPtr, sPtr, bPtr, oPtr unsafe.Pointer, nStrips int) {
+		switch format {
+		case gobackend.QuantizedPanelQ4K:
+			quantizedPanelKernel1x16Q4KContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSuperBlocks, nStrips)
+		case gobackend.QuantizedPanelUint8F16Sym:
+			quantizedPanelKernel1x16Uint8F16SymContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, nStrips, symOffset)
+		case gobackend.QuantizedPanelUint4F16:
+			quantizedPanelKernel1x16Uint4F16ContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, nStrips)
+		case gobackend.QuantizedPanelUint8F16:
+			quantizedPanelKernel1x16Uint8F16ContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, nStrips)
+		}
+	}
+
+	has1x16Contig := format == gobackend.QuantizedPanelQ4K ||
+		format == gobackend.QuantizedPanelUint8F16Sym ||
+		format == gobackend.QuantizedPanelUint4F16 ||
+		format == gobackend.QuantizedPanelUint8F16
+
 	runTile := func(mbStart, mbEnd, sgStart, sgEnd int) {
 		if mbStart >= mbEnd || sgStart >= sgEnd {
 			return
@@ -249,6 +315,57 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 
 		colRangeStart := sgStart * nr
 		colRangeEnd := min(sgEnd*nr, chunkCols)
+
+		// M == 1 decode fast path: stream all contiguous 16-column strips in [sStart, sEnd)
+		// in a single assembly call with PREFETCHNTA (zero strip jumps, zero per-strip VZEROUPPER).
+		if M == 1 && has1x16Contig {
+			const stripCols = gobackend.QuantizedPanelStripCols
+			sStart := sgStart * 2
+			sEnd := min(sgEnd*2, numStrips)
+			sFullEnd := sEnd
+			if sFullEnd > sStart && sFullEnd*stripCols > chunkCols {
+				sFullEnd--
+			}
+			qxRowPtr := unsafe.Pointer(&cfg.Qx[0])
+			dxRowPtr := unsafe.Pointer(&cfg.DxPairs[0])
+			if sFullEnd > sStart {
+				colOff := sStart * stripCols
+				var bPtr unsafe.Pointer
+				if cfg.Bias != nil {
+					bPtr = unsafe.Pointer(&cfg.Bias[colOff])
+				}
+				exec1x16Contig(
+					qxRowPtr, dxRowPtr,
+					unsafe.Pointer(&cfg.Panel[sStart*stripBytes]),
+					bPtr,
+					unsafe.Pointer(&cfg.Out[nStart+colOff]),
+					sFullEnd-sStart,
+				)
+			}
+			if sFullEnd < sEnd {
+				colOff := sFullEnd * stripCols
+				validCols := chunkCols - colOff
+				var bPtr unsafe.Pointer
+				if cfg.Bias != nil {
+					clear(biasTail[:stripCols])
+					copy(biasTail[:validCols], cfg.Bias[colOff:colOff+validCols])
+					bPtr = unsafe.Pointer(&biasTail[0])
+				}
+				exec1x16Contig(
+					qxRowPtr, dxRowPtr,
+					unsafe.Pointer(&cfg.Panel[sFullEnd*stripBytes]),
+					bPtr,
+					unsafe.Pointer(&outTail[0]),
+					1,
+				)
+				copy(cfg.Out[nStart+colOff:nStart+colOff+validCols], outTail[:validCols])
+			}
+			if cfg.ActFn != nil && colRangeStart < colRangeEnd {
+				rowSlice := cfg.Out[nStart+colRangeStart : nStart+colRangeEnd]
+				cfg.ActFn(rowSlice, rowSlice)
+			}
+			return
+		}
 
 		for mb0 := mbStart; mb0 < mbEnd; mb0 += mcBlocks {
 			mb1 := min(mb0+mcBlocks, mbEnd)

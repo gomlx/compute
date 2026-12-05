@@ -100,6 +100,18 @@ Profiling the remaining `~2.05 ms/tok` of non-GEMM, non-attention ops on Qwen3.5
   - Non-GEMM/non-attention op wall time dropped `~2.05 ms → 1.45 ms/tok` (`FusedQuantizedDense` is now **94.6%** of op wall time at `56.8 / 60.1 ms/tok`).
   - **10-warm Decode**: **`16.65 tok/s`** (`go:ops_sequential`, peak `16.78 tok/s`, **93.9% of Ollama CPU `17.74 tok/s`**; `16.49 tok/s` default parallel; Ex #2 TTFT `94.8 ms → 92.4 ms`).
 
+### Follow-up Optimization (2026-12-05): Contiguous `1x16` + Non-Temporal Prefetch (`PREFETCHNTA` / `PRFM PLDL1STRM`) Decode Kernels
+
+Benchmarking pure DDR5 read bandwidth on AMD Ryzen 9 9950X3D (`512 MiB` with `MADV_HUGEPAGE`) showed a **`60.37 GB/s`** hardware ceiling (already saturated at 4 cores) vs `54.9 GB/s` in `1x32Q4K` on cold `849 MiB` DRAM (`32 × 26.5 MiB` layers):
+
+- **AVX-512 VNNI** (`avx512/quantizeddense_amd64.s`, `avx512/quantizeddense.go`): added multi-strip contiguous `1x16` decode kernels for `Q4K`, `Uint8F16Sym`, `Uint4F16`, and `Uint8F16` dispatched for `M == 1` — streaming each worker's entire strip range in one assembly call (zero strip jumps, monotonic forward `Q4_K` header loads, one `VZEROUPPER` per chunk) with `PREFETCHNTA` (+512 B) to bypass L3 victim-cache pollution (and added `PREFETCHNTA` to the `1x32` remainder kernels for `M = 2..5`).
+- **AVX2 & ARM64 NEON** (`avx2/quantizeddense_amd64.s`, `neon/quantizeddense_arm64.s`): added `PREFETCHNTA` (+512 B) to AVX2 `1x16` decode kernels and `PRFM PLDL1STRM` (+512 B) to ARM64 NEON `1x16` decode kernels.
+- **Cold-DRAM microbenchmark (`32 × 26.5 MiB = 849 MiB` Q4_K, 0% L3)**: `1x32` baseline `54.93 GB/s` → `1x32 + PREFETCHNTA` `59.93 GB/s` (`+9.1%`) → **`1x16` contiguous + `PREFETCHNTA` `60.64 GB/s` (`+10.4%`)**, with zero regression on L3-hot `26.5 MiB` (`466.0 → 466.7 GB/s`).
+- **End-to-end results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, 10 warm Dolly examples)**:
+  - `GOMLX_BACKEND=go` (default `w=16`): decode **`16.49 → 16.83 tok/s`** (`+2.1%`, `CPUTime/tok` `959 → 939 ms`, **94.9% of Ollama CPU `17.74 tok/s`**).
+  - `GOMLX_BACKEND="go:ops_sequential"` (`w=16`): prefill **`566.23 tok/s`** (**64.5% faster than Ollama CPU**), decode **`16.65 → 16.99 tok/s`** (`+2.0%`, **95.8% of Ollama CPU**; `Total (Sum of Ops)` `60.1 → 58.5 ms`, `FusedQuantizedDense` `56.8 → 55.7 ms`, `SDPA` `345 → 132 µs` `2.6×` faster from L3/KV-cache preservation).
+  - `GOMLX_BACKEND="go:ops_sequential,parallelism=4"` (Ex #2, 48 tok): **`17.49 tok/s`** (**98.6% of Ollama CPU**, `CPUTime/tok = 228.3 ms` — `4.1×` less CPU), motivating a cached DRAM-saturation worker probe for `M == 1` decode.
+
 ---
 
 ## 2026-12-04: `FusedLinearAttention` Optimization (Qwen3.5-4B BF16 & Q4_K_M)

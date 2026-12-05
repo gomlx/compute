@@ -244,8 +244,13 @@
 	SDOT_4S_LANE(26, 28, 2, laneHi); \
 	SDOT_4S_LANE(27, 29, 2, laneHi)
 
+// PRFM PLDL1STRM, [X2, #OFF] (streaming non-temporal L1d prefetch for 1x16 decode kernels; OFF must be a multiple of 8).
+#define PRFM_PLDL1STRM_R2(OFF) \
+	WORD $(0xF9800001 | (((OFF)>>3)<<10) | (2<<5))
+
 // One packed uint4 quad-pair step for 1 row x 16 cols. Assumes V3 = 0x0F0F...
 #define QUAD_PAIR_STEP_1x16_U4(laneLo, laneHi) \
+	PRFM_PLDL1STRM_R2(512); \
 	VLD1.P 64(R2), [V28.B16, V29.B16, V30.B16, V31.B16]; \
 	AND_16B(20, 28, 3); \
 	AND_16B(21, 29, 3); \
@@ -670,6 +675,7 @@ done_3x16:
 
 // One quad step (16 cols × 4 K-bytes) for 1 row using USDOT (FEAT_I8MM)
 #define QUAD_STEP_1x16_USDOT(lane) \
+	PRFM_PLDL1STRM_R2(512); \
 	VLD1.P 64(R2), [V28.B16, V29.B16, V30.B16, V31.B16]; \
 	USDOT_4S_LANE(16, 28, 0, lane); \
 	USDOT_4S_LANE(17, 29, 0, lane); \
@@ -678,6 +684,7 @@ done_3x16:
 
 // One quad step (16 cols × 4 K-bytes) for 1 row using SDOT (FEAT_DotProd)
 #define QUAD_STEP_1x16_SDOT(lane) \
+	PRFM_PLDL1STRM_R2(512); \
 	VLD1.P 64(R2), [V28.B16, V29.B16, V30.B16, V31.B16]; \
 	VEOR V3.B16, V28.B16, V28.B16; \
 	VEOR V3.B16, V29.B16, V29.B16; \
@@ -2358,6 +2365,8 @@ check_super_1x16q4k:
 	BLE store_1x16q4k
 
 super_loop_1x16q4k:
+	PRFM_PLDL1STRM_R2(512)
+	PRFM_PLDL1STRM_R2(640)
 	MOVD R2, R6
 	ADD $256, R2
 
