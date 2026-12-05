@@ -40,9 +40,8 @@ func FusedDense(x, weight, bias shapes.Shape, options compute.DenseConfig) (shap
 		return shapes.Invalid(), errors.Wrapf(compute.ErrNotImplemented,
 			"FusedDense does not support SwiGLU activation due to output shape change (use FusedActivation separately)")
 	}
-	if options.Activation.Type < compute.ActivationNone || options.Activation.Type > compute.ActivationSwiGLU {
-		return shapes.Invalid(), errors.Wrapf(compute.ErrNotImplemented,
-			"FusedDense: unsupported activation %v", options.Activation.Type)
+	if err := options.Activation.Validate(); err != nil {
+		return shapes.Invalid(), errors.WithMessage(err, "FusedDense")
 	}
 
 	if weight.IsDynamic() {
@@ -210,9 +209,8 @@ func FusedDenseVJP(x, weight, bias, y, dOutput shapes.Shape, options compute.Den
 	}
 
 	// Check if activation is valid.
-	if options.Activation.Type < compute.ActivationNone || options.Activation.Type > compute.ActivationSwiGLU {
-		return shapes.Invalid(), shapes.Invalid(), shapes.Invalid(), errors.Wrapf(compute.ErrNotImplemented,
-			"FusedDenseVJP: unsupported activation %v", options.Activation.Type)
+	if err := options.Activation.Validate(); err != nil {
+		return shapes.Invalid(), shapes.Invalid(), shapes.Invalid(), errors.WithMessage(err, "FusedDenseVJP")
 	}
 
 	// Infer and validate forward output shape y.

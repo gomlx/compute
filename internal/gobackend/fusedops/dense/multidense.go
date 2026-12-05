@@ -290,14 +290,14 @@ func execFusedMultiDenseFloat[T float32 | float64](
 		var actMinChunk int
 		if sib.options.Activation.Type != compute.ActivationNone {
 			var actMeta *activations.KernelMetadata
-			actFn, actMeta = activations.GetWithMetadata[T](sib.options.Activation.Type)
+			actFn, actMeta = activations.GetForConfig[T](sib.options.Activation)
 			if actFn == nil {
 				return errors.Wrapf(compute.ErrNotImplemented,
 					"FusedMultiDense: activation %s not implemented for %s",
 					sib.options.Activation.Type, data.inputDType)
 			}
 			actMinChunk = actMeta.EffectiveMinParallelChunk()
-			biasTileFn = activations.GetBiasTile[T](sib.options.Activation.Type)
+			biasTileFn = activations.GetBiasTileForConfig[T](sib.options.Activation)
 		}
 		targets[i] = matmul.MultiRHSTarget[T, T]{
 			RHS:          wFlat,
@@ -388,7 +388,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 			var actMinChunk int
 			if sib.options.Activation.Type != compute.ActivationNone {
 				var actMeta *activations.KernelMetadata
-				actFn, actMeta = activations.GetWithMetadata[float32](sib.options.Activation.Type)
+				actFn, actMeta = activations.GetForConfig[float32](sib.options.Activation)
 				if actFn == nil {
 					backend.PutBuffer(tmpBuf)
 					if biasBuf != nil {
@@ -399,7 +399,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 						sib.options.Activation.Type, data.inputDType)
 				}
 				actMinChunk = actMeta.EffectiveMinParallelChunk()
-				biasTileFn = activations.GetBiasTile[float32](sib.options.Activation.Type)
+				biasTileFn = activations.GetBiasTileForConfig[float32](sib.options.Activation)
 			}
 
 			epilogue := matmul.Epilogue[float32]{
@@ -496,14 +496,14 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 		var actMinChunk int
 		if sib.options.Activation.Type != compute.ActivationNone {
 			var actMeta *activations.KernelMetadata
-			actFn, actMeta = activations.GetWithMetadata[float32](sib.options.Activation.Type)
+			actFn, actMeta = activations.GetForConfig[float32](sib.options.Activation)
 			if actFn == nil {
 				return errors.Wrapf(compute.ErrNotImplemented,
 					"FusedMultiDense: activation %s not implemented for %s",
 					sib.options.Activation.Type, data.inputDType)
 			}
 			actMinChunk = actMeta.EffectiveMinParallelChunk()
-			biasTileFn = activations.GetBiasTile[float32](sib.options.Activation.Type)
+			biasTileFn = activations.GetBiasTileForConfig[float32](sib.options.Activation)
 		}
 
 		epilogue := matmul.Epilogue[float32]{

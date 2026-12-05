@@ -248,9 +248,9 @@ type FusedActivationSource interface {
 	MarkFusedIntoInput()
 }
 
-// fuseSingleConsumerDenseActivations fuses FusedDense(ActivationNone) -> FusedActivation(cfg)
-// when the FusedDense node has only a single consumer (the FusedActivation node) and is not
-// a function output (so no FusedActivationVJP or other node ever reads the pre-activation tensor).
+// fuseSingleConsumerDenseActivations fuses FusedDense(ActivationNone) -> [Reshape*] -> FusedActivation(cfg)
+// when the FusedDense node (and any intervening shape-only Reshape/DynamicReshape views) has only a single
+// consumer and is not a function output (so no FusedActivationVJP or other node ever reads the pre-activation tensor).
 func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() {
 	for nodeIdx := range fe.NumNodesToProcess {
 		if fe.NumUses[nodeIdx] == 0 {
@@ -260,20 +260,35 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() {
 		if actNode.OpType != compute.OpTypeFusedActivation || len(actNode.Inputs) != 1 {
 			continue
 		}
+		actSource, ok1 := actNode.Data.(FusedActivationSource)
+		if !ok1 {
+			continue
+		}
+		cfg := actSource.ActivationConfig()
+		consumerIdx := nodeIdx
 		denseNode := actNode.Inputs[0]
+		// Elementwise activations commute with shape-only views (Reshape / DynamicReshape).
+		for cfg.Type != compute.ActivationSwiGLU &&
+			(denseNode.OpType == compute.OpTypeReshape || denseNode.OpType == compute.OpTypeDynamicReshape) &&
+			len(denseNode.Inputs) >= 1 &&
+			fe.NumUses[denseNode.Index] == 1 &&
+			len(fe.Dependents[denseNode.Index]) == 1 &&
+			fe.Dependents[denseNode.Index][0] == consumerIdx {
+			consumerIdx = denseNode.Index
+			denseNode = denseNode.Inputs[0]
+		}
 		if denseNode.OpType != compute.OpTypeFusedDense && denseNode.OpType != compute.OpTypeFusedQuantizedDense {
 			continue
 		}
-		// Ensure actNode is the sole consumer of denseNode (and denseNode is not in fe.OutputNodes).
-		if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != nodeIdx {
+		// Ensure consumerIdx is the sole consumer of denseNode (and denseNode is not in fe.OutputNodes).
+		if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != consumerIdx {
 			continue
 		}
-		actSource, ok1 := actNode.Data.(FusedActivationSource)
 		denseTarget, ok2 := denseNode.Data.(FusedDenseActivationTarget)
-		if !ok1 || !ok2 {
+		if !ok2 {
 			continue
 		}
-		if denseTarget.TryFuseActivation(actSource.ActivationConfig()) {
+		if denseTarget.TryFuseActivation(cfg) {
 			actSource.MarkFusedIntoInput()
 		}
 	}

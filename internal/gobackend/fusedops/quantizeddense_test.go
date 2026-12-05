@@ -1807,3 +1807,149 @@ func TestFusedMultiQuantizedDenseSiblingFusion(t *testing.T) {
 		})
 	}
 }
+
+// TestFusedQuantizedDenseReshapeActivationFusion verifies that compile-time
+// single-consumer activation fusion walks through intermediate Reshape views
+// (e.g., in_proj_z -> Reshape -> SiLU) and preserves parameterized activations
+// such as Softplus with custom Beta.
+func TestFusedQuantizedDenseReshapeActivationFusion(t *testing.T) {
+	bRaw, err := gobackend.New("quantized_cache=balanced")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	defer bRaw.Finalize()
+
+	const (
+		K = 256
+		N = 64
+	)
+	wRaw := makeTestGGMLWeightMatrix(N, K, compute.GGMLQ4_K, 77)
+	bytesPerRow := (K / compute.GGMLQ4_K.ValuesPerBlock()) * compute.GGMLQ4_K.BytesPerBlock()
+
+	cases := []struct {
+		name string
+		cfg  compute.ActivationConfig
+	}{
+		{name: "SiluThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSilu}},
+		{name: "SigmoidThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSigmoid}},
+		{name: "SoftplusDefaultThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSoftplus}},
+		{name: "SoftplusBeta2_5ThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: 2.5}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Graph under test: FusedQuantizedDense -> Reshape([M, 4, 16]) -> FusedActivation.
+			builder := bRaw.Builder(tc.name)
+			fn := builder.Main()
+			xParam, err := fn.Parameter("x", shapes.Make(dtypes.Float32, 3, K), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wBuf, err := bRaw.BufferFromFlatData(0, append([]uint8(nil), wRaw...), shapes.Make(dtypes.Uint8, N, bytesPerRow))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wConst, err := fn.ConstantFromBuffer(wBuf, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			denseOut, err := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:   compute.QuantGGML,
+					GGMLType: compute.GGMLQ4_K,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reshaped, err := fn.Reshape(denseOut, 3, 4, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			activated, err := fn.FusedActivation(reshaped, tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{activated}, nil); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exec.Finalize()
+
+			// Verify activation was absorbed into FusedQuantizedDense and the
+			// FusedActivation node became an alias to Reshape.
+			denseNode := denseOut.(*gobackend.Node)
+			qd := denseNode.Data.(*nodeFusedQuantizedDense)
+			if qd.activation != tc.cfg {
+				t.Fatalf("expected FusedQuantizedDense activation to be fused as %+v, got %+v", tc.cfg, qd.activation)
+			}
+
+			// Reference graph: FusedQuantizedDense(Activation: tc.cfg) -> Reshape([3, 4, 16]).
+			rb := bRaw.Builder(tc.name + "_ref")
+			rfn := rb.Main()
+			rx, _ := rfn.Parameter("x", shapes.Make(dtypes.Float32, 3, K), nil)
+			rwBuf, _ := bRaw.BufferFromFlatData(0, append([]uint8(nil), wRaw...), shapes.Make(dtypes.Uint8, N, bytesPerRow))
+			rwConst, _ := rfn.ConstantFromBuffer(rwBuf, true)
+			rDense, err := rfn.FusedQuantizedDense(rx, rwConst, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:   compute.QuantGGML,
+					GGMLType: compute.GGMLQ4_K,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+				Activation:      tc.cfg,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rReshaped, err := rfn.Reshape(rDense, 3, 4, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = rfn.Return([]compute.Value{rReshaped}, nil)
+			refExec, err := rb.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refExec.Finalize()
+
+			xData := make([]float32, 3*K)
+			for i := range xData {
+				xData[i] = float32(((i*11+5)%29)-14) * 0.05
+			}
+			xBuf, err := bRaw.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, 3, K))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer xBuf.Finalize()
+
+			gotOuts, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gotOuts[0].Finalize()
+			refOuts, err := refExec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refOuts[0].Finalize()
+
+			got := make([]float32, 3*N)
+			want := make([]float32, 3*N)
+			if err := gotOuts[0].ToFlatData(got); err != nil {
+				t.Fatal(err)
+			}
+			if err := refOuts[0].ToFlatData(want); err != nil {
+				t.Fatal(err)
+			}
+			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+				t.Fatalf("fused output mismatch:\n%s", diff)
+			}
+		})
+	}
+}

@@ -921,7 +921,7 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 
 	var inTileAct activations.KernelFn[float32]
 	if data.activation.Type != compute.ActivationNone {
-		inTileAct, _ = activations.GetKernelWithMetadata[float32](data.activation.Type)
+		inTileAct, _ = activations.GetKernelForConfig[float32](data.activation)
 	}
 	var appliedAct bool
 
@@ -1005,7 +1005,7 @@ func applyActivationConfigFloat32(backend *gobackend.Backend, cfg compute.Activa
 	if cfg.Type == compute.ActivationNone || len(data) == 0 {
 		return
 	}
-	activations.Apply(backend, cfg.Type, data)
+	activations.ApplyConfig(backend, cfg, data)
 }
 
 func applyActivationVJPConfigFloat32(backend *gobackend.Backend, cfg compute.ActivationConfig, y, dOut, dz []float32) error {

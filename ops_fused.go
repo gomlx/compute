@@ -2,7 +2,12 @@
 
 package compute
 
-import "github.com/gomlx/compute/dtypes"
+import (
+	"math"
+
+	"github.com/gomlx/compute/dtypes"
+	"github.com/pkg/errors"
+)
 
 // ActivationType specifies the activation function for fused operations.
 type ActivationType int
@@ -110,6 +115,17 @@ const (
 	// Introduced in "GLU Variants Improve Transformer"
 	// (Noam Shazeer, 2020), https://arxiv.org/abs/2002.05202.
 	ActivationSwiGLU
+
+	// ActivationSoftplus computes the Softplus activation:
+	//
+	//	y = (1 / beta) * log(1 + exp(beta * x))
+	//
+	// Evaluated in a numerically stable way equivalent to
+	// max(x, 0) + (1/beta) * log1p(exp(-|beta * x|)).
+	//
+	// Parameters in [ActivationConfig]:
+	//   - Beta: sharpness multiplier (> 0). Defaults to 1.0 when 0.
+	ActivationSoftplus
 )
 
 // ActivationSwish is an alias for ActivationSilu.
@@ -135,7 +151,8 @@ const ActivationSwish = ActivationSilu
 //   - ActivationLeakyRelu: dy/dx = 1 if y >= 0 else 0.3 (since alpha=0.3 > 0 preserves sign).
 //   - ActivationSelu: dy/dx = scale if y > 0 else y + scale*alpha.
 //   - ActivationTanh: dy/dx = 1 - y^2.
-//   - ActivationSilu, ActivationHardSwish, ActivationGelu, ActivationGeluApproximate, ActivationSwiGLU:
+//   - ActivationSilu, ActivationHardSwish, ActivationGelu, ActivationGeluApproximate,
+//     ActivationSwiGLU, ActivationSoftplus:
 //     require x for the derivative computation.
 func (a ActivationType) VJPRequiresInput() bool {
 	switch a {
@@ -153,10 +170,49 @@ func (a ActivationType) VJPRequiresInput() bool {
 }
 
 // ActivationConfig holds the configuration for activation functions.
-// The Type is obligatory, other fields are optional and specific for activations.
+//
+// Only Type is required. Optional parameter fields are shared across activation types and
+// interpreted according to Type (zero values select each activation's standard default):
+//
+//   - ActivationNone, ActivationRelu, ActivationSigmoid, ActivationHardSigmoid,
+//     ActivationLeakyRelu (fixed negative slope 0.3), ActivationSelu (fixed alpha/scale),
+//     ActivationSilu (ActivationSwish), ActivationHardSwish, ActivationTanh,
+//     ActivationGelu, ActivationGeluApproximate, ActivationSwiGLU:
+//     no extra parameters (all optional fields are ignored and should be left as 0).
+//   - ActivationSoftplus:
+//     uses Beta as the sharpness multiplier in y = (1/beta) * log(1 + exp(beta * x))
+//     (defaults to 1.0 when Beta == 0; must be finite and >= 0).
 type ActivationConfig struct {
 	// Type of activation, see ActivationType.
 	Type ActivationType
+
+	// Beta is an optional activation-specific parameter:
+	//   - ActivationSoftplus: sharpness multiplier beta > 0 (defaults to 1.0 when 0).
+	//   - All other activations: unused (should be 0).
+	Beta float64
+}
+
+// EffectiveBeta returns the effective beta parameter for ActivationSoftplus
+// (1.0 when c.Beta == 0, otherwise c.Beta).
+func (c ActivationConfig) EffectiveBeta() float64 {
+	if c.Beta == 0 {
+		return 1.0
+	}
+	return c.Beta
+}
+
+// Validate verifies that c.Type is a known ActivationType and that its activation-specific
+// parameters are valid. Unknown activation types wrap ErrNotImplemented.
+func (c ActivationConfig) Validate() error {
+	if !c.Type.IsAActivationType() {
+		return errors.Wrapf(ErrNotImplemented, "unsupported activation %v", c.Type)
+	}
+	if c.Type == ActivationSoftplus {
+		if c.Beta < 0 || math.IsNaN(c.Beta) || math.IsInf(c.Beta, 0) {
+			return errors.Errorf("ActivationSoftplus: Beta must be finite and >= 0 (0 defaults to 1.0), got %g", c.Beta)
+		}
+	}
+	return nil
 }
 
 // AttentionAxesLayout specifies the ordering of axes in 4D attention tensors.

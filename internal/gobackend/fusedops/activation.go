@@ -107,13 +107,13 @@ func execFusedActivation(backend *gobackend.Backend, node *gobackend.Node, input
 
 	switch input.RawShape.DType {
 	case dtypes.Float32:
-		activations.Execute(backend, act, input.Flat.([]float32), output.Flat.([]float32))
+		activations.ExecuteConfig(backend, data.cfg, input.Flat.([]float32), output.Flat.([]float32))
 	case dtypes.Float64:
-		activations.Execute(backend, act, input.Flat.([]float64), output.Flat.([]float64))
+		activations.ExecuteConfig(backend, data.cfg, input.Flat.([]float64), output.Flat.([]float64))
 	case dtypes.BFloat16:
-		activations.Execute(backend, act, input.Flat.([]bfloat16.BFloat16), output.Flat.([]bfloat16.BFloat16))
+		activations.ExecuteConfig(backend, data.cfg, input.Flat.([]bfloat16.BFloat16), output.Flat.([]bfloat16.BFloat16))
 	case dtypes.Float16:
-		activations.Execute(backend, act, input.Flat.([]float16.Float16), output.Flat.([]float16.Float16))
+		activations.ExecuteConfig(backend, data.cfg, input.Flat.([]float16.Float16), output.Flat.([]float16.Float16))
 	default:
 		return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedActivation: dtype %s", input.RawShape.DType)
 	}
@@ -230,7 +230,7 @@ func execFusedActivationVJP(backend *gobackend.Backend, node *gobackend.Node, in
 		if xBuf != nil {
 			xFlat = xBuf.Flat.([]float32)
 		}
-		activations.ExecuteVJP(backend, act, yFlat, xFlat, dOutBuf.Flat.([]float32), output.Flat.([]float32))
+		activations.ExecuteConfigVJP(backend, data.cfg, yFlat, xFlat, dOutBuf.Flat.([]float32), output.Flat.([]float32))
 	case dtypes.Float64:
 		var yFlat, xFlat []float64
 		if yBuf != nil {
@@ -239,7 +239,7 @@ func execFusedActivationVJP(backend *gobackend.Backend, node *gobackend.Node, in
 		if xBuf != nil {
 			xFlat = xBuf.Flat.([]float64)
 		}
-		activations.ExecuteVJP(backend, act, yFlat, xFlat, dOutBuf.Flat.([]float64), output.Flat.([]float64))
+		activations.ExecuteConfigVJP(backend, data.cfg, yFlat, xFlat, dOutBuf.Flat.([]float64), output.Flat.([]float64))
 	case dtypes.BFloat16:
 		var yFlat, xFlat []bfloat16.BFloat16
 		if yBuf != nil {
@@ -248,7 +248,7 @@ func execFusedActivationVJP(backend *gobackend.Backend, node *gobackend.Node, in
 		if xBuf != nil {
 			xFlat = xBuf.Flat.([]bfloat16.BFloat16)
 		}
-		activations.ExecuteVJP(backend, act, yFlat, xFlat, dOutBuf.Flat.([]bfloat16.BFloat16), output.Flat.([]bfloat16.BFloat16))
+		activations.ExecuteConfigVJP(backend, data.cfg, yFlat, xFlat, dOutBuf.Flat.([]bfloat16.BFloat16), output.Flat.([]bfloat16.BFloat16))
 	case dtypes.Float16:
 		var yFlat, xFlat []float16.Float16
 		if yBuf != nil {
@@ -257,7 +257,7 @@ func execFusedActivationVJP(backend *gobackend.Backend, node *gobackend.Node, in
 		if xBuf != nil {
 			xFlat = xBuf.Flat.([]float16.Float16)
 		}
-		activations.ExecuteVJP(backend, act, yFlat, xFlat, dOutBuf.Flat.([]float16.Float16), output.Flat.([]float16.Float16))
+		activations.ExecuteConfigVJP(backend, data.cfg, yFlat, xFlat, dOutBuf.Flat.([]float16.Float16), output.Flat.([]float16.Float16))
 	default:
 		return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedActivationVJP: dtype %s", dOutBuf.RawShape.DType)
 	}

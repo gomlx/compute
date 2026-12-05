@@ -273,12 +273,12 @@ func execFusedDense(backend *gobackend.Backend, node *gobackend.Node, inputs []*
 		var actMinChunk int
 		if data.options.Activation.Type != compute.ActivationNone {
 			var actMeta *activations.KernelMetadata
-			actFn, actMeta = activations.GetWithMetadata[float32](data.options.Activation.Type)
+			actFn, actMeta = activations.GetForConfig[float32](data.options.Activation)
 			if actFn == nil {
 				return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedDense: activation %s not implemented for %s", data.options.Activation.Type, output.RawShape.DType)
 			}
 			actMinChunk = actMeta.EffectiveMinParallelChunk()
-			biasTileFn = activations.GetBiasTile[float32](data.options.Activation.Type)
+			biasTileFn = activations.GetBiasTileForConfig[float32](data.options.Activation)
 		}
 		epilogue := matmul.Epilogue[float32]{
 			Bias:                       biasFlat,
@@ -317,12 +317,12 @@ func execFusedDense(backend *gobackend.Backend, node *gobackend.Node, inputs []*
 		var actMinChunk int
 		if data.options.Activation.Type != compute.ActivationNone {
 			var actMeta *activations.KernelMetadata
-			actFn, actMeta = activations.GetWithMetadata[float64](data.options.Activation.Type)
+			actFn, actMeta = activations.GetForConfig[float64](data.options.Activation)
 			if actFn == nil {
 				return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedDense: activation %s not implemented for %s", data.options.Activation.Type, output.RawShape.DType)
 			}
 			actMinChunk = actMeta.EffectiveMinParallelChunk()
-			biasTileFn = activations.GetBiasTile[float64](data.options.Activation.Type)
+			biasTileFn = activations.GetBiasTileForConfig[float64](data.options.Activation)
 		}
 		epilogue := matmul.Epilogue[float64]{
 			Bias:                       biasFlat,
@@ -449,12 +449,12 @@ func execFusedDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 	var actMinChunk int
 	if data.options.Activation.Type != compute.ActivationNone {
 		var actMeta *activations.KernelMetadata
-		actFn, actMeta = activations.GetWithMetadata[float32](data.options.Activation.Type)
+		actFn, actMeta = activations.GetForConfig[float32](data.options.Activation)
 		if actFn == nil {
 			return errors.Wrapf(compute.ErrNotImplemented, "FusedDense: activation %s not implemented for %s", data.options.Activation.Type, output.RawShape.DType)
 		}
 		actMinChunk = actMeta.EffectiveMinParallelChunk()
-		biasTileFn = activations.GetBiasTile[float32](data.options.Activation.Type)
+		biasTileFn = activations.GetBiasTileForConfig[float32](data.options.Activation)
 	}
 	fuseHalfStore := data.batchSize == 1
 	epilogue := matmul.Epilogue[float32]{

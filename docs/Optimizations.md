@@ -88,6 +88,18 @@ To eliminate the `+181 MB/tok` (`+3.3 ms/tok`) FP16 scale overhead of `Quantized
   - **10-warm Decode (`GOMLX_BACKEND=go`)**: `15.62 → 16.52 tok/s` (**`+5.8%`**, `CPUTime/tok` `1.0s → 956 ms`, **93.1% of Ollama CPU's `17.74 tok/s`**; `16.63 tok/s` with `go:ops_sequential`, `-3.6 ms/tok` matching the predicted `-3.3 ms/tok` DRAM savings).
   - **Prefill**: `552.70 tok/s` (`2.8s`, **61% faster than Ollama CPU** `344.27 tok/s`); short-prompt Ex #2 prefill improved `99.2 ms → 94.8 ms` (`200.47 tok/s`, `+29%` faster than Ollama `155.12 tok/s`).
 
+### Follow-up Optimization (2026-12-05): `RMSNormGated` / `Softplus` / `Reshape`-Transparent Activation Fusion
+
+Profiling the remaining `~2.05 ms/tok` of non-GEMM, non-attention ops on Qwen3.5-4B decode showed `RMSNormGated` (`260 µs`, 7 decomposed ops × 24 layers + `50 µs` `SiLU(z)`) and the decay/beta chain (`380 µs`, 8 decomposed `Softplus` ops + `Logistic` × 24 layers):
+
+- **Reshape-transparent dense activation fusion** (`executable.go`): `fuseSingleConsumerDenseActivations` now walks through single-consumer `Reshape`/`DynamicReshape` views for elementwise activations, absorbing `SiLU(z)` into `in_proj_z` (`50 µs → 12.8 µs` pass-through) and `Sigmoid(b)` into `in_proj_b`.
+- **Fused `RMSNormGated` (`gomlx/ml/layers/attention/linear/ops.go`)**: switched `RMSNormGated` to `nn.RMSNorm` (`FusedLayerNorm` with `RMSNorm: true`), collapsing 7 decomposed ops per layer (`260 µs → 100 µs` incl. gate `Mul`, `-144` ops/token).
+- **`ActivationSoftplus` (`compute` + `gomlx/ml/layers/activation`)**: added `ActivationSoftplus` (with `ActivationConfig.Beta`, forward + VJP) and wired `linear.Builder`'s decay chain to `activation.Softplus`, collapsing 8 decomposed `LogAddExp` ops per layer into 1 `FusedActivation` (`380 µs → 89 µs` for the entire decay+beta chain, `-168` ops/token).
+- **Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, 10 warm Dolly examples)**:
+  - Removed `~312` ops/token from the decode graph; JIT compile time dropped **-23%** (`30.5 ms → 23.5 ms`).
+  - Non-GEMM/non-attention op wall time dropped `~2.05 ms → 1.45 ms/tok` (`FusedQuantizedDense` is now **94.6%** of op wall time at `56.8 / 60.1 ms/tok`).
+  - **10-warm Decode**: **`16.65 tok/s`** (`go:ops_sequential`, peak `16.78 tok/s`, **93.9% of Ollama CPU `17.74 tok/s`**; `16.49 tok/s` default parallel; Ex #2 TTFT `94.8 ms → 92.4 ms`).
+
 ---
 
 ## 2026-12-04: `FusedLinearAttention` Optimization (Qwen3.5-4B BF16 & Q4_K_M)

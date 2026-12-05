@@ -363,7 +363,7 @@ func execFusedMultiQuantizedDense(
 		}
 
 		if sib.activation.Type != compute.ActivationNone {
-			actFns[i], _ = activations.GetKernelWithMetadata[float32](sib.activation.Type)
+			actFns[i], _ = activations.GetKernelForConfig[float32](sib.activation)
 		}
 
 		if wCD := sib.origData.wConstantData; wCD != nil {

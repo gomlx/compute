@@ -138,9 +138,8 @@ func FusedQuantizedDenseWithInfo(x, weight, bias shapes.Shape, options Quantized
 		return info, errors.Wrapf(compute.ErrNotImplemented,
 			"FusedQuantizedDense does not support SwiGLU activation due to output shape change (use FusedActivation separately)")
 	}
-	if options.Activation.Type < compute.ActivationNone || options.Activation.Type > compute.ActivationSwiGLU {
-		return info, errors.Wrapf(compute.ErrNotImplemented,
-			"FusedQuantizedDense: unsupported activation %v", options.Activation.Type)
+	if err := options.Activation.Validate(); err != nil {
+		return info, errors.WithMessage(err, "FusedQuantizedDense")
 	}
 
 	// Resolve weight dimensions K, N, and weight Scale/ZeroPoint layouts.
@@ -325,9 +324,8 @@ func FusedQuantizedDenseVJP(x, weight, bias, y, dOutput shapes.Shape, options Qu
 				"use FusedQuantizedDense with ActivationNone followed by FusedActivation instead",
 			options.Activation.Type)
 	}
-	if options.Activation.Type < compute.ActivationNone || options.Activation.Type > compute.ActivationSwiGLU {
-		return shapes.Invalid(), shapes.Invalid(), errors.Wrapf(compute.ErrNotImplemented,
-			"FusedQuantizedDenseVJP: unsupported activation %v", options.Activation.Type)
+	if err := options.Activation.Validate(); err != nil {
+		return shapes.Invalid(), shapes.Invalid(), errors.WithMessage(err, "FusedQuantizedDenseVJP")
 	}
 	if options.Activation.Type == compute.ActivationSwiGLU {
 		return shapes.Invalid(), shapes.Invalid(), errors.Wrapf(compute.ErrNotImplemented,
