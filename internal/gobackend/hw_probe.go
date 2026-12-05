@@ -387,36 +387,39 @@ func measureDRAMReadBandwidth(buf []byte, candidates []int) (map[string]float64,
 	}
 	base := unsafe.Pointer(unsafe.SliceData(buf))
 
-	// runSingleSweep spawns w goroutines, synchronizes them on a barrier before starting the
-	// timer (eliminating goroutine-creation jitter), and reads the entire buffer exactly once.
-	// Chunk indices rotate by chunkShift across passes so no core re-reads its own L3-resident
-	// slice on consecutive sweeps (critical on asymmetric 3D V-Cache CPUs like Ryzen X3D).
-	runSingleSweep := func(workers, chunkShift int) time.Duration {
+	// runSweeps spawns w goroutines, synchronizes them on a barrier before starting the timer
+	// (eliminating goroutine-creation jitter), and reads the entire buffer repeats times under
+	// a single start/stop timestamp (so coarse OS timers like Windows's 15.6 ms tick measure
+	// continuously across repeats). Chunk indices rotate on every pass so no core re-reads its
+	// own L3-resident slice on consecutive sweeps (critical on asymmetric 3D V-Cache CPUs).
+	runSweeps := func(workers, repeats, shiftBase int) time.Duration {
 		var ready atomic.Int32
 		startCh := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		chunk := (n / workers) &^ 255
 		for w := range workers {
-			cIdx := (w + chunkShift) % workers
-			s := cIdx * chunk
-			e := s + chunk
-			if cIdx == workers-1 {
-				e = n
-			}
-			go func(s, e int) {
+			go func(w int) {
 				defer wg.Done()
 				ready.Add(1)
 				<-startCh
 				var a0, a1, a2, a3 uint64
-				for off := s; off+256 <= e; off += 256 {
-					a0 += *(*uint64)(unsafe.Add(base, off))
-					a1 += *(*uint64)(unsafe.Add(base, off+64))
-					a2 += *(*uint64)(unsafe.Add(base, off+128))
-					a3 += *(*uint64)(unsafe.Add(base, off+192))
+				for r := range repeats {
+					cIdx := (w + shiftBase + r) % workers
+					s := cIdx * chunk
+					e := s + chunk
+					if cIdx == workers-1 {
+						e = n
+					}
+					for off := s; off+256 <= e; off += 256 {
+						a0 += *(*uint64)(unsafe.Add(base, off))
+						a1 += *(*uint64)(unsafe.Add(base, off+64))
+						a2 += *(*uint64)(unsafe.Add(base, off+128))
+						a3 += *(*uint64)(unsafe.Add(base, off+192))
+					}
 				}
 				dramProbeSink.Add(a0 ^ a1 ^ a2 ^ a3)
-			}(s, e)
+			}(w)
 		}
 		for int(ready.Load()) < workers {
 			runtime.Gosched()
@@ -427,18 +430,33 @@ func measureDRAMReadBandwidth(buf []byte, candidates []int) (map[string]float64,
 		return time.Since(start)
 	}
 
+	// Ensure each timed sample is long enough to exceed the OS clock resolution.
+	// Windows's monotonic clock (InterruptTime) ticks at ~15.6 ms by default, so require >= 35 ms
+	// there (at least 2-3 ticks); on Unix/macOS high-resolution timers, >= 1 ms suffices (so
+	// full 256-512 MiB probes remain single-pass).
+	minSampleDuration := time.Millisecond
+	if runtime.GOOS == "windows" {
+		minSampleDuration = 35 * time.Millisecond
+	}
+
 	results := make(map[string]float64, len(candidates))
 	peak := 0.0
 	for _, w := range candidates {
 		if w <= 0 {
 			continue
 		}
-		// 1 warmup pass + median of 3 independent full-buffer passes (rotating chunk index by 1 each pass).
-		_ = runSingleSweep(w, 0)
+		// Warmup pass and adaptive repeat count for coarse timers or small test buffers.
+		repeats := 1
+		warm := runSweeps(w, repeats, 0)
+		for warm < minSampleDuration && repeats < 4096 {
+			repeats *= 2
+			warm = runSweeps(w, repeats, 0)
+		}
+		// Median of 3 independent samples (rotating chunk index on every sweep).
 		d := [3]time.Duration{
-			runSingleSweep(w, 1),
-			runSingleSweep(w, 2),
-			runSingleSweep(w, 3),
+			runSweeps(w, repeats, 1),
+			runSweeps(w, repeats, 1+repeats),
+			runSweeps(w, repeats, 1+2*repeats),
 		}
 		if d[0] > d[1] {
 			d[0], d[1] = d[1], d[0]
@@ -453,7 +471,8 @@ func measureDRAMReadBandwidth(buf []byte, candidates []int) (map[string]float64,
 		if med <= 0 {
 			continue
 		}
-		gbps := math.Round((float64(n)/med.Seconds()/1e9)*100) / 100
+		totalBytes := float64(n) * float64(repeats)
+		gbps := math.Round((totalBytes/med.Seconds()/1e9)*100) / 100
 		results[strconv.Itoa(w)] = gbps
 		if gbps > peak {
 			peak = gbps

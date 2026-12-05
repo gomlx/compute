@@ -126,6 +126,17 @@ func TestHWProbeCacheRoundTripAndReadme(t *testing.T) {
 }
 
 func TestBackendNoProbeAndDRAMWorkersConfig(t *testing.T) {
+	// Redirect cache to a fresh temp path and clear the in-memory cache so we also verify
+	// that no_probe and dram_workers never run or write the disk probe.
+	origOverride := hwProbeCachePathOverride
+	tmpPath := filepath.Join(t.TempDir(), "hw_probe_v1.json")
+	hwProbeCachePathOverride = tmpPath
+	origProfile := hwProbeCachedProfile.Swap(nil)
+	t.Cleanup(func() {
+		hwProbeCachePathOverride = origOverride
+		hwProbeCachedProfile.Store(origProfile)
+	})
+
 	bNoProbeRaw, err := New("no_probe,parallelism=8")
 	if err != nil {
 		t.Fatalf("New(no_probe): %+v", err)
@@ -135,21 +146,29 @@ func TestBackendNoProbeAndDRAMWorkersConfig(t *testing.T) {
 	if !bNoProbe.NoProbe {
 		t.Fatalf("expected NoProbe=true")
 	}
-	if got := bNoProbe.DRAMWorkers(64 << 20); got != 8 {
-		t.Fatalf("DRAMWorkers with no_probe = %d, want 8", got)
+	wantNoProbe := bNoProbe.Scheduler.EffectiveParallelism()
+	if got := bNoProbe.DRAMWorkers(64 << 20); got != wantNoProbe {
+		t.Fatalf("DRAMWorkers with no_probe = %d, want %d", got, wantNoProbe)
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no_probe to avoid creating probe cache file %s", tmpPath)
 	}
 
-	bOverrideRaw, err := New("dram_workers=3,parallelism=8")
+	bOverrideRaw, err := New("dram_workers=2,parallelism=8")
 	if err != nil {
-		t.Fatalf("New(dram_workers=3): %+v", err)
+		t.Fatalf("New(dram_workers=2): %+v", err)
 	}
 	defer bOverrideRaw.Finalize()
 	bOverride := bOverrideRaw.(*Backend)
-	if got := bOverride.DRAMWorkers(64 << 20); got != 3 {
-		t.Fatalf("DRAMWorkers with dram_workers=3 = %d, want 3", got)
+	wantOverride := min(2, bOverride.Scheduler.EffectiveParallelism())
+	if got := bOverride.DRAMWorkers(64 << 20); got != wantOverride {
+		t.Fatalf("DRAMWorkers with dram_workers=2 = %d, want %d", got, wantOverride)
 	}
-	if got := bOverride.DRAMWorkers(1024); got != 3 {
-		t.Fatalf("DRAMWorkers with explicit override on small op = %d, want 3", got)
+	if got := bOverride.DRAMWorkers(1024); got != wantOverride {
+		t.Fatalf("DRAMWorkers with explicit override on small op = %d, want %d", got, wantOverride)
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected dram_workers override to avoid creating probe cache file %s", tmpPath)
 	}
 
 	// Invalid values should fail.
