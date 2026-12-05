@@ -24,6 +24,7 @@ func init() {
 	scaleAddSliceF32Fn = scaleAddSliceF32SIMD
 	scaleCopySliceF32Fn = scaleCopySliceF32SIMD
 	scaleRowMulAddMatF32Fn = scaleRowMulAddMatF32SIMD
+	linearAttnDecode1DirectF32Fn = linearAttnDecode1DirectF32SIMD
 
 	vLen := simd.BroadcastFloat32s(0).Len()
 	// Use 2*vLen as the primary tile width (32 on AVX-512, 16 on AVX2, 8 on NEON):
@@ -79,7 +80,6 @@ func scaleFloat32SIMD(x []float32, scale float32) {
 		x[i] *= scale
 	}
 }
-
 func l2NormScaleFloat64SIMD(x []float64, scale float64) {
 	n := len(x)
 	vLen := simd.BroadcastFloat64s(0).Len()
@@ -119,6 +119,294 @@ func scaleFloat64SIMD(x []float64, scale float64) {
 	}
 	for ; i < n; i++ {
 		x[i] *= scale
+	}
+}
+
+// linearAttnDecode1DirectF32SIMD executes single-step (seqLen == 1) scalar-decay linear
+// attention directly on srcState -> dstState (in-place when dstState == srcState) in L1d-hot
+// 2*vLen column strips with 4-row unrolling and zero tile copies.
+func linearAttnDecode1DirectF32SIMD(
+	srcState, dstState, q, k, v, out []float32,
+	headKDim, headVDim int,
+	dec, beta float32,
+	hasBeta bool,
+) {
+	if dec == 0 {
+		srcState = nil
+	}
+	vLen := simd.BroadcastFloat32s(0).Len()
+	tileV := vLen * 2
+	vDec := simd.BroadcastFloat32s(dec)
+	vBeta := simd.BroadcastFloat32s(beta)
+	writeDst := dstState != nil
+
+	if srcState == nil {
+		var qk float32
+		for i := range headKDim {
+			qk += q[i] * k[i]
+		}
+		vQK := simd.BroadcastFloat32s(qk)
+		j0 := 0
+		for ; j0+tileV <= headVDim; j0 += tileV {
+			d0 := simd.LoadFloat32s(v[j0:])
+			d1 := simd.LoadFloat32s(v[j0+vLen:])
+			if hasBeta {
+				d0 = d0.Mul(vBeta)
+				d1 = d1.Mul(vBeta)
+			}
+			d0.Mul(vQK).Store(out[j0:])
+			d1.Mul(vQK).Store(out[j0+vLen:])
+			if writeDst {
+				sOff := j0
+				for i := range headKDim {
+					ki := simd.BroadcastFloat32s(k[i])
+					ki.Mul(d0).Store(dstState[sOff:])
+					ki.Mul(d1).Store(dstState[sOff+vLen:])
+					sOff += headVDim
+				}
+			}
+		}
+		for ; j0+vLen <= headVDim; j0 += vLen {
+			d0 := simd.LoadFloat32s(v[j0:])
+			if hasBeta {
+				d0 = d0.Mul(vBeta)
+			}
+			d0.Mul(vQK).Store(out[j0:])
+			if writeDst {
+				sOff := j0
+				for i := range headKDim {
+					simd.BroadcastFloat32s(k[i]).Mul(d0).Store(dstState[sOff:])
+					sOff += headVDim
+				}
+			}
+		}
+		for ; j0 < headVDim; j0++ {
+			d := v[j0]
+			if hasBeta {
+				d *= beta
+			}
+			out[j0] = qk * d
+			if writeDst {
+				for i := range headKDim {
+					dstState[i*headVDim+j0] = k[i] * d
+				}
+			}
+		}
+		return
+	}
+
+	_ = srcState[headKDim*headVDim-1]
+	if writeDst {
+		_ = dstState[headKDim*headVDim-1]
+	}
+
+	j0 := 0
+	for ; j0+tileV <= headVDim; j0 += tileV {
+		var d0, d1 simd.Float32s
+		if hasBeta {
+			kv0 := simd.BroadcastFloat32s(0)
+			kv1 := simd.BroadcastFloat32s(0)
+			kv2 := simd.BroadcastFloat32s(0)
+			kv3 := simd.BroadcastFloat32s(0)
+			kv4 := simd.BroadcastFloat32s(0)
+			kv5 := simd.BroadcastFloat32s(0)
+			kv6 := simd.BroadcastFloat32s(0)
+			kv7 := simd.BroadcastFloat32s(0)
+
+			i := 0
+			sOff := j0
+			stride2 := 2 * headVDim
+			stride3 := 3 * headVDim
+			stride4 := 4 * headVDim
+			for ; i+4 <= headKDim; i += 4 {
+				k0 := simd.BroadcastFloat32s(k[i])
+				k1 := simd.BroadcastFloat32s(k[i+1])
+				k2 := simd.BroadcastFloat32s(k[i+2])
+				k3 := simd.BroadcastFloat32s(k[i+3])
+
+				kv0 = k0.MulAdd(simd.LoadFloat32s(srcState[sOff:]), kv0)
+				kv1 = k0.MulAdd(simd.LoadFloat32s(srcState[sOff+vLen:]), kv1)
+				kv2 = k1.MulAdd(simd.LoadFloat32s(srcState[sOff+headVDim:]), kv2)
+				kv3 = k1.MulAdd(simd.LoadFloat32s(srcState[sOff+headVDim+vLen:]), kv3)
+				kv4 = k2.MulAdd(simd.LoadFloat32s(srcState[sOff+stride2:]), kv4)
+				kv5 = k2.MulAdd(simd.LoadFloat32s(srcState[sOff+stride2+vLen:]), kv5)
+				kv6 = k3.MulAdd(simd.LoadFloat32s(srcState[sOff+stride3:]), kv6)
+				kv7 = k3.MulAdd(simd.LoadFloat32s(srcState[sOff+stride3+vLen:]), kv7)
+				sOff += stride4
+			}
+			for ; i < headKDim; i++ {
+				k0 := simd.BroadcastFloat32s(k[i])
+				kv0 = k0.MulAdd(simd.LoadFloat32s(srcState[sOff:]), kv0)
+				kv1 = k0.MulAdd(simd.LoadFloat32s(srcState[sOff+vLen:]), kv1)
+				sOff += headVDim
+			}
+			kv0 = kv0.Add(kv2).Add(kv4.Add(kv6))
+			kv1 = kv1.Add(kv3).Add(kv5.Add(kv7))
+
+			d0 = simd.LoadFloat32s(v[j0:]).Sub(vDec.Mul(kv0)).Mul(vBeta)
+			d1 = simd.LoadFloat32s(v[j0+vLen:]).Sub(vDec.Mul(kv1)).Mul(vBeta)
+		} else {
+			d0 = simd.LoadFloat32s(v[j0:])
+			d1 = simd.LoadFloat32s(v[j0+vLen:])
+		}
+
+		o0 := simd.BroadcastFloat32s(0)
+		o1 := simd.BroadcastFloat32s(0)
+		o2 := simd.BroadcastFloat32s(0)
+		o3 := simd.BroadcastFloat32s(0)
+		o4 := simd.BroadcastFloat32s(0)
+		o5 := simd.BroadcastFloat32s(0)
+		o6 := simd.BroadcastFloat32s(0)
+		o7 := simd.BroadcastFloat32s(0)
+
+		i := 0
+		sOff := j0
+		stride2 := 2 * headVDim
+		stride3 := 3 * headVDim
+		stride4 := 4 * headVDim
+		if writeDst {
+			for ; i+4 <= headKDim; i += 4 {
+				k0 := simd.BroadcastFloat32s(k[i])
+				k1 := simd.BroadcastFloat32s(k[i+1])
+				k2 := simd.BroadcastFloat32s(k[i+2])
+				k3 := simd.BroadcastFloat32s(k[i+3])
+				q0 := simd.BroadcastFloat32s(q[i])
+				q1 := simd.BroadcastFloat32s(q[i+1])
+				q2 := simd.BroadcastFloat32s(q[i+2])
+				q3 := simd.BroadcastFloat32s(q[i+3])
+
+				s0 := k0.MulAdd(d0, simd.LoadFloat32s(srcState[sOff:]).Mul(vDec))
+				s1 := k0.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+vLen:]).Mul(vDec))
+				s0.Store(dstState[sOff:])
+				s1.Store(dstState[sOff+vLen:])
+				o0 = q0.MulAdd(s0, o0)
+				o1 = q0.MulAdd(s1, o1)
+
+				s2 := k1.MulAdd(d0, simd.LoadFloat32s(srcState[sOff+headVDim:]).Mul(vDec))
+				s3 := k1.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+headVDim+vLen:]).Mul(vDec))
+				s2.Store(dstState[sOff+headVDim:])
+				s3.Store(dstState[sOff+headVDim+vLen:])
+				o2 = q1.MulAdd(s2, o2)
+				o3 = q1.MulAdd(s3, o3)
+
+				s4 := k2.MulAdd(d0, simd.LoadFloat32s(srcState[sOff+stride2:]).Mul(vDec))
+				s5 := k2.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+stride2+vLen:]).Mul(vDec))
+				s4.Store(dstState[sOff+stride2:])
+				s5.Store(dstState[sOff+stride2+vLen:])
+				o4 = q2.MulAdd(s4, o4)
+				o5 = q2.MulAdd(s5, o5)
+
+				s6 := k3.MulAdd(d0, simd.LoadFloat32s(srcState[sOff+stride3:]).Mul(vDec))
+				s7 := k3.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+stride3+vLen:]).Mul(vDec))
+				s6.Store(dstState[sOff+stride3:])
+				s7.Store(dstState[sOff+stride3+vLen:])
+				o6 = q3.MulAdd(s6, o6)
+				o7 = q3.MulAdd(s7, o7)
+
+				sOff += stride4
+			}
+			for ; i < headKDim; i++ {
+				k0 := simd.BroadcastFloat32s(k[i])
+				q0 := simd.BroadcastFloat32s(q[i])
+				s0 := k0.MulAdd(d0, simd.LoadFloat32s(srcState[sOff:]).Mul(vDec))
+				s1 := k0.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+vLen:]).Mul(vDec))
+				s0.Store(dstState[sOff:])
+				s1.Store(dstState[sOff+vLen:])
+				o0 = q0.MulAdd(s0, o0)
+				o1 = q0.MulAdd(s1, o1)
+				sOff += headVDim
+			}
+		} else {
+			for ; i+4 <= headKDim; i += 4 {
+				k0 := simd.BroadcastFloat32s(k[i])
+				k1 := simd.BroadcastFloat32s(k[i+1])
+				k2 := simd.BroadcastFloat32s(k[i+2])
+				k3 := simd.BroadcastFloat32s(k[i+3])
+				q0 := simd.BroadcastFloat32s(q[i])
+				q1 := simd.BroadcastFloat32s(q[i+1])
+				q2 := simd.BroadcastFloat32s(q[i+2])
+				q3 := simd.BroadcastFloat32s(q[i+3])
+
+				s0 := k0.MulAdd(d0, simd.LoadFloat32s(srcState[sOff:]).Mul(vDec))
+				s1 := k0.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+vLen:]).Mul(vDec))
+				o0 = q0.MulAdd(s0, o0)
+				o1 = q0.MulAdd(s1, o1)
+
+				s2 := k1.MulAdd(d0, simd.LoadFloat32s(srcState[sOff+headVDim:]).Mul(vDec))
+				s3 := k1.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+headVDim+vLen:]).Mul(vDec))
+				o2 = q1.MulAdd(s2, o2)
+				o3 = q1.MulAdd(s3, o3)
+
+				s4 := k2.MulAdd(d0, simd.LoadFloat32s(srcState[sOff+stride2:]).Mul(vDec))
+				s5 := k2.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+stride2+vLen:]).Mul(vDec))
+				o4 = q2.MulAdd(s4, o4)
+				o5 = q2.MulAdd(s5, o5)
+
+				s6 := k3.MulAdd(d0, simd.LoadFloat32s(srcState[sOff+stride3:]).Mul(vDec))
+				s7 := k3.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+stride3+vLen:]).Mul(vDec))
+				o6 = q3.MulAdd(s6, o6)
+				o7 = q3.MulAdd(s7, o7)
+
+				sOff += stride4
+			}
+			for ; i < headKDim; i++ {
+				k0 := simd.BroadcastFloat32s(k[i])
+				q0 := simd.BroadcastFloat32s(q[i])
+				s0 := k0.MulAdd(d0, simd.LoadFloat32s(srcState[sOff:]).Mul(vDec))
+				s1 := k0.MulAdd(d1, simd.LoadFloat32s(srcState[sOff+vLen:]).Mul(vDec))
+				o0 = q0.MulAdd(s0, o0)
+				o1 = q0.MulAdd(s1, o1)
+				sOff += headVDim
+			}
+		}
+		o0.Add(o2).Add(o4.Add(o6)).Store(out[j0:])
+		o1.Add(o3).Add(o5.Add(o7)).Store(out[j0+vLen:])
+	}
+
+	for ; j0+vLen <= headVDim; j0 += vLen {
+		var d0 simd.Float32s
+		if hasBeta {
+			kv0 := simd.BroadcastFloat32s(0)
+			sOff := j0
+			for i := range headKDim {
+				kv0 = simd.BroadcastFloat32s(k[i]).MulAdd(simd.LoadFloat32s(srcState[sOff:]), kv0)
+				sOff += headVDim
+			}
+			d0 = simd.LoadFloat32s(v[j0:]).Sub(vDec.Mul(kv0)).Mul(vBeta)
+		} else {
+			d0 = simd.LoadFloat32s(v[j0:])
+		}
+		o0 := simd.BroadcastFloat32s(0)
+		sOff := j0
+		for i := range headKDim {
+			s0 := simd.BroadcastFloat32s(k[i]).MulAdd(d0, simd.LoadFloat32s(srcState[sOff:]).Mul(vDec))
+			if writeDst {
+				s0.Store(dstState[sOff:])
+			}
+			o0 = simd.BroadcastFloat32s(q[i]).MulAdd(s0, o0)
+			sOff += headVDim
+		}
+		o0.Store(out[j0:])
+	}
+
+	for ; j0 < headVDim; j0++ {
+		d := v[j0]
+		if hasBeta {
+			var kv float32
+			for i := range headKDim {
+				kv += k[i] * srcState[i*headVDim+j0]
+			}
+			d = (d - dec*kv) * beta
+		}
+		var o float32
+		for i := range headKDim {
+			sNew := dec*srcState[i*headVDim+j0] + k[i]*d
+			if writeDst {
+				dstState[i*headVDim+j0] = sNew
+			}
+			o += q[i] * sNew
+		}
+		out[j0] = o
 	}
 }
 

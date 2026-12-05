@@ -53,6 +53,25 @@ Implemented `QuantizedPanelUint4F16`, `QuantizedPanelUint8F16`, and `QuantizedPa
 - **Decode** improved **3.0×** (`5.15 → 15.43 tok/s`, **87% of Ollama CPU**), and `MaxRSS` on Ex #2 dropped **32%** vs old `always` (`6.0 GiB → 4.1 GiB`).
 - CPU profiling shows `1x32Uint4F16` (`34.0 ms/tok`, `53.3 GB/s`) and `1x32Uint8F16Sym` (`26.3 ms/tok`, `52.7 GB/s`) sustain **~53.1 GB/s DDR5 bandwidth** (~98.5% of hardware ceiling), with the remaining `~7 ms/tok` in spin-wait (`3.0 ms/tok`), linear attention, and graph dispatch overhead.
 
+### Follow-up Optimizations (2026-12-04): Decode Fast Paths, Sibling Fusion & Parallel Plan
+
+Profiling the remaining `~9 ms/tok` gap vs Ollama (`15.43` vs `17.74 tok/s`) identified three targets:
+
+1. **Direct in-place `seqLen == 1` `FusedLinearAttention`** (`linear_attention.go`, `linear_attention_simd.go`):
+   - Reuses donated `InitialState` buffers in-place when `ReturnFinalState` is enabled and operates directly on `srcState -> dstState` in L1d-hot `2*vLen` column strips with 4-row unrolled portable SIMD (eliminating `loadStateTileF32`/`storeStateTileF32` `memmove` copies).
+   - `BenchmarkCompliance/LinearAttention/Qwen35_Decode_S1_F32`: `59.0 µs → 46.3 µs` (`1.27×`). End-to-end `FusedLinearAttention` CPU dropped `6.62s → 3.56s` (`1.86×`), and `runtime.memmove` (`3.93s` previously) dropped below `1%`.
+2. **Compile-time sibling fusion for `OpTypeFusedQuantizedDense`** (`executable.go`, `quantizeddense_multi.go`):
+   - Merges sibling GGML projections sharing the same `x` and activation quantization key (`gate+up`, `q+k+v`, `in_proj_qkv+z+a+b`) into a single multi-output `OpTypeFusedQuantizedDense` node (mirroring `fuseSiblingFusedDenseNodes`).
+   - Quantizes `x` once; for `M <= 6` (decode) with all panels cached, dispatches all siblings' 32-column strip groups in a single `ParallelizeChunks` wave (1 barrier instead of `S`), reducing Qwen3.5-4B decode matmul launches from `249 → 129` and cutting `1x32Uint8F16Sym` CPU by `-8.7%` (`84.07s → 76.79s`).
+   - Eliminated inter-op contention where `Concatenate([1,3,8192],[1,1,8192])` (`76 → 7.8 µs`) and `Mul([1,4,8192],[1,4,8192])` (`72 → 7.9 µs`) had previously contended with parallel sibling projections.
+3. **Compile-time parallel execution plan (`initParallelPlan`)** (`executable.go`):
+   - Precomputes active dependency counts at compile time and resolves `OpTypeConstant`/`OpTypeParameter`/`OpTypeCapturedValue` leaves inline in `executeParallel` so ~500 leaf constants/parameters no longer traverse `readyQueue` or wake branch executors per token, and reuses per-executor input slices and stack-allocated ready buffers.
+
+**Updated Dolly benchmark (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, 10 warm examples, `1526` prompt tokens):**
+- **Prefill**: `553.07 → 566.69 tok/s` (`2.7s`, **65% faster than Ollama CPU** `344.27 tok/s`; short-prompt Ex #2 prefill `121.0 ms → 99.2 ms`, `+22%`).
+- **Decode**: `15.43 → 15.62 tok/s` (`CPUTime/tok` `1.1s → 1.0s`, `avg_cores=15.80`; `15.82 tok/s` with `go:ops_sequential`, vs Ollama `17.74 tok/s`).
+- **Remaining gap vs Ollama (`~7.6 ms/tok`)**: `FusedQuantizedDense` now accounts for **93.7%** (`60.3 / 64.3 ms/tok`) of total op wall time (`3.20 GB` streamed per token at `52.9–55.2 GB/s`), of which **`+3.3 ms/tok` (`+181 MB/tok`)** comes from `QuantizedPanelUint4F16` storing per-32-value FP16 scales/mins (`0.625 B/w`) vs raw `Q4_K`'s 6-bit sub-block scales (`0.5625 B/w`), **`~1.8 ms/tok`** from per-op wave/bandwidth overhead (`52.9` vs `55.2 GB/s`), and **`~2.5 ms/tok`** from remaining non-matmul ops (`FusedLinearAttention` `1.5 ms`, `SDPA` `0.3 ms`, conv1d/decay/norm `~2.2 ms`).
+
 ---
 
 ## 2026-12-04: `FusedLinearAttention` Optimization (Qwen3.5-4B BF16 & Q4_K_M)

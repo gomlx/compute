@@ -11,6 +11,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	_ "github.com/gomlx/compute/internal/gobackend/dot/matmul"
 	_ "github.com/gomlx/compute/internal/gobackend/dot/matmul/avx2"
@@ -335,5 +336,318 @@ func BenchmarkLinearAttentionChunkedVsRecurrent(b *testing.B) {
 				backend.PutBuffer(stateBuf)
 			}
 		}
+	}
+}
+
+// TestLinearAttentionDecode1Direct verifies the seqLen==1 direct in-place SIMD/scalar
+// decode fast path against the general recurrent path across donated vs non-donated
+// initial state, nil initial state, zero decay (g=-1000), odd headKDim/headVDim sizes,
+// BSHD/BHSD layouts, and Float32/Float16/BFloat16 inputs.
+func TestLinearAttentionDecode1Direct(t *testing.T) {
+	bRaw, err := gobackend.New("")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	b := bRaw.(*gobackend.Backend)
+	defer b.Finalize()
+
+	type tc struct {
+		name             string
+		batch            int
+		numK, numV       int
+		headK, headV     int
+		layout           compute.AttentionAxesLayout
+		dtype            dtypes.DType
+		withInitState    bool
+		donateInitState  bool
+		returnFinalState bool
+		zeroDecay        bool
+		useL2Norm        bool
+	}
+	cases := []tc{
+		{
+			name: "Qwen35_DonatedInPlace_F32",
+			batch: 1, numK: 4, numV: 8, headK: 64, headV: 128,
+			layout: compute.AttentionAxesLayoutBSHD, dtype: dtypes.Float32,
+			withInitState: true, donateInitState: true, returnFinalState: true, useL2Norm: true,
+		},
+		{
+			name: "NonDonated_PreservesCallerState_F32",
+			batch: 2, numK: 2, numV: 4, headK: 32, headV: 64,
+			layout: compute.AttentionAxesLayoutBSHD, dtype: dtypes.Float32,
+			withInitState: true, donateInitState: false, returnFinalState: true, useL2Norm: true,
+		},
+		{
+			name: "OddDims_BHSD_Donated_F32",
+			batch: 2, numK: 2, numV: 4, headK: 17, headV: 29,
+			layout: compute.AttentionAxesLayoutBHSD, dtype: dtypes.Float32,
+			withInitState: true, donateInitState: true, returnFinalState: true, useL2Norm: false,
+		},
+		{
+			name: "OddHeadV19_NilInitState_F32",
+			batch: 1, numK: 2, numV: 4, headK: 23, headV: 19,
+			layout: compute.AttentionAxesLayoutBSHD, dtype: dtypes.Float32,
+			withInitState: false, donateInitState: false, returnFinalState: true, useL2Norm: true,
+		},
+		{
+			name: "ZeroDecay_Donated_F32",
+			batch: 1, numK: 2, numV: 4, headK: 32, headV: 45,
+			layout: compute.AttentionAxesLayoutBSHD, dtype: dtypes.Float32,
+			withInitState: true, donateInitState: true, returnFinalState: true, zeroDecay: true, useL2Norm: true,
+		},
+		{
+			name: "NoFinalState_F32",
+			batch: 1, numK: 2, numV: 4, headK: 32, headV: 64,
+			layout: compute.AttentionAxesLayoutBSHD, dtype: dtypes.Float32,
+			withInitState: true, donateInitState: true, returnFinalState: false, useL2Norm: true,
+		},
+		{
+			name: "Float16_Donated_F32State",
+			batch: 1, numK: 2, numV: 4, headK: 32, headV: 48,
+			layout: compute.AttentionAxesLayoutBSHD, dtype: dtypes.Float16,
+			withInitState: true, donateInitState: true, returnFinalState: true, useL2Norm: true,
+		},
+		{
+			name: "BFloat16_Donated_F32State",
+			batch: 1, numK: 2, numV: 4, headK: 32, headV: 48,
+			layout: compute.AttentionAxesLayoutBSHD, dtype: dtypes.BFloat16,
+			withInitState: true, donateInitState: true, returnFinalState: true, useL2Norm: true,
+		},
+	}
+
+	makeTyped := func(vals []float32, dt dtypes.DType) any {
+		switch dt {
+		case dtypes.Float32:
+			return vals
+		case dtypes.Float16:
+			out := make([]float16.Float16, len(vals))
+			for i, v := range vals {
+				out[i] = float16.FromFloat32(v)
+			}
+			return out
+		case dtypes.BFloat16:
+			out := make([]bfloat16.BFloat16, len(vals))
+			for i, v := range vals {
+				out[i] = bfloat16.FromFloat32(v)
+			}
+			return out
+		default:
+			panic(dt)
+		}
+	}
+	readAsF32 := func(t *testing.T, buf compute.Buffer, n int) []float32 {
+		t.Helper()
+		dt := buf.(*gobackend.Buffer).RawShape.DType
+		switch dt {
+		case dtypes.Float32:
+			out := make([]float32, n)
+			if err := buf.ToFlatData(out); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			return out
+		case dtypes.Float16:
+			raw := make([]float16.Float16, n)
+			if err := buf.ToFlatData(raw); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			out := make([]float32, n)
+			for i, v := range raw {
+				out[i] = v.Float32()
+			}
+			return out
+		case dtypes.BFloat16:
+			raw := make([]bfloat16.BFloat16, n)
+			if err := buf.ToFlatData(raw); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			out := make([]float32, n)
+			for i, v := range raw {
+				out[i] = v.Float32()
+			}
+			return out
+		default:
+			t.Fatalf("unexpected dtype %s", dt)
+			return nil
+		}
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(101, 202))
+			randF32 := func(n int, scale float32) []float32 {
+				out := make([]float32, n)
+				for i := range out {
+					out[i] = (rng.Float32()*2 - 1) * scale
+				}
+				return out
+			}
+
+			var qShape, vShape, gbShape shapes.Shape
+			if c.layout == compute.AttentionAxesLayoutBHSD {
+				qShape = shapes.Make(c.dtype, c.batch, c.numK, 1, c.headK)
+				vShape = shapes.Make(c.dtype, c.batch, c.numV, 1, c.headV)
+				gbShape = shapes.Make(c.dtype, c.batch, c.numV, 1)
+			} else {
+				qShape = shapes.Make(c.dtype, c.batch, 1, c.numK, c.headK)
+				vShape = shapes.Make(c.dtype, c.batch, 1, c.numV, c.headV)
+				gbShape = shapes.Make(c.dtype, c.batch, 1, c.numV)
+			}
+			stateShape := shapes.Make(dtypes.Float32, c.batch, c.numV, c.headK, c.headV)
+
+			qVals := randF32(qShape.Size(), 0.7)
+			kVals := randF32(qShape.Size(), 0.7)
+			vVals := randF32(vShape.Size(), 0.7)
+			gVals := randF32(gbShape.Size(), 0.2)
+			for i, x := range gVals {
+				if c.zeroDecay {
+					gVals[i] = -1000.0
+				} else {
+					gVals[i] = -0.05 - float32(math.Abs(float64(x)))
+				}
+			}
+			betaVals := randF32(gbShape.Size(), 0.4)
+			for i, x := range betaVals {
+				betaVals[i] = 0.5 + x
+			}
+			var initStateVals []float32
+			if c.withInitState {
+				initStateVals = randF32(stateShape.Size(), 0.5)
+			}
+
+			// Build and execute via the full graph/executor path so buffer donation is exercised.
+			builder := b.Builder(c.name)
+			fn := builder.Main()
+			qP, _ := fn.Parameter("q", qShape, nil)
+			kP, _ := fn.Parameter("k", qShape, nil)
+			vP, _ := fn.Parameter("v", vShape, nil)
+			gP, _ := fn.Parameter("g", gbShape, nil)
+			betaP, _ := fn.Parameter("beta", gbShape, nil)
+			var initStateP compute.Value
+			if c.withInitState {
+				initStateP, _ = fn.Parameter("state", stateShape, nil)
+			}
+			outV, finalStateV, err := fn.FusedLinearAttention(qP, kP, vP, c.layout, &compute.FusedLinearAttentionConfig{
+				LogDecay:         gP,
+				Beta:             betaP,
+				InitialState:     initStateP,
+				UseQKL2Norm:      c.useL2Norm,
+				ReturnFinalState: c.returnFinalState,
+			})
+			if err != nil {
+				t.Fatalf("FusedLinearAttention: %+v", err)
+			}
+			if c.returnFinalState {
+				_ = fn.Return([]compute.Value{outV, finalStateV}, nil)
+			} else {
+				_ = fn.Return([]compute.Value{outV}, nil)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer exec.Finalize()
+
+			qBuf, _ := b.BufferFromFlatData(0, makeTyped(qVals, c.dtype), qShape)
+			kBuf, _ := b.BufferFromFlatData(0, makeTyped(kVals, c.dtype), qShape)
+			vBuf, _ := b.BufferFromFlatData(0, makeTyped(vVals, c.dtype), vShape)
+			gBuf, _ := b.BufferFromFlatData(0, makeTyped(gVals, c.dtype), gbShape)
+			betaBuf, _ := b.BufferFromFlatData(0, makeTyped(betaVals, c.dtype), gbShape)
+			defer qBuf.Finalize()
+			defer kBuf.Finalize()
+			defer vBuf.Finalize()
+			defer gBuf.Finalize()
+			defer betaBuf.Finalize()
+
+			inBufs := []compute.Buffer{qBuf, kBuf, vBuf, gBuf, betaBuf}
+			donate := []bool{false, false, false, false, false}
+			var initStateBuf compute.Buffer
+			if c.withInitState {
+				stateCopy := append([]float32(nil), initStateVals...)
+				initStateBuf, _ = b.BufferFromFlatData(0, stateCopy, stateShape)
+				if !c.donateInitState {
+					defer initStateBuf.Finalize()
+				}
+				inBufs = append(inBufs, initStateBuf)
+				donate = append(donate, c.donateInitState)
+			}
+
+			outs, err := exec.Execute(inBufs, donate, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			for _, o := range outs {
+				defer o.Finalize()
+			}
+			gotOut := readAsF32(t, outs[0], vShape.Size())
+			var gotState []float32
+			if c.returnFinalState {
+				gotState = readAsF32(t, outs[1], stateShape.Size())
+			}
+
+			// Verify caller's initial state buffer was NOT mutated when not donated.
+			if c.withInitState && !c.donateInitState {
+				afterInit := readAsF32(t, initStateBuf, stateShape.Size())
+				for i := range initStateVals {
+					if afterInit[i] != initStateVals[i] {
+						t.Fatalf("non-donated initState was mutated at index %d: got %v, want %v", i, afterInit[i], initStateVals[i])
+					}
+				}
+			}
+
+			// Compute reference using the general recurrent F32 path (execFusedLinearAttentionF32).
+			refOutBuf, _ := b.GetBuffer(shapes.Make(dtypes.Float32, vShape.Dimensions...))
+			defer b.PutBuffer(refOutBuf)
+			var refStateOutBuf *gobackend.Buffer
+			if c.returnFinalState {
+				refStateOutBuf, _ = b.GetBuffer(stateShape)
+				defer b.PutBuffer(refStateOutBuf)
+			}
+			var refInitStateBuf *gobackend.Buffer
+			if c.withInitState {
+				refInitStateBuf, _ = b.GetBuffer(stateShape)
+				copy(refInitStateBuf.Flat.([]float32), initStateVals)
+				defer b.PutBuffer(refInitStateBuf)
+			}
+			data := &nodeFusedLinearAttention{
+				axesLayout:       c.layout,
+				useQKL2Norm:      c.useL2Norm,
+				returnFinalState: c.returnFinalState,
+			}
+			isBSHD := c.layout == compute.AttentionAxesLayoutBSHD
+			execFusedLinearAttentionF32(
+				b, data,
+				qBuf.(*gobackend.Buffer), kBuf.(*gobackend.Buffer), vBuf.(*gobackend.Buffer),
+				gBuf.(*gobackend.Buffer), betaBuf.(*gobackend.Buffer), refInitStateBuf,
+				refOutBuf, refStateOutBuf,
+				c.batch, 1, c.numK, c.numV, c.headK, c.headV, c.numV/c.numK,
+				c.batch*c.numK, c.batch*c.numV, 1,
+				isBSHD, true, true, float32(1.0/math.Sqrt(float64(c.headK))),
+			)
+
+			tol := 1e-4
+			if c.dtype == dtypes.Float16 {
+				tol = 5e-3
+			} else if c.dtype == dtypes.BFloat16 {
+				tol = 2e-2
+			}
+			wantOut := refOutBuf.Flat.([]float32)
+			for i := range gotOut {
+				d := math.Abs(float64(gotOut[i] - wantOut[i]))
+				denom := math.Max(1.0, math.Abs(float64(wantOut[i])))
+				if d/denom > tol {
+					t.Fatalf("out[%d]: got %g, want %g (rel diff %g > tol %g)", i, gotOut[i], wantOut[i], d/denom, tol)
+				}
+			}
+			if c.returnFinalState {
+				wantState := refStateOutBuf.Flat.([]float32)
+				for i := range gotState {
+					d := math.Abs(float64(gotState[i] - wantState[i]))
+					denom := math.Max(1.0, math.Abs(float64(wantState[i])))
+					if d/denom > tol {
+						t.Fatalf("finalState[%d]: got %g, want %g (rel diff %g > tol %g)", i, gotState[i], wantState[i], d/denom, tol)
+					}
+				}
+			}
+		})
 	}
 }

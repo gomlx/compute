@@ -34,12 +34,13 @@ const (
 
 // Vector preprocessing hooks, upgraded to portable SIMD in linear_attention_simd.go.
 var (
-	l2NormScaleFloat32Fn = l2NormScaleFloat32Scalar
-	scaleFloat32Fn       = scaleFloat32Scalar
-	l2NormScaleFloat64Fn = l2NormScaleFloat64Scalar
-	scaleFloat64Fn       = scaleFloat64Scalar
-	linearAttnF64TileFn  = linearAttnScalarTileFloat64Generic
-	linearAttnF64ChanFn  = linearAttnChannelTileFloat64Generic
+	l2NormScaleFloat32Fn        = l2NormScaleFloat32Scalar
+	scaleFloat32Fn              = scaleFloat32Scalar
+	l2NormScaleFloat64Fn        = l2NormScaleFloat64Scalar
+	scaleFloat64Fn              = scaleFloat64Scalar
+	linearAttnF64TileFn         = linearAttnScalarTileFloat64Generic
+	linearAttnF64ChanFn         = linearAttnChannelTileFloat64Generic
+	linearAttnDecode1DirectF32Fn = linearAttnDecode1DirectF32Scalar
 )
 
 type nodeFusedLinearAttention struct {
@@ -1027,7 +1028,7 @@ func buildChannelBlockF64(
 // Main Executor
 // ============================================================================
 
-func execFusedLinearAttention(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, _ []bool) ([]*gobackend.Buffer, error) {
+func execFusedLinearAttention(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) ([]*gobackend.Buffer, error) {
 	data := node.Data.(*nodeFusedLinearAttention)
 	qBuf, kBuf, vBuf := inputs[0], inputs[1], inputs[2]
 	dt := qBuf.RawShape.DType
@@ -1051,19 +1052,6 @@ func execFusedLinearAttention(backend *gobackend.Backend, node *gobackend.Node, 
 		return nil, err
 	}
 
-	var stateBuf *gobackend.Buffer
-	if data.returnFinalState {
-		stateDType := dtypes.Float32
-		if dt == dtypes.Float64 {
-			stateDType = dtypes.Float64
-		}
-		stateBuf, err = backend.GetBuffer(shapes.Make(stateDType, batchSize, numVHeads, headKDim, headVDim))
-		if err != nil {
-			backend.PutBuffer(outBuf)
-			return nil, err
-		}
-	}
-
 	var gBuf, betaBuf, initStateBuf *gobackend.Buffer
 	if data.logDecayIdx >= 0 {
 		gBuf = inputs[data.logDecayIdx]
@@ -1075,17 +1063,37 @@ func execFusedLinearAttention(backend *gobackend.Backend, node *gobackend.Node, 
 		initStateBuf = inputs[data.initStateIdx]
 	}
 
+	var stateBuf *gobackend.Buffer
+	if data.returnFinalState {
+		stateDType := dtypes.Float32
+		if dt == dtypes.Float64 {
+			stateDType = dtypes.Float64
+		}
+		// Reuse donated/owned initial state buffer in-place when dtype matches, eliminating
+		// a 2 MiB+ allocation per layer on autoregressive decode steps.
+		if initStateBuf != nil && inputsOwned[data.initStateIdx] && initStateBuf.RawShape.DType == stateDType {
+			stateBuf = initStateBuf
+			inputs[data.initStateIdx] = nil
+		} else {
+			stateBuf, err = backend.GetBuffer(shapes.Make(stateDType, batchSize, numVHeads, headKDim, headVDim))
+			if err != nil {
+				backend.PutBuffer(outBuf)
+				return nil, err
+			}
+		}
+	}
+
 	// Zero-size early exit (e.g. dynamic seqLen == 0 or batchSize == 0).
 	if batchSize == 0 || seqLen == 0 || numVHeads == 0 || headKDim == 0 || headVDim == 0 {
 		if stateBuf != nil {
 			n := stateBuf.RawShape.Size()
-			if initStateBuf != nil && n > 0 {
+			if initStateBuf != nil && initStateBuf != stateBuf && n > 0 {
 				if dt == dtypes.Float64 {
 					copyBufSliceToF64(stateBuf.Flat.([]float64), initStateBuf, 0, n)
 				} else {
 					copyBufSliceToF32(stateBuf.Flat.([]float32), initStateBuf, 0, n, gobackend.ActiveHalfSliceConverters())
 				}
-			} else if n > 0 {
+			} else if initStateBuf == nil && n > 0 {
 				if dt == dtypes.Float64 {
 					clear(stateBuf.Flat.([]float64))
 				} else {
@@ -1124,6 +1132,12 @@ func execFusedLinearAttention(backend *gobackend.Backend, node *gobackend.Node, 
 			batchSize, seqLen, numKHeads, numVHeads, headKDim, headVDim, headRepeat,
 			totalKGroups, totalHeads, effPar, isBSHD, hasBeta, groupByKHead, scale,
 		)
+	} else if seqLen == 1 && !data.channelDecay && (initStateBuf == nil || initStateBuf.RawShape.DType == dtypes.Float32) {
+		execFusedLinearAttentionDecode1F32(
+			backend, data, qBuf, kBuf, vBuf, gBuf, betaBuf, initStateBuf, outBuf, stateBuf,
+			numKHeads, numVHeads, headKDim, headVDim, headRepeat,
+			totalKGroups, totalHeads, hasBeta, groupByKHead, float32(scale),
+		)
 	} else if data.channelDecay || seqLen < linearAttnChunkMinSeqLen ||
 		!execFusedLinearAttentionChunkedF32(
 			backend, data, qBuf, kBuf, vBuf, gBuf, betaBuf, initStateBuf, outBuf, stateBuf,
@@ -1141,6 +1155,213 @@ func execFusedLinearAttention(backend *gobackend.Backend, node *gobackend.Node, 
 		return []*gobackend.Buffer{outBuf, stateBuf}, nil
 	}
 	return []*gobackend.Buffer{outBuf}, nil
+}
+
+// linearAttnDecode1DirectF32Scalar is the portable scalar reference for single-step (seqLen == 1)
+// scalar-decay linear attention operating directly on srcState -> dstState with zero tile copies.
+func linearAttnDecode1DirectF32Scalar(
+	srcState, dstState, q, k, v, out []float32,
+	headKDim, headVDim int,
+	dec, beta float32,
+	hasBeta bool,
+) {
+	if dec == 0 {
+		srcState = nil
+	}
+	if srcState == nil {
+		var qk float32
+		for i := range headKDim {
+			qk += q[i] * k[i]
+		}
+		for j := range headVDim {
+			d := v[j]
+			if hasBeta {
+				d *= beta
+			}
+			out[j] = qk * d
+			if dstState != nil {
+				for i := range headKDim {
+					dstState[i*headVDim+j] = k[i] * d
+				}
+			}
+		}
+		return
+	}
+	for j := range headVDim {
+		d := v[j]
+		if hasBeta {
+			var kv float32
+			for i := range headKDim {
+				kv += k[i] * srcState[i*headVDim+j]
+			}
+			d = (d - dec*kv) * beta
+		}
+		var o float32
+		for i := range headKDim {
+			sNew := dec*srcState[i*headVDim+j] + k[i]*d
+			if dstState != nil {
+				dstState[i*headVDim+j] = sNew
+			}
+			o += q[i] * sNew
+		}
+		out[j] = o
+	}
+}
+
+// execFusedLinearAttentionDecode1F32 executes single-step (seqLen == 1) scalar-decay linear
+// attention directly on the Float32 state buffers without copying into/out of a scratch tile.
+func execFusedLinearAttentionDecode1F32(
+	backend *gobackend.Backend,
+	data *nodeFusedLinearAttention,
+	qBuf, kBuf, vBuf, gBuf, betaBuf, initStateBuf, outBuf, stateBuf *gobackend.Buffer,
+	numKHeads, numVHeads, headKDim, headVDim, headRepeat int,
+	totalKGroups, totalHeads int,
+	hasBeta, groupByKHead bool,
+	scaleF32 float32,
+) {
+	conv := gobackend.ActiveHalfSliceConverters()
+	headStateSize := headKDim * headVDim
+
+	var srcStateAll, dstStateAll []float32
+	if initStateBuf != nil {
+		srcStateAll = initStateBuf.Flat.([]float32)
+	}
+	if stateBuf != nil {
+		dstStateAll = stateBuf.Flat.([]float32)
+	}
+	vF32All, vIsF32 := vBuf.Flat.([]float32)
+	outF32All, outIsF32 := outBuf.Flat.([]float32)
+
+	prepQK := func(b, hk int, qVec, kVec []float32) {
+		off := (b*numKHeads + hk) * headKDim
+		copyBufSliceToF32(qVec, qBuf, off, headKDim, conv)
+		copyBufSliceToF32(kVec, kBuf, off, headKDim, conv)
+		if data.useQKL2Norm {
+			l2NormScaleFloat32Fn(qVec, scaleF32)
+			l2NormScaleFloat32Fn(kVec, 1.0)
+		} else if scaleF32 != 1.0 {
+			scaleFloat32Fn(qVec, scaleF32)
+		}
+	}
+
+	runHead := func(b, h int, qVec, kVec, vTmp, oTmp []float32) {
+		bh := b*numVHeads + h
+		vOff := bh * headVDim
+		var vVec, oVec []float32
+		if vIsF32 {
+			vVec = vF32All[vOff : vOff+headVDim]
+		} else {
+			copyBufSliceToF32(vTmp, vBuf, vOff, headVDim, conv)
+			vVec = vTmp
+		}
+		if outIsF32 {
+			oVec = outF32All[vOff : vOff+headVDim]
+		} else {
+			oVec = oTmp
+		}
+
+		dec := float32(1.0)
+		if gBuf != nil {
+			dec = float32(math.Exp(readFloatAt(gBuf, bh)))
+		}
+		beta := float32(1.0)
+		if hasBeta {
+			beta = float32(readFloatAt(betaBuf, bh))
+		}
+
+		var srcS, dstS []float32
+		sOff := bh * headStateSize
+		if srcStateAll != nil {
+			srcS = srcStateAll[sOff : sOff+headStateSize]
+		}
+		if dstStateAll != nil {
+			dstS = dstStateAll[sOff : sOff+headStateSize]
+		}
+
+		linearAttnDecode1DirectF32Fn(srcS, dstS, qVec, kVec, vVec, oVec, headKDim, headVDim, dec, beta, hasBeta)
+
+		if !outIsF32 {
+			copyF32ToBufSlice(outBuf, vOff, oVec, headVDim, conv)
+		}
+	}
+
+	allocVec := func(stack []float32, n int) []float32 {
+		if n <= len(stack) {
+			return stack[:n]
+		}
+		return make([]float32, n)
+	}
+
+	if groupByKHead {
+		work := func(start, end int) {
+			var qStack, kStack [256]float32
+			var vStack, oStack [256]float32
+			qVec := allocVec(qStack[:], headKDim)
+			kVec := allocVec(kStack[:], headKDim)
+			var vTmp, oTmp []float32
+			if !vIsF32 {
+				vTmp = allocVec(vStack[:], headVDim)
+			}
+			if !outIsF32 {
+				oTmp = allocVec(oStack[:], headVDim)
+			}
+			for kg := start; kg < end; kg++ {
+				b := kg / numKHeads
+				hk := kg % numKHeads
+				prepQK(b, hk, qVec, kVec)
+				for r := range headRepeat {
+					var h int
+					if data.tiledKVHeads {
+						h = r*numKHeads + hk
+					} else {
+						h = hk*headRepeat + r
+					}
+					runHead(b, h, qVec, kVec, vTmp, oTmp)
+				}
+			}
+		}
+		if backend.Scheduler != nil && backend.Scheduler.IsEnabled() && totalKGroups > 1 && totalHeads*headStateSize >= 8192 {
+			backend.Scheduler.ParallelizeChunks(totalKGroups, 1, work)
+		} else {
+			work(0, totalKGroups)
+		}
+		return
+	}
+
+	work := func(start, end int) {
+		var qStack, kStack [256]float32
+		var vStack, oStack [256]float32
+		qVec := allocVec(qStack[:], headKDim)
+		kVec := allocVec(kStack[:], headKDim)
+		var vTmp, oTmp []float32
+		if !vIsF32 {
+			vTmp = allocVec(vStack[:], headVDim)
+		}
+		if !outIsF32 {
+			oTmp = allocVec(oStack[:], headVDim)
+		}
+		prevB, prevHK := -1, -1
+		for idx := start; idx < end; idx++ {
+			b := idx / numVHeads
+			h := idx % numVHeads
+			var hk int
+			if data.tiledKVHeads {
+				hk = h % numKHeads
+			} else {
+				hk = h / headRepeat
+			}
+			if b != prevB || hk != prevHK {
+				prepQK(b, hk, qVec, kVec)
+				prevB, prevHK = b, hk
+			}
+			runHead(b, h, qVec, kVec, vTmp, oTmp)
+		}
+	}
+	if backend.Scheduler != nil && backend.Scheduler.IsEnabled() && totalHeads > 1 && totalHeads*headStateSize >= 8192 {
+		backend.Scheduler.ParallelizeChunks(totalHeads, 1, work)
+	} else {
+		work(0, totalHeads)
+	}
 }
 
 func execFusedLinearAttentionF32(
