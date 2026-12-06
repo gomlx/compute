@@ -258,3 +258,27 @@ Target workload: `KnightsAnalytics/qwen3-4B-int4` (ONNX `MatMulNBits` → `Quant
   - Decode: `24.20 tok/s` → **`24.37 tok/s`** (**`+62.1%` faster than ORT `15.03 tok/s`**)
   - Decode CPU: `167.9 ms/tok` → **`166.6 ms/tok`** (`avg_cores = 4.06`, **`13.4×` less CPU than ORT**)
   - MaxRSS: `6.4 GiB` → **`5.8 GiB`**.
+
+### Full 11-Example Validation (`-n=11 -prompt_tokens=1024 -gen_tokens=512`, 10 Warm Examples)
+
+Exact workload comparison against `ort-cpu-qwen3-4b-int4.json` (`1,511` prompt tokens, `3,984` generated tokens, `KnightsAnalytics/qwen3-4B-int4` on AMD Ryzen 9 9950X3D):
+
+| Metric | ONNX Runtime CPU 1.31.1 | GoMLX `"go"` (Before) | GoMLX `"go"` (After Opt 1–4) | Speedup vs ORT CPU |
+| :--- | ---: | ---: | ---: | ---: |
+| **Prefill (`1,511` tok)** | `5.5s` (`276.69 tok/s`) | ~`28.5 tok/s` | **`2.7s` (`565.36 tok/s`)** | **`2.04×`** |
+| **Decode (`3,974` tok)** | `4m43s` (`14.00 tok/s`) | `1.62 tok/s` | **`2m48s` (`23.62 tok/s`)** | **`1.69×` (`+68.7%`)** |
+| **Total Wall Time** | `4m49s` (`289.3s`) | ~`40m+` | **`2m50s` (`170.7s`)** | **`1.69×`** |
+| **Decode CPUTime/tok** | `2,240 ms/tok` | `7,400 ms/tok` | **`174.7 ms/tok`** (`4.12` cores) | **`12.8×` less CPU** |
+| **Teacher-Forced Parity** | reference | `100%` (short) | **`4,258 / 4,291 (99.23%)`** | — |
+
+Final full-run CPU profile breakdown (`794.09s` total samples):
+- `quantizedPanelKernel1x16Uint4F16SymContigAVX512VNNIAsm`: **`84.16%`** (`668.31s`)
+- `xsync.CPUPause`: `4.43%` (`35.16s`)
+- `quantizedPanelKernel6x32Uint4F16SymAVX512VNNIAsm`: `3.51%` (`27.91s`)
+- `sdpaMultiHeadHalf` (total across `143,424` calls): `2.90%` (`23.06s`)
+- All other transformer ops combined (`RMSNorm`, `RoPE`, `KV update`, `Add`, `Mul`, `ArgMax`, `Gather`, etc.): `< 4.5%`.
+
+### Attempted & Discarded: L1d-Chunked Portable-SIMD Half Decode SDPA (`trySDPADecodeHalfL1Chunked`)
+
+- Tested replacing `sdpaMultiHeadHalf` on single-token unmasked decode when `numKVHeads >= DRAMWorkers` with a `DRAMWorkers`-capped, `tileLen=64` L1d-chunked online-softmax loop calling portable-SIMD `sdpaDecodeSplitBlockSIMD`.
+- Although it cut `float16ToFloat32AVX512Asm` from `2.31% → 0.96%` and `xsync.CPUPause` from `4.43% → 3.79%`, full `-n=11` decode slowed from **`23.62 → 22.97 tok/s`** (`2m48s → 2m53s`, `CPUTime/tok 174.7 → 177.2ms`) because on `kvLen = 500..1536` the KV cache is L3-resident on Ryzen 9 9950X3D (128 MiB L3), so `sdpaMultiHeadHalf`'s 8-head parallel hand-tuned AVX-512 assembly (`sdpaAVX512BlockFloat32`) outperformed 4-worker portable SIMD + online-softmax tile merges. Reverted to keep the faster path.
