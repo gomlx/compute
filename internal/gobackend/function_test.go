@@ -1972,3 +1972,68 @@ func TestParallelPlanLeafPreResolution(t *testing.T) {
 		}
 	})
 }
+
+// TestFunctionRecompileAfterOptimize verifies that non-main functions containing dead nodes
+// and BroadcastInDim patterns rewritten by Builder.Optimize() (which triggers DAGSort and
+// renumbers Node.Index) are recompiled with fresh indices in Builder.Compile().
+func TestFunctionRecompileAfterOptimize(t *testing.T) {
+	builder := backend.Builder("test_recompile_after_optimize")
+
+	subFn, err := builder.NewFunction("sub_opt")
+	if err != nil {
+		t.Fatalf("NewFunction: %+v", err)
+	}
+	px, err := subFn.Parameter("x", shapes.Make(dtypes.Float32, 3, 2), nil)
+	if err != nil {
+		t.Fatalf("Parameter: %+v", err)
+	}
+	c3, err := subFn.Constant([]float32{3.0})
+	if err != nil {
+		t.Fatalf("Constant: %+v", err)
+	}
+	// Dead node using c3 before the live BroadcastInDim + Mul pair rewritten by implicitbroadcast pass.
+	if _, err := subFn.Mul(px, c3); err != nil {
+		t.Fatalf("dead Mul: %+v", err)
+	}
+	b3, err := subFn.BroadcastInDim(c3, shapes.Make(dtypes.Float32, 3, 2), nil)
+	if err != nil {
+		t.Fatalf("BroadcastInDim: %+v", err)
+	}
+	liveMul, err := subFn.Mul(px, b3)
+	if err != nil {
+		t.Fatalf("live Mul: %+v", err)
+	}
+	if err := subFn.Return([]compute.Value{liveMul}, nil); err != nil {
+		t.Fatalf("subFn.Return: %+v", err)
+	}
+
+	mainFn := builder.Main()
+	in, err := mainFn.Parameter("in", shapes.Make(dtypes.Float32, 3, 2), nil)
+	if err != nil {
+		t.Fatalf("main Parameter: %+v", err)
+	}
+	outs, err := mainFn.Call(subFn, in)
+	if err != nil {
+		t.Fatalf("Call: %+v", err)
+	}
+	if err := mainFn.Return(outs, nil); err != nil {
+		t.Fatalf("main Return: %+v", err)
+	}
+
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	defer exec.Finalize()
+
+	inBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 3, 2), []float32{1, 2, 3, 4, 5, 6})
+	results, err := exec.Execute([]compute.Buffer{inBuf}, nil, 0)
+	if err != nil {
+		t.Fatalf("Execute: %+v", err)
+	}
+	got := results[0].(*gobackend.Buffer).Flat.([]float32)
+	want := []float32{3, 6, 9, 12, 15, 18}
+	if ok, diff := testutil.IsEqual(want, got); !ok {
+		t.Fatalf("mismatch:\n%s", diff)
+	}
+}

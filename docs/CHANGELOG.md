@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 2026-12-06:
+  - `internal/gobackend`:
+    - Fixed stale `FunctionExecutable` node indices on non-main functions and closures after `Builder.Optimize()` (`builder.go`): recompile returned non-main functions and closures after optimization/DAG sorting so `Schedule`, `NumUses`, and `Dependents` stay consistent with post-optimization `Node.Index` values. Added regression test `TestFunctionRecompileAfterOptimize`.
+
 - 2026-12-05:
   - Added a one-time cached DRAM bandwidth saturation probe and per-op worker cap for memory-bandwidth-bound `"go"` backend decode ops (`support/envutil/envutil.go`, `gobackend/gobackend.go`, `internal/gobackend/{gobackend,executable,hw_probe,hw_probe_linux,hw_probe_darwin,hw_probe_other,hw_probe_test}.go`, `internal/gobackend/scheduler/scheduler.go`, `internal/gobackend/fusedops/{quantizeddense_multi,linear_attention,sdpa_decode_split}.go`, `internal/gobackend/fusedops/{avx512,avx2,neon}/quantizeddense.go`):
     - **Cached hardware DRAM probe (`hw_probe*.go`)**: detects CPU model and total unique last-level cache size (Linux `/sys/devices/system/cpu/cpu*/cache`, macOS `sysctl` L3/L2 across perflevels), allocates a temporary 2 MiB-aligned `mmap` buffer of `clamp(4 × totalLLC, 256 MiB, 512 MiB)` (immediately `munmap`ped after probing), runs barrier-synchronized single-pass streaming reads with rotated chunk indices across candidate worker counts, and selects the smallest `w >= min(4, maxWorkers)` reaching `>= 95%` of peak DRAM bandwidth.
