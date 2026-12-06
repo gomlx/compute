@@ -968,37 +968,11 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 }
 
 func convertFloat32SliceToFloat16(backend *gobackend.Backend, src []float32, dst []float16.Float16) {
-	n := len(src)
-	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-		backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-			s := src[start:end]
-			d := dst[start:end]
-			for i, v := range s {
-				d[i] = float16.FromFloat32(v)
-			}
-		})
-		return
-	}
-	for i, v := range src {
-		dst[i] = float16.FromFloat32(v)
-	}
+	gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().Float32ToFloat16)
 }
 
 func convertFloat32SliceToBFloat16(backend *gobackend.Backend, src []float32, dst []bfloat16.BFloat16) {
-	n := len(src)
-	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-		backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-			s := src[start:end]
-			d := dst[start:end]
-			for i, v := range s {
-				d[i] = bfloat16.FromFloat32(v)
-			}
-		})
-		return
-	}
-	for i, v := range src {
-		dst[i] = bfloat16.FromFloat32(v)
-	}
+	gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().Float32ToBFloat16)
 }
 
 func applyActivationConfigFloat32(backend *gobackend.Backend, cfg compute.ActivationConfig, data []float32) {
@@ -1177,19 +1151,7 @@ func bufferToFloat32Slice(backend *gobackend.Backend, buf *gobackend.Buffer) ([]
 		}
 		src := buf.Flat.([]float16.Float16)[:n]
 		dst := tmp.Flat.([]float32)[:n]
-		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-			backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-				s := src[start:end]
-				d := dst[start:end]
-				for i, v := range s {
-					d[i] = v.Float32()
-				}
-			})
-		} else {
-			for i, v := range src {
-				dst[i] = v.Float32()
-			}
-		}
+		gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().Float16ToFloat32)
 		return dst, func() { backend.PutBuffer(tmp) }, nil
 	case dtypes.BFloat16:
 		n := buf.RawShape.Size()
@@ -1199,19 +1161,7 @@ func bufferToFloat32Slice(backend *gobackend.Backend, buf *gobackend.Buffer) ([]
 		}
 		src := buf.Flat.([]bfloat16.BFloat16)[:n]
 		dst := tmp.Flat.([]float32)[:n]
-		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-			backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-				s := src[start:end]
-				d := dst[start:end]
-				for i, v := range s {
-					d[i] = v.Float32()
-				}
-			})
-		} else {
-			for i, v := range src {
-				dst[i] = v.Float32()
-			}
-		}
+		gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().BFloat16ToFloat32)
 		return dst, func() { backend.PutBuffer(tmp) }, nil
 	default:
 		return nil, nil, errors.Errorf("expected float buffer (Float32/Float16/BFloat16), got %s", buf.RawShape.DType)

@@ -2401,3 +2401,143 @@ func TestQuantLinearCompactPanelFormats(t *testing.T) {
 		}
 	})
 }
+
+// TestQuantLinearSiblingFusion verifies compile-time sibling fusion for QuantLinear
+// (e.g., Q+K+V sharing x and a scalar zero-point) in both M=1 (unified parallel wave +
+// in-wave F16 output conversion) and M=10 (prefill) paths, for both cached and uncached weights.
+func TestQuantLinearSiblingFusion(t *testing.T) {
+	for _, cacheMode := range []string{"quantized_cache=always", "quantized_cache=never"} {
+		t.Run(cacheMode, func(t *testing.T) {
+			b, err := gobackend.New(cacheMode)
+			if err != nil {
+				t.Fatalf("gobackend.New(%q): %v", cacheMode, err)
+			}
+			defer b.Finalize()
+
+			const (
+				K      = 128
+				kBlock = 32
+				numBlk = K / kBlock
+			)
+			ns := []int{64, 32, 48}
+
+			for _, M := range []int{1, 10} {
+				t.Run(fmt.Sprintf("M%d", M), func(t *testing.T) {
+					builder := b.Builder(fmt.Sprintf("qlin_multi_%s_M%d", cacheMode, M))
+					fn := builder.Main()
+					xParam, err := fn.Parameter("x", shapes.Make(dtypes.Float16, M, K), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					zpBuf, _ := b.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+					zpConst, _ := fn.ConstantFromBuffer(zpBuf, true)
+
+					wRefs := make([][]float32, len(ns))
+					outsVal := make([]compute.Value, len(ns))
+					for s, N := range ns {
+						packed := make([]uint8, N*K/2)
+						scales := make([]float16.Float16, N*numBlk)
+						for i := range scales {
+							scales[i] = float16.FromFloat32(0.02 + float32((i+s*5)%11)*0.004)
+						}
+						wRef := make([]float32, N*K)
+						for n := range N {
+							for k := range K {
+								idx := n*K + k
+								q := (idx*7 + s*3 + 1) % 16
+								if idx&1 == 0 {
+									packed[idx>>1] |= uint8(q)
+								} else {
+									packed[idx>>1] |= uint8(q) << 4
+								}
+								wRef[idx] = (float32(q) - 8.0) * scales[n*numBlk+k/kBlock].Float32()
+							}
+						}
+						wRefs[s] = wRef
+
+						wBuf, _ := b.BufferFromFlatData(0, packed, shapes.Make(dtypes.Uint4, N, K))
+						scBuf, _ := b.BufferFromFlatData(0, scales, shapes.Make(dtypes.Float16, N, numBlk))
+						wConst, _ := fn.ConstantFromBuffer(wBuf, true)
+						scConst, _ := fn.ConstantFromBuffer(scBuf, true)
+
+						y, yErr := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+							WeightQuantization: &compute.Quantization{
+								Scheme:    compute.QuantLinear,
+								Scale:     scConst,
+								ZeroPoint: zpConst,
+								BlockAxis: 1,
+								BlockSize: kBlock,
+							},
+							WeightLayout:    compute.DenseLayoutOutputsInput,
+							QuantizedMatmul: true,
+						})
+						if yErr != nil {
+							t.Fatal(yErr)
+						}
+						outsVal[s] = y
+					}
+					if err := fn.Return(outsVal, nil); err != nil {
+						t.Fatal(err)
+					}
+					exec, err := builder.Compile()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer exec.Finalize()
+
+					// Verify that the 3 siblings were fused into a single multi-output node.
+					for s, y := range outsVal {
+						n := y.(*gobackend.Node)
+						if !n.IsNodeSelectOutput || n.SelectOutputIdx != s {
+							t.Fatalf("sibling %d was not fused into multi-output node (IsNodeSelectOutput=%v, idx=%d)", s, n.IsNodeSelectOutput, n.SelectOutputIdx)
+						}
+					}
+
+					xF16 := make([]float16.Float16, M*K)
+					xF32 := make([]float32, M*K)
+					for i := range xF16 {
+						v := float32(((i*13+5)%29)-14) * 0.05
+						xF16[i] = float16.FromFloat32(v)
+						xF32[i] = xF16[i].Float32()
+					}
+					xBuf, _ := b.BufferFromFlatData(0, xF16, shapes.Make(dtypes.Float16, M, K))
+					defer xBuf.Finalize()
+
+					// Execute twice to exercise both first-run cache build and cached steady-state.
+					for run := range 2 {
+						gotBufs, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+						if err != nil {
+							t.Fatalf("run %d: Execute: %v", run, err)
+						}
+						for s, N := range ns {
+							gotF16 := make([]float16.Float16, M*N)
+							if err := gotBufs[s].ToFlatData(gotF16); err != nil {
+								t.Fatal(err)
+							}
+							gotBufs[s].Finalize()
+							var maxAbs, maxErr float64
+							for m := range M {
+								for n := range N {
+									var sum float64
+									for k := range K {
+										sum += float64(xF32[m*K+k]) * float64(wRefs[s][n*K+k])
+									}
+									if a := math.Abs(sum); a > maxAbs {
+										maxAbs = a
+									}
+									if e := math.Abs(sum - float64(gotF16[m*N+n].Float32())); e > maxErr {
+										maxErr = e
+									}
+								}
+							}
+							tol := 0.03*maxAbs + 0.05
+							if maxErr > tol {
+								t.Fatalf("run %d sibling %d: maxErr=%g > tol=%g (maxAbs=%g)", run, s, maxErr, tol, maxAbs)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}

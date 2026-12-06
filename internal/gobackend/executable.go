@@ -465,20 +465,22 @@ func (fe *FunctionExecutable) fuseSiblingFusedDenseNodes() bool {
 }
 
 // FusedQuantizedDenseMultiSibling is implemented by nodeFusedQuantizedDense so
-// compile-time graph optimization can merge sibling GGML FusedQuantizedDense projections
-// sharing the same activation input x (e.g., gate+up, q+k+v, or qkv+z+a+b) into a single
-// multi-output OpTypeFusedQuantizedDense node.
+// compile-time graph optimization can merge sibling FusedQuantizedDense projections
+// (GGML or QuantLinear) sharing the same activation input x (e.g., gate+up, q+k+v,
+// or qkv+z+a+b) into a single multi-output OpTypeFusedQuantizedDense node.
 type FusedQuantizedDenseMultiSibling interface {
 	MultiQuantizedDenseShareKey() (key string, ok bool)
 }
 
 // BuildFusedMultiQuantizedDenseDataFn constructs the multi-output Node.Data for a fused
-// group of sibling FusedQuantizedDense nodes sharing node.Inputs[0] (x). Registered by fusedops.
-var BuildFusedMultiQuantizedDenseDataFn func(siblings []*Node, weightInputSlots, biasInputSlots []int) any
+// group of sibling FusedQuantizedDense nodes sharing node.Inputs[0] (x). For each sibling i,
+// sib.Inputs[origSlot] (for origSlot >= 1) is placed at leaderNode.Inputs[sibInputBases[i]+origSlot-1].
+// Registered by fusedops.
+var BuildFusedMultiQuantizedDenseDataFn func(siblings []*Node, sibInputBases []int) any
 
 // fuseSiblingFusedQuantizedDenseNodes merges groups of >= 2 live single-output
 // FusedQuantizedDense nodes sharing the same non-constant activation input xNode and
-// compatible GGML activation quantization key into a single multi-output node.
+// compatible activation quantization key into a single multi-output node.
 func (fe *FunctionExecutable) fuseSiblingFusedQuantizedDenseNodes() bool {
 	if BuildFusedMultiQuantizedDenseDataFn == nil {
 		return false
@@ -563,24 +565,21 @@ func (fe *FunctionExecutable) fuseSiblingFusedQuantizedDenseNodes() bool {
 				continue
 			}
 
-			leaderInputs := make([]*Node, 0, 1+2*len(group))
+			totalNonX := 0
+			for _, sib := range group {
+				totalNonX += len(sib.Inputs) - 1
+			}
+			leaderInputs := make([]*Node, 0, 1+totalNonX)
 			leaderInputs = append(leaderInputs, srcNode)
-			weightSlots := make([]int, len(group))
-			biasSlots := make([]int, len(group))
+			sibInputBases := make([]int, len(group))
 			multiShapes := make([]shapes.Shape, len(group))
 			for i, sib := range group {
-				weightSlots[i] = len(leaderInputs)
-				leaderInputs = append(leaderInputs, sib.Inputs[1])
-				if len(sib.Inputs) > 2 {
-					biasSlots[i] = len(leaderInputs)
-					leaderInputs = append(leaderInputs, sib.Inputs[2])
-				} else {
-					biasSlots[i] = -1
-				}
+				sibInputBases[i] = len(leaderInputs)
+				leaderInputs = append(leaderInputs, sib.Inputs[1:]...)
 				multiShapes[i] = sib.Shape
 			}
 
-			multiData := BuildFusedMultiQuantizedDenseDataFn(group, weightSlots, biasSlots)
+			multiData := BuildFusedMultiQuantizedDenseDataFn(group, sibInputBases)
 			if multiData == nil {
 				continue
 			}

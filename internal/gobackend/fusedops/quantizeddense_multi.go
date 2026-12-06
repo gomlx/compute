@@ -22,19 +22,16 @@ func init() {
 
 var _ gobackend.FusedQuantizedDenseMultiSibling = (*nodeFusedQuantizedDense)(nil)
 
-// MultiQuantizedDenseShareKey returns a grouping key for sibling GGML FusedQuantizedDense
-// projections sharing the same float activation input x and identical activation quantization
-// parameters (K, subBlockSize, q8KSuperBlocks, float compute dtype).
+// MultiQuantizedDenseShareKey returns a grouping key for sibling GGML or QuantLinear
+// FusedQuantizedDense projections sharing the same float activation input x and identical
+// activation quantization parameters (scheme, float compute dtype, K, subBlockSize/kBlock).
 func (d *nodeFusedQuantizedDense) MultiQuantizedDenseShareKey() (string, bool) {
 	if d == nil ||
-		d.weightScheme != compute.QuantGGML ||
 		!d.quantizedMatmul ||
 		d.hasXQuant ||
 		d.hasOutputQuant ||
 		d.info.K <= 0 ||
 		d.info.N <= 0 ||
-		d.wScaleIdx >= 0 ||
-		d.wZPIdx >= 0 ||
 		d.xScaleIdx >= 0 ||
 		d.xZPIdx >= 0 ||
 		d.outScaleIdx >= 0 ||
@@ -46,12 +43,26 @@ func (d *nodeFusedQuantizedDense) MultiQuantizedDenseShareKey() (string, bool) {
 	default:
 		return "", false
 	}
-	subBlockSize, _, _, _, ok := ggmlPanelSpec(d.weightGGMLType, d.info.K)
-	if !ok || d.info.K%subBlockSize != 0 {
+	switch d.weightScheme {
+	case compute.QuantGGML:
+		if d.wScaleIdx >= 0 || d.wZPIdx >= 0 {
+			return "", false
+		}
+		subBlockSize, _, _, _, ok := ggmlPanelSpec(d.weightGGMLType, d.info.K)
+		if !ok || d.info.K%subBlockSize != 0 {
+			return "", false
+		}
+		q8K := d.weightGGMLType.ValuesPerBlock() == 256
+		return fmt.Sprintf("GGML:%d:K=%d:sub=%d:q8k=%t", d.info.FloatComputeDType, d.info.K, subBlockSize, q8K), true
+	case compute.QuantLinear:
+		kBlock, _, _, ok := linearPanelSpec(d)
+		if !ok {
+			return "", false
+		}
+		return fmt.Sprintf("Linear:%d:K=%d:kBlock=%d", d.info.FloatComputeDType, d.info.K, kBlock), true
+	default:
 		return "", false
 	}
-	q8K := d.weightGGMLType.ValuesPerBlock() == 256
-	return fmt.Sprintf("GGML:%d:K=%d:sub=%d:q8k=%t", d.info.FloatComputeDType, d.info.K, subBlockSize, q8K), true
 }
 
 type multiQDSlotTarget struct {
@@ -71,14 +82,21 @@ type multiQDSibling struct {
 	numGroups    int // ceil(numStrips / 2): 32-column strip groups for AVX-512 alignment
 	weightSlot   int
 	biasSlot     int
+	wScaleSlot   int
+	wZPSlot      int
 	activation   compute.ActivationConfig
 }
 
 // nodeFusedMultiQuantizedDense stores metadata for a compile-time fused group of sibling
-// GGML FusedQuantizedDense projections sharing the same activation input x (node.Inputs[0]).
+// GGML or QuantLinear FusedQuantizedDense projections sharing the same activation input x
+// (node.Inputs[0]).
 type nodeFusedMultiQuantizedDense struct {
+	scheme         compute.QuantizationScheme
 	K              int
+	kPadded        int
 	subBlockSize   int
+	numSubBlocks   int
+	quadsPerSubBlk int
 	q8KSuperBlocks bool
 	floatDType     dtypes.DType
 	siblings       []multiQDSibling
@@ -90,36 +108,85 @@ var (
 	_ gobackend.RecomputableNodeData             = (*nodeFusedMultiQuantizedDense)(nil)
 )
 
-func buildFusedMultiQuantizedDenseData(siblings []*gobackend.Node, weightInputSlots, biasInputSlots []int) any {
-	if len(siblings) < 2 || len(weightInputSlots) != len(siblings) || len(biasInputSlots) != len(siblings) {
+func buildFusedMultiQuantizedDenseData(siblings []*gobackend.Node, sibInputBases []int) any {
+	if len(siblings) < 2 || len(sibInputBases) != len(siblings) {
 		return nil
 	}
 	first, ok := siblings[0].Data.(*nodeFusedQuantizedDense)
 	if !ok || first == nil {
 		return nil
 	}
-	subBlockSize, _, _, _, ok := ggmlPanelSpec(first.weightGGMLType, first.info.K)
-	if !ok || first.info.K%subBlockSize != 0 {
+	var subBlockSize, numSubBlocks, quadsPerSubBlk, kPadded int
+	var q8KSuperBlocks bool
+	switch first.weightScheme {
+	case compute.QuantGGML:
+		var specOK bool
+		subBlockSize, _, _, _, specOK = ggmlPanelSpec(first.weightGGMLType, first.info.K)
+		if !specOK || first.info.K%subBlockSize != 0 {
+			return nil
+		}
+		numSubBlocks = first.info.K / subBlockSize
+		quadsPerSubBlk = subBlockSize / 4
+		kPadded = first.info.K
+		q8KSuperBlocks = first.weightGGMLType.ValuesPerBlock() == 256
+	case compute.QuantLinear:
+		var specOK bool
+		subBlockSize, _, _, specOK = linearPanelSpec(first)
+		if !specOK {
+			return nil
+		}
+		numSubBlocks = (first.info.K + subBlockSize - 1) / subBlockSize
+		bPad := (subBlockSize + 3) &^ 3
+		quadsPerSubBlk = bPad / 4
+		kPadded = numSubBlocks * bPad
+	default:
 		return nil
 	}
-	numSubBlocks := first.info.K / subBlockSize
-	quadsPerSubBlk := subBlockSize / 4
+
 	md := &nodeFusedMultiQuantizedDense{
+		scheme:         first.weightScheme,
 		K:              first.info.K,
+		kPadded:        kPadded,
 		subBlockSize:   subBlockSize,
-		q8KSuperBlocks: first.weightGGMLType.ValuesPerBlock() == 256,
+		numSubBlocks:   numSubBlocks,
+		quadsPerSubBlk: quadsPerSubBlk,
+		q8KSuperBlocks: q8KSuperBlocks,
 		floatDType:     first.info.FloatComputeDType,
 		siblings:       make([]multiQDSibling, len(siblings)),
-		slotToTarget:   make(map[int]multiQDSlotTarget, 2*len(siblings)),
+		slotToTarget:   make(map[int]multiQDSlotTarget, 4*len(siblings)),
 	}
 	for i, sibNode := range siblings {
 		sibData, ok := sibNode.Data.(*nodeFusedQuantizedDense)
-		if !ok || sibData == nil {
+		if !ok || sibData == nil || sibData.weightScheme != md.scheme || sibData.info.K != md.K {
 			return nil
 		}
-		sb, panelFmt, symOff, wideUnsigned, ok := ggmlPanelSpec(sibData.weightGGMLType, sibData.info.K)
-		if !ok || sb != subBlockSize || sibData.info.K != md.K {
-			return nil
+		var panelFmt gobackend.QuantizedPanelFormat
+		var symOff float32
+		var wideUnsigned bool
+		switch md.scheme {
+		case compute.QuantGGML:
+			var sb int
+			var specOK bool
+			sb, panelFmt, symOff, wideUnsigned, specOK = ggmlPanelSpec(sibData.weightGGMLType, sibData.info.K)
+			if !specOK || sb != subBlockSize {
+				return nil
+			}
+		case compute.QuantLinear:
+			var kb int
+			var specOK bool
+			kb, panelFmt, symOff, specOK = linearPanelSpec(sibData)
+			if !specOK || kb != subBlockSize {
+				return nil
+			}
+			wideUnsigned = sibData.weightDType == dtypes.Int8 || sibData.weightDType == dtypes.Uint8
+		}
+
+		base := sibInputBases[i]
+		slotOf := func(origSlot int) int {
+			if origSlot < 1 {
+				return -1
+			}
+			return base + origSlot - 1
 		}
 		numStrips := (sibData.info.N + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 		stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, quadsPerSubBlk)
@@ -133,13 +200,14 @@ func buildFusedMultiQuantizedDenseData(siblings []*gobackend.Node, weightInputSl
 			stripBytes:   stripBytes,
 			numStrips:    numStrips,
 			numGroups:    (numStrips + 1) / 2,
-			weightSlot:   weightInputSlots[i],
-			biasSlot:     biasInputSlots[i],
+			weightSlot:   slotOf(1),
+			biasSlot:     slotOf(sibData.biasIdx),
+			wScaleSlot:   slotOf(sibData.wScaleIdx),
+			wZPSlot:      slotOf(sibData.wZPIdx),
 			activation:   sibData.activation,
 		}
-		md.slotToTarget[weightInputSlots[i]] = multiQDSlotTarget{sibIdx: i, origSlot: 1}
-		if biasInputSlots[i] >= 0 && sibData.biasIdx >= 0 {
-			md.slotToTarget[biasInputSlots[i]] = multiQDSlotTarget{sibIdx: i, origSlot: sibData.biasIdx}
+		for origSlot := 1; origSlot < len(sibNode.Inputs); origSlot++ {
+			md.slotToTarget[base+origSlot-1] = multiQDSlotTarget{sibIdx: i, origSlot: origSlot}
 		}
 	}
 	return md
@@ -254,11 +322,12 @@ func execFusedMultiQuantizedDense(
 	K := data.K
 	M := xShape.Size() / K
 	subBlockSize := data.subBlockSize
-	numSubBlocks := K / subBlockSize
-	quadsPerSubBlk := subBlockSize / 4
+	kPadded := data.kPadded
+	numSubBlocks := data.numSubBlocks
+	quadsPerSubBlk := data.quadsPerSubBlk
 
 	// Quantize shared activation input x ONCE into canonical (qx, dxPairs).
-	qxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Int8, M, K))
+	qxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Int8, M, kPadded))
 	if err != nil {
 		releaseOutputs(numSibs)
 		return nil, err
@@ -279,7 +348,11 @@ func execFusedMultiQuantizedDense(
 		releaseOutputs(numSibs)
 		return nil, err
 	}
-	quantizeGGMLPanelActivations(backend, xF32, qx, dxPairs, M, K, subBlockSize, data.q8KSuperBlocks)
+	if data.scheme == compute.QuantGGML {
+		quantizeGGMLPanelActivations(backend, xF32, qx, dxPairs, M, K, subBlockSize, data.q8KSuperBlocks)
+	} else {
+		quantizeSymmetricInt8PanelRows(backend, xF32, qx, dxPairs, M, K, subBlockSize, kPadded, numSubBlocks)
+	}
 	releaseX()
 
 	// Prepare per-sibling Float32 outputs, biases, activations, and cached panels.
@@ -368,16 +441,52 @@ func execFusedMultiQuantizedDense(
 
 		if wCD := sib.origData.wConstantData; wCD != nil {
 			wBuf := inputs[sib.weightSlot]
-			cachedPanels[i] = gobackend.GetOrSetCachedForm(wCD, func() []uint8 {
-				weights := wBuf.Flat.([]uint8)
-				bytesPerRowW := wBuf.RawShape.Dimensions[1]
-				p := backend.AllocConstantBytes(wCD, sib.numStrips*sib.stripBytes)
-				unpackGGMLWeightStrips(
-					backend, weights, bytesPerRowW, sib.wType, sib.panelFmt,
-					0, sib.N, sib.stripBytes, p,
-				)
-				return p
-			})
+			if data.scheme == compute.QuantGGML {
+				cachedPanels[i] = gobackend.GetOrSetCachedForm(wCD, func() []uint8 {
+					weights := wBuf.Flat.([]uint8)
+					bytesPerRowW := wBuf.RawShape.Dimensions[1]
+					p := backend.AllocConstantBytes(wCD, sib.numStrips*sib.stripBytes)
+					unpackGGMLWeightStrips(
+						backend, weights, bytesPerRowW, sib.wType, sib.panelFmt,
+						0, sib.N, sib.stripBytes, p,
+					)
+					return p
+				})
+			} else {
+				var buildErr error
+				cachedPanels[i] = gobackend.GetOrSetCachedForm(wCD, func() []uint8 {
+					wScales, releaseWScale, sErr := bufferToFloat32Slice(backend, inputs[sib.wScaleSlot])
+					if sErr != nil {
+						buildErr = sErr
+						return nil
+					}
+					defer releaseWScale()
+					var wZPF32 []float32
+					if sib.wZPSlot >= 0 && inputs[sib.wZPSlot] != nil {
+						var releaseZP func()
+						wZPF32, releaseZP, buildErr = bufferToZeroPointFloat32Slice(backend, inputs[sib.wZPSlot])
+						if buildErr != nil {
+							return nil
+						}
+						defer releaseZP()
+					}
+					p := backend.AllocConstantBytes(wCD, sib.numStrips*sib.stripBytes)
+					isIO := sib.origData.weightLayout == compute.DenseLayoutInputOutputs
+					unpackQuantLinearStrips(
+						backend, wBuf, isIO, wScales, wZPF32,
+						sib.origData.info.WeightScaleLayout, sib.origData.info.WeightZeroPointLayout,
+						K, sib.N, 0, sib.N, subBlockSize, quadsPerSubBlk, numSubBlocks, sib.panelFmt, p,
+					)
+					return p
+				})
+				if buildErr != nil {
+					releaseOutputs(numSibs)
+					return nil, buildErr
+				}
+				if cachedPanels[i] != nil {
+					sib.origData.markBakedWeightSupportConstants()
+				}
+			}
 		} else {
 			allCached = false
 		}
@@ -385,6 +494,8 @@ func execFusedMultiQuantizedDense(
 	}
 
 	totalGroups := groupOffsets[numSibs]
+	halfConv := gobackend.ActiveHalfSliceConverters()
+	convertedInWave := false
 	if allCached && M <= 6 && totalGroups > 1 && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
 		// Single unified parallel wave across all siblings' 32-column strip groups (1 barrier total!).
 		// For M == 1 (purely DRAM-bound decode), cap workers to DRAMWorkers so extra cores do not
@@ -397,6 +508,14 @@ func execFusedMultiQuantizedDense(
 			}
 			maxWorkers = backend.DRAMWorkers(totalPanelBytes)
 		}
+		canConvertInWave := true
+		for i := range numSibs {
+			if actFns[i] == nil && data.siblings[i].activation.Type != compute.ActivationNone {
+				canConvertInWave = false
+				break
+			}
+		}
+		convertedInWave = canConvertInWave
 		backend.Scheduler.ParallelizeChunksUpTo(totalGroups, 1, maxWorkers, func(gStart, gEnd int) {
 			sibIdx := 0
 			for g := gStart; g < gEnd; {
@@ -427,7 +546,7 @@ func execFusedMultiQuantizedDense(
 					N:              sib.N,
 					NStart:         colStart,
 					ChunkCols:      cols,
-					KPadded:        K,
+					KPadded:        kPadded,
 					NumSubBlocks:   numSubBlocks,
 					QuadsPerSubBlk: quadsPerSubBlk,
 					Format:         sib.panelFmt,
@@ -436,6 +555,24 @@ func execFusedMultiQuantizedDense(
 					ActFn:          actFns[sibIdx],
 				}
 				dispatchQuantizedPanelGEMM(&cfg)
+				if canConvertInWave {
+					switch outputs[sibIdx].RawShape.DType {
+					case dtypes.Float16:
+						dst := outputs[sibIdx].Flat.([]float16.Float16)
+						src := outF32s[sibIdx]
+						for m := range M {
+							off := m*sib.N + colStart
+							halfConv.Float32ToFloat16(dst[off:off+cols], src[off:off+cols])
+						}
+					case dtypes.BFloat16:
+						dst := outputs[sibIdx].Flat.([]bfloat16.BFloat16)
+						src := outF32s[sibIdx]
+						for m := range M {
+							off := m*sib.N + colStart
+							halfConv.Float32ToBFloat16(dst[off:off+cols], src[off:off+cols])
+						}
+					}
+				}
 				g = gHi
 			}
 		})
@@ -460,7 +597,7 @@ func execFusedMultiQuantizedDense(
 					N:              sib.N,
 					NStart:         0,
 					ChunkCols:      sib.N,
-					KPadded:        K,
+					KPadded:        kPadded,
 					NumSubBlocks:   numSubBlocks,
 					QuadsPerSubBlk: quadsPerSubBlk,
 					Format:         sib.panelFmt,
@@ -481,39 +618,107 @@ func execFusedMultiQuantizedDense(
 				return nil, pErr
 			}
 			panel := panelBuf.Flat.([]uint8)
-			weights := wBuf.Flat.([]uint8)
-			bytesPerRowW := wBuf.RawShape.Dimensions[1]
-			for nStart := 0; nStart < sib.N; nStart += colChunk {
-				chunkCols := min(colChunk, sib.N-nStart)
-				numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
-				unpackGGMLWeightStrips(
-					backend, weights, bytesPerRowW, sib.wType, sib.panelFmt,
-					nStart, chunkCols, sib.stripBytes, panel[:numStrips*sib.stripBytes],
-				)
-				var chunkBias []float32
-				if biasF32s[i] != nil {
-					chunkBias = biasF32s[i][nStart : nStart+chunkCols]
+			if data.scheme == compute.QuantGGML {
+				weights := wBuf.Flat.([]uint8)
+				bytesPerRowW := wBuf.RawShape.Dimensions[1]
+				for nStart := 0; nStart < sib.N; nStart += colChunk {
+					chunkCols := min(colChunk, sib.N-nStart)
+					numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
+					unpackGGMLWeightStrips(
+						backend, weights, bytesPerRowW, sib.wType, sib.panelFmt,
+						nStart, chunkCols, sib.stripBytes, panel[:numStrips*sib.stripBytes],
+					)
+					var chunkBias []float32
+					if biasF32s[i] != nil {
+						chunkBias = biasF32s[i][nStart : nStart+chunkCols]
+					}
+					cfg := QuantizedPanelGEMMConfig{
+						Backend:        backend,
+						Qx:             qx,
+						DxPairs:        dxPairs,
+						Panel:          panel[:numStrips*sib.stripBytes],
+						Bias:           chunkBias,
+						Out:            outF32s[i],
+						M:              M,
+						N:              sib.N,
+						NStart:         nStart,
+						ChunkCols:      chunkCols,
+						KPadded:        kPadded,
+						NumSubBlocks:   numSubBlocks,
+						QuadsPerSubBlk: quadsPerSubBlk,
+						Format:         sib.panelFmt,
+						SymOffset:      sib.symOffset,
+						WideUnsigned:   sib.wideUnsigned,
+						ActFn:          actFns[i],
+					}
+					dispatchQuantizedPanelGEMM(&cfg)
 				}
-				cfg := QuantizedPanelGEMMConfig{
-					Backend:        backend,
-					Qx:             qx,
-					DxPairs:        dxPairs,
-					Panel:          panel[:numStrips*sib.stripBytes],
-					Bias:           chunkBias,
-					Out:            outF32s[i],
-					M:              M,
-					N:              sib.N,
-					NStart:         nStart,
-					ChunkCols:      chunkCols,
-					KPadded:        K,
-					NumSubBlocks:   numSubBlocks,
-					QuadsPerSubBlk: quadsPerSubBlk,
-					Format:         sib.panelFmt,
-					SymOffset:      sib.symOffset,
-					WideUnsigned:   sib.wideUnsigned,
-					ActFn:          actFns[i],
+			} else {
+				var wScaleBuf *gobackend.Buffer
+				if sib.wScaleSlot >= 0 {
+					wScaleBuf = inputs[sib.wScaleSlot]
 				}
-				dispatchQuantizedPanelGEMM(&cfg)
+				wScales, releaseWScale, sErr := resolveCachedFloat32Slice(backend, wScaleBuf, sib.origData.wScaleConstantData)
+				if sErr != nil {
+					backend.PutBuffer(panelBuf)
+					releaseOutputs(numSibs)
+					return nil, sErr
+				}
+				var wZPF32 []float32
+				var releaseZP func()
+				var wZPBuf *gobackend.Buffer
+				if sib.wZPSlot >= 0 {
+					wZPBuf = inputs[sib.wZPSlot]
+				}
+				if wZPBuf != nil || sib.origData.wZPConstantData != nil {
+					var zErr error
+					wZPF32, releaseZP, zErr = resolveCachedZeroPointFloat32Slice(backend, wZPBuf, sib.origData.wZPConstantData)
+					if zErr != nil {
+						releaseWScale()
+						backend.PutBuffer(panelBuf)
+						releaseOutputs(numSibs)
+						return nil, zErr
+					}
+				}
+				isIO := sib.origData.weightLayout == compute.DenseLayoutInputOutputs
+				for nStart := 0; nStart < sib.N; nStart += colChunk {
+					chunkCols := min(colChunk, sib.N-nStart)
+					numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
+					unpackQuantLinearStrips(
+						backend, wBuf, isIO, wScales, wZPF32,
+						sib.origData.info.WeightScaleLayout, sib.origData.info.WeightZeroPointLayout,
+						K, sib.N, nStart, chunkCols, subBlockSize, quadsPerSubBlk, numSubBlocks, sib.panelFmt,
+						panel[:numStrips*sib.stripBytes],
+					)
+					var chunkBias []float32
+					if biasF32s[i] != nil {
+						chunkBias = biasF32s[i][nStart : nStart+chunkCols]
+					}
+					cfg := QuantizedPanelGEMMConfig{
+						Backend:        backend,
+						Qx:             qx,
+						DxPairs:        dxPairs,
+						Panel:          panel[:numStrips*sib.stripBytes],
+						Bias:           chunkBias,
+						Out:            outF32s[i],
+						M:              M,
+						N:              sib.N,
+						NStart:         nStart,
+						ChunkCols:      chunkCols,
+						KPadded:        kPadded,
+						NumSubBlocks:   numSubBlocks,
+						QuadsPerSubBlk: quadsPerSubBlk,
+						Format:         sib.panelFmt,
+						SymOffset:      sib.symOffset,
+						WideUnsigned:   sib.wideUnsigned,
+						ActFn:          actFns[i],
+					}
+					dispatchQuantizedPanelGEMM(&cfg)
+				}
+				if releaseZP != nil {
+					releaseZP()
+				}
+				releaseWScale()
 			}
 			backend.PutBuffer(panelBuf)
 		}
@@ -524,6 +729,9 @@ func execFusedMultiQuantizedDense(
 		sib := &data.siblings[i]
 		if actFns[i] == nil && sib.activation.Type != compute.ActivationNone {
 			applyActivationConfigFloat32(backend, sib.activation, outF32s[i])
+		}
+		if convertedInWave {
+			continue
 		}
 		switch outputs[i].RawShape.DType {
 		case dtypes.Float32:

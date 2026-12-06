@@ -221,3 +221,14 @@ Target workload: `KnightsAnalytics/qwen3-4B-int4` (ONNX `MatMulNBits` → `Quant
   - Decode CPU: `7,400 ms/tok` → **`288.4 ms/tok`** (**`25.7×`** less CPU time)
   - MaxRSS: `11.0 GiB` → **`5.8 GiB`**
   - Parity: **`64/64 (100.00%)`** exact match.
+  - On `-n=4 -gen_tokens=64` (3 warm examples, `67` prompt / `192` gen): Prefill `324.6ms (206.44 tok/s)`, Decode `21.00 tok/s`, `CPUTime/tok = 290.3ms` (`avg_cores = 6.10`), MaxRSS `6.3 GiB`.
+
+### Optimization 2: `QuantLinear` Sibling Fusion (`quantizeddense_multi.go`) + Hardware SIMD Half Conversions (`ActiveHalfSliceConverters`)
+
+- Extended compile-time sibling fusion (`fuseSiblingFusedQuantizedDenseNodes` in `executable.go` and `quantizeddense_multi.go`) from GGML-only to `QuantLinear`, fusing `Q+K+V` (3→1) and `gate+up` (2→1) across all 36 layers (`253 → 145` matmul launches/token, single `ParallelizeChunksUpTo(DRAMWorkers)` wave per group, shared `qx`/`dxPairs` quantization, and baked weight/scale/zero-point constant caching).
+- Upgraded `bufferToFloat32Slice`, `convertFloat32SliceToFloat16`, `convertFloat32SliceToBFloat16` (`fusedops/quantizeddense.go`), and half-precision activation wrappers (`activations/avx512/avx512.go`, `activations/avx2/avx2.go`) from scalar Go conversion loops to `gobackend.ActiveHalfSliceConverters()` (`VCVTPH2PS` / `VCVTPS2PH` / AVX2 F16C / NEON), and fused L1d-hot in-wave `F32 → F16/BF16` output conversion inside `execFusedMultiQuantizedDense`.
+- **Note on interaction:** Sibling fusion alone (before SIMD F16 + in-wave conversion) dropped `CPUTime/tok` by `31.5%` (`290.3ms → 198.8ms`, `avg_cores 6.10 → 4.03`) while slightly slowing decode (`21.00 → 20.35 tok/s`) because scalar F16 conversion and `Sigmoid(gate)` serialized behind `up_proj`. Adding hardware SIMD F16 conversion and in-wave conversion immediately turned it into a decisive win across both decode and prefill.
+- **Result (`-n=4 -gen_tokens=64`, 3 warm examples):**
+  - Prefill: `324.6ms (206.44 tok/s)` → **`286.2ms (234.10 tok/s)`** (**`+13.4%`**, `+24.4%` faster than ORT `188.19 tok/s`)
+  - Decode: `21.00 tok/s` → **`22.03 tok/s`** (**`+4.9%`**, **`+46.6%` faster than ORT `15.03 tok/s`**)
+  - Decode CPU: `290.3 ms/tok` (`avg_cores = 6.10`) → **`184.3 ms/tok`** (`avg_cores = 4.06`, **`-36.5%` CPU time**, `12.2×` less CPU than ORT!)
