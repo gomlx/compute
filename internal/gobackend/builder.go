@@ -150,6 +150,24 @@ func (b *Builder) Compile() (compute.Executable, error) {
 		klog.Info("================================================================================================================")
 	}
 
+	// Recompile non-main functions and closures after optimization passes (which may transform
+	// and DAGSort nodes across all functions in b.Functions, invalidating pre-optimization indices).
+	for _, fn := range b.Functions {
+		if fn == b.MainFn || !fn.IsReturned {
+			continue
+		}
+		if fn.Compiled != nil {
+			fn.Compiled.Finalize()
+			fn.Compiled = nil
+		}
+		compiled, err := newFunctionExecutable(fn)
+		if err != nil {
+			b.releaseConstantArenaRefs()
+			return nil, errors.WithMessagef(err, "failed to compile function %q", fn.name)
+		}
+		fn.Compiled = compiled
+	}
+
 	// Update mainFn outputs (in case duplicates were handled) and compile
 	b.MainFn.Outputs = outputs
 	mainFnExec, err := newFunctionExecutable(b.MainFn)
