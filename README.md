@@ -1,5 +1,5 @@
 [![Documentation](https://img.shields.io/badge/docs-gomlx.github.io-blue.svg)](https://gomlx.github.io/)
-[![Sponsor GoMLX](https://img.shields.io/badge/Sponsor-GoMLX-white?logo=github&style=flat-square)](https://github.com/sponsors/gomlx)
+[![Sponsor GoMLX](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=github)](https://github.com/sponsors/gomlx)
 <br/>
 [![Linux/amd64 Tests](https://github.com/gomlx/compute/actions/workflows/linux_amd64_tests.yaml/badge.svg)](https://github.com/gomlx/compute/actions/workflows/linux_amd64_tests.yaml)
 [![Linux/arm64 Tests](https://github.com/gomlx/compute/actions/workflows/linux_arm64_tests.yaml/badge.svg)](https://github.com/gomlx/compute/actions/workflows/linux_arm64_tests.yaml)
