@@ -10,6 +10,7 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/activations"
 	"github.com/gomlx/compute/shapes"
@@ -194,15 +195,43 @@ func linearPanelKBlock(data *nodeFusedQuantizedDense) (int, bool) {
 		} else {
 			zpKBlock = wZPLayout.ColBlockSize
 		}
-		if zpKBlock <= 0 || zpKBlock < kBlock || zpKBlock%kBlock != 0 {
+		if zpKBlock <= 0 || (zpKBlock < data.info.K && (zpKBlock < kBlock || zpKBlock%kBlock != 0)) {
 			return 0, false
 		}
 	}
 	return kBlock, true
 }
 
+func linearPanelSpec(data *nodeFusedQuantizedDense) (kBlock int, panelFmt gobackend.QuantizedPanelFormat, symOff float32, ok bool) {
+	kBlock, ok = linearPanelKBlock(data)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	numSubBlocks := (data.info.K + kBlock - 1) / kBlock
+	bPad := (kBlock + 3) &^ 3
+	quads := bPad / 4
+	switch data.weightDType {
+	case dtypes.Uint4, dtypes.Int4, dtypes.Uint2, dtypes.Int2:
+		if quads >= 2 && quads%2 == 0 {
+			return kBlock, gobackend.QuantizedPanelUint4F16, 0, true
+		}
+		return kBlock, gobackend.QuantizedPanelUint8F16, 0, true
+	case dtypes.Uint8, dtypes.Int8:
+		if !data.hasWZP && numSubBlocks%2 == 0 {
+			var off float32
+			if data.weightDType == dtypes.Int8 {
+				off = -128
+			}
+			return kBlock, gobackend.QuantizedPanelUint8F16Sym, off, true
+		}
+		return kBlock, gobackend.QuantizedPanelUint8F16, 0, true
+	default:
+		return kBlock, gobackend.QuantizedPanelUint8F32, 0, true
+	}
+}
+
 func canCacheQuantLinearPanel(data *nodeFusedQuantizedDense) bool {
-	_, ok := linearPanelKBlock(data)
+	_, _, _, ok := linearPanelSpec(data)
 	return ok && data.info.K > 0 && data.info.N > 0
 }
 
@@ -255,7 +284,7 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 		return false, nil
 	}
 
-	kBlock, ok := linearPanelKBlock(data)
+	kBlock, panelFmt, symOff, ok := linearPanelSpec(data)
 	if !ok {
 		return false, nil
 	}
@@ -267,8 +296,7 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 	bPad := (kBlock + 3) &^ 3
 	quadsPerSubBlk := bPad / 4
 	kPadded := numSubBlocks * bPad
-	subBlkBytes := QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
-	stripBytes := numSubBlocks * subBlkBytes
+	stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, quadsPerSubBlk)
 
 	qx, dxPairs, releaseAct, err := data.actShareGroup.acquire(
 		backend, in.x, M, M*kPadded, M*numSubBlocks*2,
@@ -312,7 +340,7 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 			cached := backend.AllocConstantBytes(data.wConstantData, totalStrips*stripBytes)
 			unpackQuantLinearStrips(
 				backend, in.weight, isIO, wScales, wZPF32, wSLayout, wZPLayout,
-				K, N, 0, N, kBlock, quadsPerSubBlk, numSubBlocks, cached,
+				K, N, 0, N, kBlock, quadsPerSubBlk, numSubBlocks, panelFmt, cached,
 			)
 			return cached
 		})
@@ -341,6 +369,8 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 			KPadded:        kPadded,
 			NumSubBlocks:   numSubBlocks,
 			QuadsPerSubBlk: quadsPerSubBlk,
+			Format:         panelFmt,
+			SymOffset:      symOff,
 			WideUnsigned:   wideUnsigned,
 			ActFn:          inTileAct,
 		}
@@ -379,7 +409,7 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 		numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 		unpackQuantLinearStrips(
 			backend, in.weight, isIO, wScales, wZPF32, wSLayout, wZPLayout,
-			K, N, nStart, chunkCols, kBlock, quadsPerSubBlk, numSubBlocks,
+			K, N, nStart, chunkCols, kBlock, quadsPerSubBlk, numSubBlocks, panelFmt,
 			panel[:numStrips*stripBytes],
 		)
 
@@ -401,6 +431,8 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 			KPadded:        kPadded,
 			NumSubBlocks:   numSubBlocks,
 			QuadsPerSubBlk: quadsPerSubBlk,
+			Format:         panelFmt,
+			SymOffset:      symOff,
 			WideUnsigned:   wideUnsigned,
 			ActFn:          inTileAct,
 		}
@@ -501,18 +533,130 @@ func unpackQuantLinearStrips(
 		Index(row, col int) int
 	},
 	K, N, nStart, chunkCols, kBlock, quadsPerSubBlk, numSubBlocks int,
+	panelFmt gobackend.QuantizedPanelFormat,
 	panel []uint8,
 ) {
 	shiftC, _ := quantLinearShiftAndReader(wBuf)
 	shiftF32 := float32(shiftC)
 	bPad := quadsPerSubBlk * 4
-	subBlkBytes := QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
-	stripBytes := numSubBlocks * subBlkBytes
+	stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, quadsPerSubBlk)
 	numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
-	dwOff := quadsPerSubBlk * 64
-	mwOff := dwOff + 64
+
+	writeSubBlockCol := func(strip []uint8, b, c int, sc, mw float32, uwTmp []uint8) {
+		switch panelFmt {
+		case gobackend.QuantizedPanelUint4F16:
+			halfQuads := quadsPerSubBlk / 2
+			dwOff := halfQuads * 64
+			mwOff := dwOff + 32
+			subBlkBytes := dwOff + 64
+			sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
+			binary.LittleEndian.PutUint16(sb[dwOff+2*c:dwOff+2*c+2], float16.FromFloat32(sc).Bits())
+			binary.LittleEndian.PutUint16(sb[mwOff+2*c:mwOff+2*c+2], float16.FromFloat32(mw).Bits())
+			for p := range halfQuads {
+				wOff := p*64 + 4*c
+				base := 8 * p
+				sb[wOff+0] = (uwTmp[base+0] & 0x0F) | (uwTmp[base+4] << 4)
+				sb[wOff+1] = (uwTmp[base+1] & 0x0F) | (uwTmp[base+5] << 4)
+				sb[wOff+2] = (uwTmp[base+2] & 0x0F) | (uwTmp[base+6] << 4)
+				sb[wOff+3] = (uwTmp[base+3] & 0x0F) | (uwTmp[base+7] << 4)
+			}
+		case gobackend.QuantizedPanelUint8F16:
+			dwOff := quadsPerSubBlk * 64
+			mwOff := dwOff + 32
+			subBlkBytes := dwOff + 64
+			sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
+			binary.LittleEndian.PutUint16(sb[dwOff+2*c:dwOff+2*c+2], float16.FromFloat32(sc).Bits())
+			binary.LittleEndian.PutUint16(sb[mwOff+2*c:mwOff+2*c+2], float16.FromFloat32(mw).Bits())
+			for q := range quadsPerSubBlk {
+				v := binary.LittleEndian.Uint32(uwTmp[4*q : 4*q+4])
+				binary.LittleEndian.PutUint32(sb[q*64+4*c:q*64+4*c+4], v)
+			}
+		case gobackend.QuantizedPanelUint8F16Sym:
+			wBytes := quadsPerSubBlk * 64
+			pairBytes := 2*wBytes + 64
+			p := b >> 1
+			half := b & 1
+			pb := strip[p*pairBytes : (p+1)*pairBytes]
+			dwOff := 2*wBytes + half*32
+			binary.LittleEndian.PutUint16(pb[dwOff+2*c:dwOff+2*c+2], float16.FromFloat32(sc).Bits())
+			wb := pb[half*wBytes : (half+1)*wBytes]
+			for q := range quadsPerSubBlk {
+				v := binary.LittleEndian.Uint32(uwTmp[4*q : 4*q+4])
+				binary.LittleEndian.PutUint32(wb[q*64+4*c:q*64+4*c+4], v)
+			}
+		default:
+			subBlkBytes := QuantizedPanelStripSubBlockBytes(quadsPerSubBlk)
+			dwOff := quadsPerSubBlk * 64
+			mwOff := dwOff + 64
+			sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
+			dw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[dwOff])), QuantizedPanelStripCols)
+			mwSlice := unsafe.Slice((*float32)(unsafe.Pointer(&sb[mwOff])), QuantizedPanelStripCols)
+			dw[c] = sc
+			mwSlice[c] = mw
+			for q := range quadsPerSubBlk {
+				v := binary.LittleEndian.Uint32(uwTmp[4*q : 4*q+4])
+				binary.LittleEndian.PutUint32(sb[q*64+4*c:q*64+4*c+4], v)
+			}
+		}
+	}
+
+	// Fast direct nibble-packing path for OutputsInput [N, K] packed Uint4/Int4 -> QuantizedPanelUint4F16:
+	// avoids unpacking to []int8 entirely when rows are byte-aligned (K%2 == 0 and kBlock%8 == 0).
+	wDT := wBuf.RawShape.DType
+	fastPacked4Bit := !isIO && panelFmt == gobackend.QuantizedPanelUint4F16 &&
+		(wDT == dtypes.Uint4 || wDT == dtypes.Int4) && K%2 == 0 && kBlock%8 == 0 && K%kBlock == 0
 
 	unpackRange := func(sStart, sEnd int) {
+		if fastPacked4Bit {
+			rawBytes := wBuf.Flat.([]uint8)
+			rowBytes := K / 2
+			halfQuads := quadsPerSubBlk / 2
+			dwOff := halfQuads * 64
+			mwOff := dwOff + 32
+			subBlkBytes := dwOff + 64
+			var xorMask uint8
+			if wDT == dtypes.Int4 {
+				xorMask = 0x88
+			}
+			for s := sStart; s < sEnd; s++ {
+				col0 := nStart + s*QuantizedPanelStripCols
+				validCols := min(QuantizedPanelStripCols, nStart+chunkCols-col0)
+				strip := panel[s*stripBytes : (s+1)*stripBytes]
+				if validCols < QuantizedPanelStripCols {
+					clear(strip)
+				}
+				for c := range validCols {
+					n := col0 + c
+					wRow := rawBytes[n*rowBytes : (n+1)*rowBytes]
+					for b := range numSubBlocks {
+						k0 := b * kBlock
+						sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
+						sc := wScales[wSLayout.Index(n, k0)]
+						var zp float32
+						if wZPF32 != nil {
+							zp = wZPF32[wZPLayout.Index(n, k0)]
+						}
+						mw := -(shiftF32 + zp) * sc
+						binary.LittleEndian.PutUint16(sb[dwOff+2*c:dwOff+2*c+2], float16.FromFloat32(sc).Bits())
+						binary.LittleEndian.PutUint16(sb[mwOff+2*c:mwOff+2*c+2], float16.FromFloat32(mw).Bits())
+						srcBase := k0 / 2
+						for p := range halfQuads {
+							b0 := wRow[srcBase+4*p+0] ^ xorMask
+							b1 := wRow[srcBase+4*p+1] ^ xorMask
+							b2 := wRow[srcBase+4*p+2] ^ xorMask
+							b3 := wRow[srcBase+4*p+3] ^ xorMask
+							wOff := p*64 + 4*c
+							sb[wOff+0] = (b0 & 0x0F) | ((b2 & 0x0F) << 4)
+							sb[wOff+1] = (b0 >> 4) | (b2 & 0xF0)
+							sb[wOff+2] = (b1 & 0x0F) | ((b3 & 0x0F) << 4)
+							sb[wOff+3] = (b1 >> 4) | (b3 & 0xF0)
+						}
+					}
+				}
+			}
+			return
+		}
+
 		if isIO {
 			// W has shape [K, N]. Unpack row-by-row across the strip's 16 columns.
 			reader := makeWeightRowReader(wBuf, N)
@@ -520,6 +664,7 @@ func unpackQuantLinearStrips(
 			if reader.needsScratch() {
 				rowScratch = make([]int8, N)
 			}
+			colScratch := make([]uint8, QuantizedPanelStripCols*bPad)
 			for s := sStart; s < sEnd; s++ {
 				col0 := nStart + s*QuantizedPanelStripCols
 				validCols := min(QuantizedPanelStripCols, nStart+chunkCols-col0)
@@ -529,10 +674,23 @@ func unpackQuantLinearStrips(
 				for b := range numSubBlocks {
 					k0 := b * kBlock
 					k1 := min(k0+kBlock, K)
-					sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
-					dw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[dwOff])), QuantizedPanelStripCols)
-					mw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[mwOff])), QuantizedPanelStripCols)
-
+					kLen := k1 - k0
+					clear(colScratch[:validCols*bPad])
+					for k := k0; k < k1; k++ {
+						relK := k - k0
+						if reader.isUint8 {
+							wRow := reader.rowUint8(k)
+							for c := range validCols {
+								colScratch[c*bPad+relK] = wRow[col0+c]
+							}
+						} else {
+							wRow := reader.rowInt8(k, rowScratch)
+							for c := range validCols {
+								colScratch[c*bPad+relK] = uint8(int32(wRow[col0+c]) + shiftC)
+							}
+						}
+					}
+					_ = kLen
 					for c := range validCols {
 						n := col0 + c
 						sc := wScales[wSLayout.Index(k0, n)]
@@ -540,26 +698,7 @@ func unpackQuantLinearStrips(
 						if wZPF32 != nil {
 							zp = wZPF32[wZPLayout.Index(k0, n)]
 						}
-						dw[c] = sc
-						mw[c] = -(shiftF32 + zp) * sc
-					}
-
-					for k := k0; k < k1; k++ {
-						relK := k - k0
-						qIdx := relK >> 2
-						laneByte := relK & 3
-						qBase := qIdx * 64
-						if reader.isUint8 {
-							wRow := reader.rowUint8(k)
-							for c := range validCols {
-								sb[qBase+4*c+laneByte] = wRow[col0+c]
-							}
-						} else {
-							wRow := reader.rowInt8(k, rowScratch)
-							for c := range validCols {
-								sb[qBase+4*c+laneByte] = uint8(int32(wRow[col0+c]) + shiftC)
-							}
-						}
+						writeSubBlockCol(strip, b, c, sc, -(shiftF32+zp)*sc, colScratch[c*bPad:(c+1)*bPad])
 					}
 				}
 			}
@@ -596,18 +735,11 @@ func unpackQuantLinearStrips(
 					k0 := b * kBlock
 					k1 := min(k0+kBlock, K)
 					kLen := k1 - k0
-					sb := strip[b*subBlkBytes : (b+1)*subBlkBytes]
-					dw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[dwOff])), QuantizedPanelStripCols)
-					mw := unsafe.Slice((*float32)(unsafe.Pointer(&sb[mwOff])), QuantizedPanelStripCols)
-
 					sc := wScales[wSLayout.Index(n, k0)]
 					var zp float32
 					if wZPF32 != nil {
 						zp = wZPF32[wZPLayout.Index(n, k0)]
 					}
-					dw[c] = sc
-					mw[c] = -(shiftF32 + zp) * sc
-
 					if reader.isUint8 {
 						copy(uwTmp[:kLen], wRowU8[k0:k1])
 					} else if shiftC == 128 {
@@ -622,10 +754,7 @@ func unpackQuantLinearStrips(
 					if kLen < bPad {
 						clear(uwTmp[kLen:bPad])
 					}
-					for q := range quadsPerSubBlk {
-						v := binary.LittleEndian.Uint32(uwTmp[4*q : 4*q+4])
-						binary.LittleEndian.PutUint32(sb[q*64+4*c:q*64+4*c+4], v)
-					}
+					writeSubBlockCol(strip, b, c, sc, -(shiftF32+zp)*sc, uwTmp)
 				}
 			}
 		}

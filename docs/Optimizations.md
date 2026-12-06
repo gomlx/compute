@@ -195,3 +195,29 @@ Because DRAM bandwidth saturates at far fewer cores than compute-bound prefill �
 - After `FusedLinearAttention` shrank to `2.7%` on Q4_K_M, `unpackGGMLRowToStripCol` accounted for `50.4%` (`125.2s`) because large Q4_K/Q8_0 matrices exceed `DefaultQuantizedCacheMaxWeightBytes` (`4 MiB`) under `quantized_cache=balanced`.
 - Tested (a) super-block-outer L1d-resident unpacking with batch SIMD `Float16ToFloat32` (`10.1s → 9.9s`, `125.2s → 125.4s` CPU) and (b) sequential row-major with per-row batch SIMD `Float16ToFloat32` (`10.3s`).
 - Both were neutral within noise because unpacking uncached `~2.5 GiB` weights per passage across 16 concurrent embedders is DRAM-read-bandwidth bound; discarded to keep the codebase simple (callers with spare RAM can use `go:quantized_cache=always`).
+
+---
+
+## QuantLinear (`Uint4`/`Int4`/`Uint8`/`Int8`) LLM Decode & Prefill Optimization Log
+
+Target workload: `KnightsAnalytics/qwen3-4B-int4` (ONNX `MatMulNBits` → `QuantLinear` `Uint4`, `kBlock=32`, scalar `zeroPoint=8`, `F16` scales, `2.26 GB` raw weights, 36 layers, GQA 32:8, `Float16` KV cache) on AMD Ryzen 9 9950X3D (16 cores, AVX-512 VNNI, `60.4 GB/s` DDR5, `DRAMWorkers = 4`), compared against ONNX Runtime CPU 1.31.1 (`ort-cpu-qwen3-4b-int4.json`: 10 warm examples `276.69 tok/s` prefill, `14.00 tok/s` decode; Ex #2 `19` prompt / `259` gen: `171.13 tok/s` prefill, `14.94 tok/s` decode).
+
+### Baseline (`GOMLX_BACKEND=go`, Ex #2 `19` prompt / `32` gen)
+
+- **Fix first (`45e90e1`):** `ConstantIdentitySignature` and `constantSubgraphExprSignature` (`internal/gobackend/constants.go`) now embed value signatures (`smallValSig`) for small constants (`<= 16 B`) instead of pointer addresses so separate prefill + decode graphs sharing donated `model.Store` `Uint4` weights with fresh per-graph scalar `Constant(uint8(8))` zero-points share one cached panel instead of colliding.
+- **Baseline measurement:** Prefill `667.6ms` (`28.46 tok/s`), Decode `1.62 tok/s` (`CPUTime/tok = 7.4s`, `avg_cores = 11.94`), MaxRSS `11.0 GiB`, `64/64` (`100%`) teacher-forced parity.
+- **Profile (`/tmp/go_qwen3_base.prof`):** `unpackQuantLinearStrips` + `unpackSubByteSpanInt8` + `BlockParamLayout.Index` = **`73.71%`** (`356.16s`). Root cause: `QuantLinear` always packed into legacy `QuantizedPanelUint8F32` (`1.25 B/w` = `2.22×` raw `Uint4`), exceeding `quantized_cache=balanced`'s `1.75×` threshold, so EVERY layer weight was unpacked from scratch on EVERY token!
+
+### Optimization 1: Compact `QuantLinear` Panel Formats (`QuantizedPanelUint4F16`, `Uint8F16Sym`, `Uint8F16`) + Fast 4-Bit Packing
+
+- Added `linearPanelSpec` (`internal/gobackend/fusedops/quantizeddense_panel.go`) selecting compact F16-scale K4 panels for `QuantLinear`:
+  - `Uint4`/`Int4`/`Uint2`/`Int2` (with even `quads`, e.g., `kBlock` multiple of 8): `QuantizedPanelUint4F16` (`320 B` per 16×32 sub-block = `0.625 B/w` = `1.11×` raw `Uint4` — cuts panel footprint **2.0×**, passes `quantized_cache=balanced`'s `1.75×` gate, and dispatches `1x16Contig` + `PREFETCHNTA` + `DRAMWorkers` kernels across AVX-512, AVX2, NEON, and scalar).
+  - `Uint8`/`Int8` without `wZP` (even `numSubBlocks`): `QuantizedPanelUint8F16Sym` (`1.00×` raw).
+  - Other `QuantLinear` cases: `QuantizedPanelUint8F16` (instead of F32-scale `Uint8F32`).
+- Added a direct zero-scratch packed 4-bit nibble-packing fast path in `unpackQuantLinearStrips` for `OutputsInput [N, K]` `Uint4`/`Int4` (using `xorMask = 0x88` for signed `Int4`). Also fixed `linearPanelKBlock` to accept per-tensor/per-channel `wZP` (`zpKBlock >= K`) when `K` is not a multiple of `kBlock`.
+- **Result (Ex #2 `19` prompt / `32` gen):**
+  - Prefill: `667.6ms (28.46 tok/s)` → **`104.1ms (182.46 tok/s)`** (**`6.4×`** faster; beats ORT `171.13 tok/s`)
+  - Decode: `1.62 tok/s` → **`21.13 tok/s`** (**`13.0×`** faster; **`+41%`** faster than ORT `14.94 tok/s`!)
+  - Decode CPU: `7,400 ms/tok` → **`288.4 ms/tok`** (**`25.7×`** less CPU time)
+  - MaxRSS: `11.0 GiB` → **`5.8 GiB`**
+  - Parity: **`64/64 (100.00%)`** exact match.

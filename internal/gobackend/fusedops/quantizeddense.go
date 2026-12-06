@@ -795,18 +795,18 @@ func configureQuantizedDenseCaching(
 		return
 	}
 
-	if kBlock, ok := linearPanelKBlock(data); ok {
+	if kBlock, panelFmt, _, ok := linearPanelSpec(data); ok {
 		sSig, zpSig, constOK := scaleAndZPSigs()
 		if constOK {
 			numSubBlocks := (data.info.K + kBlock - 1) / kBlock
 			bPad := (kBlock + 3) &^ 3
-			subBlkBytes := QuantizedPanelStripSubBlockBytes(bPad / 4)
+			stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, bPad/4)
 			totalStrips := (data.info.N + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 			data.weightCacheKind = weightCacheLinearPanel
-			data.weightCachedBytes = int64(totalStrips) * int64(numSubBlocks) * int64(subBlkBytes)
+			data.weightCachedBytes = int64(totalStrips) * int64(stripBytes)
 			data.weightCacheSig = fmt.Sprintf(
-				"QDLinearPanel(dt=%s,layout=%v,K=%d,N=%d,kBlock=%d,sL=%+v,zpL=%+v,s=%s,zp=%s)",
-				wNode.Shape.DType, data.weightLayout, data.info.K, data.info.N, kBlock,
+				"QDLinearPanel(dt=%s,fmt=%d,layout=%v,K=%d,N=%d,kBlock=%d,sL=%+v,zpL=%+v,s=%s,zp=%s)",
+				wNode.Shape.DType, panelFmt, data.weightLayout, data.info.K, data.info.N, kBlock,
 				data.info.WeightScaleLayout, data.info.WeightZeroPointLayout, sSig, zpSig,
 			)
 		}
