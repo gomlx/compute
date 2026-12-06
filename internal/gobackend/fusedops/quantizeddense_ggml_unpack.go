@@ -47,7 +47,12 @@ func init() {
 
 func ggmlPanelSpec(wType compute.GGMLQuantType, K int) (subBlockSize int, format gobackend.QuantizedPanelFormat, symOffset float32, wideUnsigned bool, ok bool) {
 	switch wType {
-	case compute.GGMLQ4_0, compute.GGMLQ4_1:
+	case compute.GGMLQ4_0:
+		if (K/32)%2 == 0 {
+			return 32, gobackend.QuantizedPanelUint4F16Sym, -8.0, false, true
+		}
+		return 32, gobackend.QuantizedPanelUint4F16, 0, false, true
+	case compute.GGMLQ4_1:
 		return 32, gobackend.QuantizedPanelUint4F16, 0, false, true
 	case compute.GGMLQ4_K:
 		if K%256 == 0 {
@@ -462,6 +467,19 @@ func writeStripSubBlock32Uint4F16(sb []uint8, col int, u0, u1, u2, u3 uint64, dw
 	h[16+col] = mwBits
 }
 
+func writeStripSubBlockPair32Uint4F16Sym(pairBuf []uint8, half, col int, u0, u1, u2, u3 uint64, dwBits uint16) {
+	_ = pairBuf[575]
+	col &= 15
+	half &= 1
+	p := (*[64]uint32)(unsafe.Pointer(&pairBuf[half*256]))
+	p[0*16+col] = uint32(u0) | (uint32(u0>>32) << 4)
+	p[1*16+col] = uint32(u1) | (uint32(u1>>32) << 4)
+	p[2*16+col] = uint32(u2) | (uint32(u2>>32) << 4)
+	p[3*16+col] = uint32(u3) | (uint32(u3>>32) << 4)
+	h := (*[32]uint16)(unsafe.Pointer(&pairBuf[512]))
+	h[half*16+col] = dwBits
+}
+
 func writeStripSubBlock16Uint4F16(sb []uint8, col int, u0, u1 uint64, dwBits, mwBits uint16) {
 	_ = sb[191]
 	col &= 15
@@ -714,6 +732,21 @@ func unpackGGMLRowToStripCol(wRow []uint8, wType compute.GGMLQuantType, panelFmt
 	case compute.GGMLQ4_0:
 		const wBytes = 18
 		nblocks := len(wRow) / wBytes
+		if panelFmt == gobackend.QuantizedPanelUint4F16Sym {
+			for b := range nblocks {
+				wb := wRow[b*wBytes : (b+1)*wBytes]
+				lo0 := binary.LittleEndian.Uint64(wb[2:10])
+				lo1 := binary.LittleEndian.Uint64(wb[10:18])
+				p := b / 2
+				writeStripSubBlockPair32Uint4F16Sym(
+					strip[p*576:(p+1)*576], b&1, col,
+					lo0&swarMask0F, lo1&swarMask0F,
+					(lo0>>4)&swarMask0F, (lo1>>4)&swarMask0F,
+					binary.LittleEndian.Uint16(wb[0:2]),
+				)
+			}
+			return
+		}
 		for b := range nblocks {
 			wb := wRow[b*wBytes : (b+1)*wBytes]
 			dW := ggmlFp16LE(wb[0], wb[1])

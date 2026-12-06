@@ -2328,22 +2328,22 @@ func TestQuantLinearCompactPanelFormats(t *testing.T) {
 	}
 
 	t.Run("Uint4_OI_FastPacked_M1_ScalarZP", func(t *testing.T) {
-		runCase(t, dtypes.Uint4, compute.DenseLayoutOutputsInput, 1, 128, 48, 32, true, true, gobackend.QuantizedPanelUint4F16)
+		runCase(t, dtypes.Uint4, compute.DenseLayoutOutputsInput, 1, 128, 48, 32, true, true, gobackend.QuantizedPanelUint4F16Sym)
 	})
 	t.Run("Uint4_OI_FastPacked_M9_BlockZP", func(t *testing.T) {
 		runCase(t, dtypes.Uint4, compute.DenseLayoutOutputsInput, 9, 128, 37, 32, true, false, gobackend.QuantizedPanelUint4F16)
 	})
 	t.Run("Int4_OI_FastPacked_M1", func(t *testing.T) {
-		runCase(t, dtypes.Int4, compute.DenseLayoutOutputsInput, 1, 128, 48, 32, false, false, gobackend.QuantizedPanelUint4F16)
+		runCase(t, dtypes.Int4, compute.DenseLayoutOutputsInput, 1, 128, 48, 32, false, false, gobackend.QuantizedPanelUint4F16Sym)
 	})
 	t.Run("Int4_OI_FastPacked_M7", func(t *testing.T) {
-		runCase(t, dtypes.Int4, compute.DenseLayoutOutputsInput, 7, 128, 35, 32, false, false, gobackend.QuantizedPanelUint4F16)
+		runCase(t, dtypes.Int4, compute.DenseLayoutOutputsInput, 7, 128, 35, 32, false, false, gobackend.QuantizedPanelUint4F16Sym)
 	})
 	t.Run("Uint4_OI_TailK_NonMultiple", func(t *testing.T) {
 		runCase(t, dtypes.Uint4, compute.DenseLayoutOutputsInput, 3, 82, 21, 32, true, true, gobackend.QuantizedPanelUint4F16)
 	})
 	t.Run("Uint4_IO_Generic_M4", func(t *testing.T) {
-		runCase(t, dtypes.Uint4, compute.DenseLayoutInputOutputs, 4, 128, 33, 32, true, true, gobackend.QuantizedPanelUint4F16)
+		runCase(t, dtypes.Uint4, compute.DenseLayoutInputOutputs, 4, 128, 33, 32, true, true, gobackend.QuantizedPanelUint4F16Sym)
 	})
 	t.Run("Int8_OI_Sym_M5", func(t *testing.T) {
 		runCase(t, dtypes.Int8, compute.DenseLayoutOutputsInput, 5, 128, 36, 32, false, false, gobackend.QuantizedPanelUint8F16Sym)

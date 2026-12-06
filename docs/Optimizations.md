@@ -232,3 +232,18 @@ Target workload: `KnightsAnalytics/qwen3-4B-int4` (ONNX `MatMulNBits` → `Quant
   - Prefill: `324.6ms (206.44 tok/s)` → **`286.2ms (234.10 tok/s)`** (**`+13.4%`**, `+24.4%` faster than ORT `188.19 tok/s`)
   - Decode: `21.00 tok/s` → **`22.03 tok/s`** (**`+4.9%`**, **`+46.6%` faster than ORT `15.03 tok/s`**)
   - Decode CPU: `290.3 ms/tok` (`avg_cores = 6.10`) → **`184.3 ms/tok`** (`avg_cores = 4.06`, **`-36.5%` CPU time**, `12.2×` less CPU than ORT!)
+
+### Optimization 3: Exact-Size `QuantizedPanelUint4F16Sym` (`1.00×` Raw) for Constant-ZP / Symmetric 4-Bit `QuantLinear` & GGML `Q4_0`
+
+- Added `QuantizedPanelUint4F16Sym` (`internal/gobackend/quantizeddense_arch.go`): pairs adjacent 16×32 sub-blocks into 64-byte-aligned `576 B` (`9 × 64 B`) blocks `[256 B w0][256 B w1][32 B F16 d_w0][32 B F16 d_w1]` = **`288 B`/sub-block = `0.5625 B/w` = exact `1.00×` raw**, reconstructing `m_w = SymOffset * d_w` in-register instead of reading redundant `m_w` from DRAM (`-252 MB/tok` on Qwen3-4B, `-10.0%` DRAM traffic).
+- Cached 1-element constant scalar values (`ConstantData.ScalarFloat32()` in `internal/gobackend/constants.go`) so `linearPanelSpec` deterministically selects `QuantizedPanelUint4F16Sym` for symmetric `Int4`/`Uint4`/`Int2`/`Uint2` and constant scalar zero-point `QuantLinear` (e.g., ONNX `MatMulNBits` `Uint4` with scalar `zeroPoint=8` → `SymOffset = -8.0`), as well as `QuantizedPanelUint8F16Sym` for constant-ZP 8-bit `QuantLinear`, even across multiple graph compilations after raw buffers are released. Also upgraded GGML `Q4_0` (`K%64 == 0`) from `QuantizedPanelUint4F16` (`1.11×`) to `QuantizedPanelUint4F16Sym` (`1.00×`).
+- Implemented full assembly microkernels across all 3 SIMD architectures + scalar fallback:
+  - **AVX-512 VNNI** (`fusedops/avx512/quantizeddense_amd64.s`): `6x32`, `1x32`, and strictly-forward-sequential `1x16Contig` (`0..512` B monotonic cache-line reads, `PREFETCHNTA` on every cache line, 3-instruction factored `SCALE_ROW_16_SYM`).
+  - **AVX2** (`fusedops/avx2/quantizeddense_amd64.s`): `3x16` and `1x16` (+ `PREFETCHNTA`).
+  - **ARM64 NEON** (`fusedops/neon/quantizeddense_arm64.s`): `3x16` and `1x16` (+ `PRFM PLDL1STRM`).
+  - Verified with `-race` on AMD Ryzen 9 9950X3D (AVX-512 + AVX2), Intel Core i9-12900K (`wallabi`, AVX2), and Apple M6 (`pea`, ARM64 NEON).
+- **Result (`-n=4 -gen_tokens=64`, 3 warm examples):**
+  - Prefill: `286.2ms (234.10 tok/s)` → **`269.8ms (248.35 tok/s)`** (**`+6.1%`**, `+32.0%` faster than ORT `188.19 tok/s`)
+  - Decode: `22.03 tok/s` → **`24.20 tok/s`** (**`+9.85%`**, **`+61.0%` faster than ORT `15.03 tok/s`**, `54.7 GB/s` effective end-to-end = `90.6%` of DDR5 ceiling!)
+  - Decode CPU: `184.3 ms/tok` → **`167.9 ms/tok`** (`avg_cores = 4.06`, **`13.3×` less CPU than ORT**)
+  - Parity: improved `252/256 (98.44%)` → **`254/256 (99.22%)`** (exact F32 `SymOffset * d_w` avoids F16 rounding of `m_w`).

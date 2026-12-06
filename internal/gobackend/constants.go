@@ -13,6 +13,8 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
@@ -61,6 +63,12 @@ type ConstantData struct {
 	// cross-graph caching signature even after rawBuffer is released.
 	smallValSig string
 
+	// hasScalarF32 / scalarF32 cache the numeric value of 1-element constants at creation time
+	// so compile-time optimizations (such as symmetric quantized panel selection for constant
+	// scalar zero-points) remain deterministic even after rawBuffer is released.
+	hasScalarF32 bool
+	scalarF32    float32
+
 	// forceCache indicates that a consumer op should populate cachedForm on the first execution
 	// (e.g., even for small batch sizes in DotGeneral, unless ForceSmallVariant is active in tests).
 	forceCache atomic.Bool
@@ -91,8 +99,75 @@ func NewConstantData(backend *Backend, shape shapes.Shape, flat any) (*ConstantD
 	if shape.Size() <= 16 {
 		cd.smallValSig = fmt.Sprintf("Const(%s=%v)", shape, buf.Flat)
 	}
+	if v, ok := extractScalarFloat32(shape, buf.Flat); ok {
+		cd.hasScalarF32 = true
+		cd.scalarF32 = v
+	}
 	cd.rawBuffer.Store(buf)
 	return cd, nil
+}
+
+// ScalarFloat32 returns the numeric value of a 1-element constant (even after its raw
+// backing buffer has been released), or (0, false) if not a numeric 1-element constant.
+func (cd *ConstantData) ScalarFloat32() (float32, bool) {
+	if cd == nil || !cd.hasScalarF32 {
+		return 0, false
+	}
+	return cd.scalarF32, true
+}
+
+func extractScalarFloat32(shape shapes.Shape, flat any) (float32, bool) {
+	if shape.Size() != 1 {
+		return 0, false
+	}
+	switch shape.DType {
+	case dtypes.Uint4:
+		s := flat.([]uint8)
+		return float32(s[0] & 0x0F), true
+	case dtypes.Int4:
+		s := flat.([]uint8)
+		v := int8(s[0] & 0x0F)
+		if v >= 8 {
+			v -= 16
+		}
+		return float32(v), true
+	case dtypes.Uint2:
+		s := flat.([]uint8)
+		return float32(s[0] & 0x03), true
+	case dtypes.Int2:
+		s := flat.([]uint8)
+		v := int8(s[0] & 0x03)
+		if v >= 2 {
+			v -= 4
+		}
+		return float32(v), true
+	case dtypes.Uint8:
+		return float32(flat.([]uint8)[0]), true
+	case dtypes.Int8:
+		return float32(flat.([]int8)[0]), true
+	case dtypes.Uint16:
+		return float32(flat.([]uint16)[0]), true
+	case dtypes.Int16:
+		return float32(flat.([]int16)[0]), true
+	case dtypes.Uint32:
+		return float32(flat.([]uint32)[0]), true
+	case dtypes.Int32:
+		return float32(flat.([]int32)[0]), true
+	case dtypes.Uint64:
+		return float32(flat.([]uint64)[0]), true
+	case dtypes.Int64:
+		return float32(flat.([]int64)[0]), true
+	case dtypes.Float32:
+		return flat.([]float32)[0], true
+	case dtypes.Float64:
+		return float32(flat.([]float64)[0]), true
+	case dtypes.Float16:
+		return flat.([]float16.Float16)[0].Float32(), true
+	case dtypes.BFloat16:
+		return flat.([]bfloat16.BFloat16)[0].Float32(), true
+	default:
+		return 0, false
+	}
 }
 
 // NewConstantDataFromBuffer creates a ConstantData backed by buf without copying its data.
@@ -125,6 +200,10 @@ func NewConstantDataFromBuffer(backend *Backend, buf *Buffer, donate bool) (*Con
 	}
 	if adopted.RawShape.Size() <= 16 {
 		cd.smallValSig = fmt.Sprintf("Const(%s=%v)", adopted.RawShape, adopted.Flat)
+	}
+	if v, ok := extractScalarFloat32(adopted.RawShape, adopted.Flat); ok {
+		cd.hasScalarF32 = true
+		cd.scalarF32 = v
 	}
 	cd.rawBuffer.Store(adopted)
 	return cd, nil

@@ -210,19 +210,34 @@ func linearPanelSpec(data *nodeFusedQuantizedDense) (kBlock int, panelFmt goback
 	numSubBlocks := (data.info.K + kBlock - 1) / kBlock
 	bPad := (kBlock + 3) &^ 3
 	quads := bPad / 4
+	constZP := !data.hasWZP || data.hasConstScalarWZP
+	var zpVal float32
+	if data.hasConstScalarWZP {
+		zpVal = data.constScalarWZP
+	}
 	switch data.weightDType {
 	case dtypes.Uint4, dtypes.Int4, dtypes.Uint2, dtypes.Int2:
 		if quads >= 2 && quads%2 == 0 {
+			if constZP && numSubBlocks%2 == 0 {
+				var shift float32
+				switch data.weightDType {
+				case dtypes.Int4:
+					shift = 8
+				case dtypes.Int2:
+					shift = 2
+				}
+				return kBlock, gobackend.QuantizedPanelUint4F16Sym, -(shift + zpVal), true
+			}
 			return kBlock, gobackend.QuantizedPanelUint4F16, 0, true
 		}
 		return kBlock, gobackend.QuantizedPanelUint8F16, 0, true
 	case dtypes.Uint8, dtypes.Int8:
-		if !data.hasWZP && numSubBlocks%2 == 0 {
-			var off float32
+		if constZP && numSubBlocks%2 == 0 {
+			var shift float32
 			if data.weightDType == dtypes.Int8 {
-				off = -128
+				shift = 128
 			}
-			return kBlock, gobackend.QuantizedPanelUint8F16Sym, off, true
+			return kBlock, gobackend.QuantizedPanelUint8F16Sym, -(shift + zpVal), true
 		}
 		return kBlock, gobackend.QuantizedPanelUint8F16, 0, true
 	default:
@@ -560,6 +575,24 @@ func unpackQuantLinearStrips(
 				sb[wOff+2] = (uwTmp[base+2] & 0x0F) | (uwTmp[base+6] << 4)
 				sb[wOff+3] = (uwTmp[base+3] & 0x0F) | (uwTmp[base+7] << 4)
 			}
+		case gobackend.QuantizedPanelUint4F16Sym:
+			halfQuads := quadsPerSubBlk / 2
+			wBytes := halfQuads * 64
+			pairBytes := 2*wBytes + 64
+			p := b >> 1
+			half := b & 1
+			pb := strip[p*pairBytes : (p+1)*pairBytes]
+			dwOff := 2*wBytes + half*32
+			binary.LittleEndian.PutUint16(pb[dwOff+2*c:dwOff+2*c+2], float16.FromFloat32(sc).Bits())
+			wb := pb[half*wBytes : (half+1)*wBytes]
+			for hp := range halfQuads {
+				wOff := hp*64 + 4*c
+				base := 8 * hp
+				wb[wOff+0] = (uwTmp[base+0] & 0x0F) | (uwTmp[base+4] << 4)
+				wb[wOff+1] = (uwTmp[base+1] & 0x0F) | (uwTmp[base+5] << 4)
+				wb[wOff+2] = (uwTmp[base+2] & 0x0F) | (uwTmp[base+6] << 4)
+				wb[wOff+3] = (uwTmp[base+3] & 0x0F) | (uwTmp[base+7] << 4)
+			}
 		case gobackend.QuantizedPanelUint8F16:
 			dwOff := quadsPerSubBlk * 64
 			mwOff := dwOff + 32
@@ -600,10 +633,12 @@ func unpackQuantLinearStrips(
 		}
 	}
 
-	// Fast direct nibble-packing path for OutputsInput [N, K] packed Uint4/Int4 -> QuantizedPanelUint4F16:
-	// avoids unpacking to []int8 entirely when rows are byte-aligned (K%2 == 0 and kBlock%8 == 0).
+	// Fast direct nibble-packing path for OutputsInput [N, K] packed Uint4/Int4 ->
+	// QuantizedPanelUint4F16 / QuantizedPanelUint4F16Sym: avoids unpacking to []int8
+	// entirely when rows are byte-aligned (K%2 == 0 and kBlock%8 == 0).
 	wDT := wBuf.RawShape.DType
-	fastPacked4Bit := !isIO && panelFmt == gobackend.QuantizedPanelUint4F16 &&
+	isU4Sym := panelFmt == gobackend.QuantizedPanelUint4F16Sym
+	fastPacked4Bit := !isIO && (panelFmt == gobackend.QuantizedPanelUint4F16 || isU4Sym) &&
 		(wDT == dtypes.Uint4 || wDT == dtypes.Int4) && K%2 == 0 && kBlock%8 == 0 && K%kBlock == 0
 
 	unpackRange := func(sStart, sEnd int) {
@@ -611,13 +646,54 @@ func unpackQuantLinearStrips(
 			rawBytes := wBuf.Flat.([]uint8)
 			rowBytes := K / 2
 			halfQuads := quadsPerSubBlk / 2
-			dwOff := halfQuads * 64
-			mwOff := dwOff + 32
-			subBlkBytes := dwOff + 64
+			wBytes := halfQuads * 64
 			var xorMask uint8
 			if wDT == dtypes.Int4 {
 				xorMask = 0x88
 			}
+			if isU4Sym {
+				pairBytes := 2*wBytes + 64
+				numPairs := numSubBlocks / 2
+				for s := sStart; s < sEnd; s++ {
+					col0 := nStart + s*QuantizedPanelStripCols
+					validCols := min(QuantizedPanelStripCols, nStart+chunkCols-col0)
+					strip := panel[s*stripBytes : (s+1)*stripBytes]
+					if validCols < QuantizedPanelStripCols {
+						clear(strip)
+					}
+					for c := range validCols {
+						n := col0 + c
+						wRow := rawBytes[n*rowBytes : (n+1)*rowBytes]
+						for p := range numPairs {
+							pb := strip[p*pairBytes : (p+1)*pairBytes]
+							for half := range 2 {
+								b := 2*p + half
+								k0 := b * kBlock
+								sc := wScales[wSLayout.Index(n, k0)]
+								dwOff := 2*wBytes + half*32 + 2*c
+								binary.LittleEndian.PutUint16(pb[dwOff:dwOff+2], float16.FromFloat32(sc).Bits())
+								wb := pb[half*wBytes : (half+1)*wBytes]
+								srcBase := k0 / 2
+								for hp := range halfQuads {
+									b0 := wRow[srcBase+4*hp+0] ^ xorMask
+									b1 := wRow[srcBase+4*hp+1] ^ xorMask
+									b2 := wRow[srcBase+4*hp+2] ^ xorMask
+									b3 := wRow[srcBase+4*hp+3] ^ xorMask
+									wOff := hp*64 + 4*c
+									wb[wOff+0] = (b0 & 0x0F) | ((b2 & 0x0F) << 4)
+									wb[wOff+1] = (b0 >> 4) | (b2 & 0xF0)
+									wb[wOff+2] = (b1 & 0x0F) | ((b3 & 0x0F) << 4)
+									wb[wOff+3] = (b1 >> 4) | (b3 & 0xF0)
+								}
+							}
+						}
+					}
+				}
+				return
+			}
+			dwOff := wBytes
+			mwOff := dwOff + 32
+			subBlkBytes := dwOff + 64
 			for s := sStart; s < sEnd; s++ {
 				col0 := nStart + s*QuantizedPanelStripCols
 				validCols := min(QuantizedPanelStripCols, nStart+chunkCols-col0)

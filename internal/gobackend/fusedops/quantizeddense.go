@@ -120,9 +120,11 @@ type nodeFusedQuantizedDense struct {
 	quantizedMatmul  bool
 	activation       compute.ActivationConfig
 
-	hasWScale   bool
-	hasWZP      bool
-	hasXScale   bool
+	hasWScale         bool
+	hasWZP            bool
+	hasConstScalarWZP bool
+	constScalarWZP    float32
+	hasXScale         bool
 	hasXZP      bool
 	hasOutScale bool
 	hasOutZP    bool
@@ -695,11 +697,43 @@ func FusedQuantizedDense(
 	}
 	if wZPNode != nil {
 		data.wZPDType = wZPNode.Shape.DType
+		if v, ok := extractConstScalarFloat32Node(wZPNode); ok {
+			data.hasConstScalarWZP = true
+			data.constScalarWZP = v
+		}
 	}
 	configureQuantizedDenseCaching(data, wNode, wScaleNode, wZPNode, xScaleNode, xZPNode, oScaleNode, oZPNode, biasNode)
 
 	node, _ := f.GetOrCreateNode(compute.OpTypeFusedQuantizedDense, info.OutputShape, inputs, data)
 	return node, nil
+}
+
+// extractConstScalarFloat32Node unwraps trivial shape/broadcast wrappers around a 1-element
+// OpTypeConstant node and returns its scalar float32 value.
+func extractConstScalarFloat32Node(n *gobackend.Node) (float32, bool) {
+	for n != nil {
+		switch n.OpType {
+		case compute.OpTypeConstant:
+			cd, ok := n.Data.(*gobackend.ConstantData)
+			if !ok {
+				return 0, false
+			}
+			return cd.ScalarFloat32()
+		case compute.OpTypeReshape, compute.OpTypeBroadcastInDim:
+			if len(n.Inputs) != 1 {
+				return 0, false
+			}
+			n = n.Inputs[0]
+		case compute.OpTypeBitcast:
+			if len(n.Inputs) != 1 || n.Inputs[0].Shape.DType != n.Shape.DType {
+				return 0, false
+			}
+			n = n.Inputs[0]
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 func configureSupportFloat32Cache(node *gobackend.Node) (supportCacheKind, int64, int64) {

@@ -99,6 +99,33 @@ func quantizedPanelKernel1x16Uint8F16AVX2Asm(
 )
 
 //go:noescape
+func quantizedPanelKernel3x16Uint4F16SymAVX2Asm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numPairs int,
+	quadsPerSubBlk int,
+	symOffset float32,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint4F16SymAVX2Asm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numPairs int,
+	quadsPerSubBlk int,
+	symOffset float32,
+)
+
+//go:noescape
 func quantizedPanelKernel3x16Uint8F16SymAVX2Asm(
 	qxPtr unsafe.Pointer,
 	qxRowBytes int,
@@ -206,6 +233,8 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 		switch format {
 		case gobackend.QuantizedPanelUint4F16:
 			quantizedPanelKernel3x16Uint4F16AVX2Asm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads)
+		case gobackend.QuantizedPanelUint4F16Sym:
+			quantizedPanelKernel3x16Uint4F16SymAVX2Asm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, symOffset)
 		case gobackend.QuantizedPanelUint8F16:
 			quantizedPanelKernel3x16Uint8F16AVX2Asm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, wideFlag)
 		case gobackend.QuantizedPanelUint8F16Sym:
@@ -221,6 +250,8 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 		switch format {
 		case gobackend.QuantizedPanelUint4F16:
 			quantizedPanelKernel1x16Uint4F16AVX2Asm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads)
+		case gobackend.QuantizedPanelUint4F16Sym:
+			quantizedPanelKernel1x16Uint4F16SymAVX2Asm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, symOffset)
 		case gobackend.QuantizedPanelUint8F16:
 			quantizedPanelKernel1x16Uint8F16AVX2Asm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, wideFlag)
 		case gobackend.QuantizedPanelUint8F16Sym:

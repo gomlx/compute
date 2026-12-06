@@ -110,6 +110,34 @@ func quantizedPanelKernel1x16Uint8F16NEONAsm(
 )
 
 //go:noescape
+func quantizedPanelKernel3x16Uint4F16SymNEONAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numPairs int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+	symOffset float32,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint4F16SymNEONAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numPairs int,
+	quadsPerSubBlk int,
+	symOffset float32,
+)
+
+//go:noescape
 func quantizedPanelKernel3x16Uint8F16SymNEONAsm(
 	qxPtr unsafe.Pointer,
 	qxRowBytes int,
@@ -222,6 +250,8 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 		switch format {
 		case gobackend.QuantizedPanelUint4F16:
 			quantizedPanelKernel3x16Uint4F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
+		case gobackend.QuantizedPanelUint4F16Sym:
+			quantizedPanelKernel3x16Uint4F16SymNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, cfg.SymOffset)
 		case gobackend.QuantizedPanelUint8F16:
 			quantizedPanelKernel3x16Uint8F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
 		case gobackend.QuantizedPanelUint8F16Sym:
@@ -237,6 +267,8 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 		switch format {
 		case gobackend.QuantizedPanelUint4F16:
 			quantizedPanelKernel1x16Uint4F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads)
+		case gobackend.QuantizedPanelUint4F16Sym:
+			quantizedPanelKernel1x16Uint4F16SymNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, cfg.SymOffset)
 		case gobackend.QuantizedPanelUint8F16:
 			quantizedPanelKernel1x16Uint8F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
 		case gobackend.QuantizedPanelUint8F16Sym:

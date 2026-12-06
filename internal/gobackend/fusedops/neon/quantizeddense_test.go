@@ -326,6 +326,7 @@ func TestQuantizedPanelGEMMNEON_CompactFormats(t *testing.T) {
 		symOffset float32
 	}{
 		{"Uint4F16", gobackend.QuantizedPanelUint4F16, 0},
+		{"Uint4F16Sym", gobackend.QuantizedPanelUint4F16Sym, -8},
 		{"Uint8F16", gobackend.QuantizedPanelUint8F16, 0},
 		{"Uint8F16Sym", gobackend.QuantizedPanelUint8F16Sym, -128},
 		{"Q4K", gobackend.QuantizedPanelQ4K, 0},
@@ -391,6 +392,31 @@ func TestQuantizedPanelGEMMNEON_CompactFormats(t *testing.T) {
 										mw := float16.FromFloat32(float32((c%3)-1) * 0.1).Bits()
 										binary.LittleEndian.PutUint16(sb[halfQuads*64+2*c:], dw)
 										binary.LittleEndian.PutUint16(sb[halfQuads*64+32+2*c:], mw)
+									}
+								}
+							case gobackend.QuantizedPanelUint4F16Sym:
+								halfQuads := quads / 2
+								wBytes := halfQuads * 64
+								pairBytes := 2*wBytes + 64
+								for p := range numSubBlocks / 2 {
+									pb := strip[p*pairBytes : (p+1)*pairBytes]
+									for half := range 2 {
+										b := 2*p + half
+										wb := pb[half*wBytes : (half+1)*wBytes]
+										for hp := range halfQuads {
+											for c := range validC {
+												off := hp*64 + 4*c
+												for k := range 4 {
+													lo := uint8((s*7 + b*5 + hp*3 + c + k) & 0x0F)
+													hi := uint8((s*11 + b*3 + hp*7 + c*2 + k) & 0x0F)
+													wb[off+k] = lo | (hi << 4)
+												}
+											}
+										}
+										for c := range validC {
+											dw := float16.FromFloat32(float32((c%5)+1+half) * 0.02).Bits()
+											binary.LittleEndian.PutUint16(pb[2*wBytes+half*32+2*c:], dw)
+										}
 									}
 								}
 							case gobackend.QuantizedPanelUint8F16:

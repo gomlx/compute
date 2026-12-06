@@ -29,6 +29,15 @@ const (
 	// Each 64-byte weight chunk p packs quad 2p in low nibbles and quad 2p+1 in high nibbles.
 	QuantizedPanelUint4F16
 
+	// QuantizedPanelUint4F16Sym is the exact-size (1.00x raw for 4-bit + F16 scale) K4-interleaved
+	// symmetric 4-bit layout (quads and numSubBlocks must both be even), grouping pairs of adjacent
+	// sub-blocks (2p, 2p+1) for exact 64-byte alignment:
+	// per pair of sub-blocks (2p, 2p+1):
+	//   [(quads/2)*64 B packed uint4 weights for 2p][(quads/2)*64 B packed uint4 weights for 2p+1]
+	//   [32 B float16 d_w for 2p][32 B float16 d_w for 2p+1]
+	// The offset is reconstructed on the fly as m_w = SymOffset * d_w (e.g. -8 for Q4_0 / Int4 / Uint4 zp=8).
+	QuantizedPanelUint4F16Sym
+
 	// QuantizedPanelUint8F16 is the compact 8-bit K4-interleaved affine layout:
 	// per sub-block (16 cols x quads*4 K):
 	//   [quads*64 B uint8 weights][32 B float16 d_w][32 B float16 m_w]
@@ -65,6 +74,8 @@ func QuantizedPanelStripBytes(format QuantizedPanelFormat, numSubBlocks, quadsPe
 	switch format {
 	case QuantizedPanelUint4F16:
 		return numSubBlocks * ((quadsPerSubBlk/2)*64 + 64)
+	case QuantizedPanelUint4F16Sym:
+		return (numSubBlocks / 2) * (quadsPerSubBlk*64 + 64)
 	case QuantizedPanelUint8F16:
 		return numSubBlocks * (quadsPerSubBlk*64 + 64)
 	case QuantizedPanelUint8F16Sym:
@@ -93,7 +104,7 @@ type QuantizedPanelGEMMConfig struct {
 	NumSubBlocks   int                     // Number of K sub-blocks per row
 	QuadsPerSubBlk int                     // Number of 4-byte quads per sub-block (B_pad / 4)
 	Format         QuantizedPanelFormat    // Binary layout of Panel (default QuantizedPanelUint8F32)
-	SymOffset      float32                 // Multiplier for m_w = SymOffset * d_w when Format == QuantizedPanelUint8F16Sym
+	SymOffset      float32                 // Multiplier for m_w = SymOffset * d_w when Format is Uint4F16Sym or Uint8F16Sym
 	WideUnsigned   bool                    // True if unsigned weight values can exceed 63 (e.g. 8-bit formats)
 	ActFn          func(in, out []float32) // Optional in-tile elementwise activation applied in L1 cache
 }
@@ -264,6 +275,57 @@ func ExecQuantizedPanelGEMMScalar(cfg *QuantizedPanelGEMMConfig) {
 							dw := readF16(sb, dwOff+2*c)
 							mw := readF16(sb, mwOff+2*c)
 							accF32[c] += (dx*dw)*float32(dot[c]) + dxSum*mw
+						}
+					}
+
+				case QuantizedPanelUint4F16Sym:
+					halfQuads := quads / 2
+					wBytes := halfQuads * 64
+					pairBytes := 2*wBytes + 64
+					dw0Off := 2 * wBytes
+					dw1Off := dw0Off + 32
+					symOff := cfg.SymOffset
+					numPairs := cfg.NumSubBlocks / 2
+					for p := range numPairs {
+						pb := strip[p*pairBytes : (p+1)*pairBytes]
+						for half := range 2 {
+							b := 2*p + half
+							wb := pb[half*wBytes : (half+1)*wBytes]
+							dwOff := dw0Off
+							if half == 1 {
+								dwOff = dw1Off
+							}
+							dx := dxRow[2*b]
+							dxSum := dxRow[2*b+1]
+							qxSub := qxRow[b*quads*4 : (b+1)*quads*4]
+
+							var dot [QuantizedPanelStripCols]int32
+							for hp := range halfQuads {
+								qOff := hp * 64
+								xe0 := int32(qxSub[8*hp+0])
+								xe1 := int32(qxSub[8*hp+1])
+								xe2 := int32(qxSub[8*hp+2])
+								xe3 := int32(qxSub[8*hp+3])
+								xo0 := int32(qxSub[8*hp+4])
+								xo1 := int32(qxSub[8*hp+5])
+								xo2 := int32(qxSub[8*hp+6])
+								xo3 := int32(qxSub[8*hp+7])
+								for c := range validCols {
+									wOff := qOff + 4*c
+									b0 := wb[wOff+0]
+									b1 := wb[wOff+1]
+									b2 := wb[wOff+2]
+									b3 := wb[wOff+3]
+									dot[c] += int32(b0&0x0F)*xe0 + int32(b1&0x0F)*xe1 +
+										int32(b2&0x0F)*xe2 + int32(b3&0x0F)*xe3 +
+										int32(b0>>4)*xo0 + int32(b1>>4)*xo1 +
+										int32(b2>>4)*xo2 + int32(b3>>4)*xo3
+								}
+							}
+							for c := range validCols {
+								dw := readF16(pb, dwOff+2*c)
+								accF32[c] += (dx*dw)*float32(dot[c]) + dxSum*(symOff*dw)
+							}
 						}
 					}
 
