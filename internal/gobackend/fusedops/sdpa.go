@@ -3,6 +3,7 @@ package fusedops
 import (
 	"math"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
@@ -1225,6 +1226,52 @@ func sdpaConvertHeadRowsFromF32[T any](dst []T, src []float32, base, seqStride, 
 // Q/output blocks inside a reusable worker L1/L2 Float32 scratch buffer (skipping global qF32/outF32
 // allocations and the trailing conversion barrier; small KV heads or numQBlocks == 1 also keep K/V
 // conversion per-worker).
+// sdpaBoolMaskActiveKV computes the maximum active KV position (1-based length)
+// across all query heads and rows for batchIdx in a boolean mask, scanning backwards
+// in 8-byte chunks. Returns kvLimit if the mask is nil or not boolean.
+func sdpaBoolMaskActiveKV(
+	boolMask []bool,
+	batchIdx, maskBatchStride, maskHeadStride, maskSeqStride int,
+	numQHeads, qLimit, kvLimit int,
+) int {
+	if len(boolMask) == 0 || qLimit <= 0 || kvLimit <= 0 {
+		return kvLimit
+	}
+	mHeadCount := 1
+	if maskHeadStride > 0 {
+		mHeadCount = numQHeads
+	}
+	mRowCount := 1
+	if maskSeqStride > 0 {
+		mRowCount = qLimit
+	}
+	maxActive := 0
+	for h := range mHeadCount {
+		hOff := batchIdx*maskBatchStride + h*maskHeadStride
+		for r := mRowCount - 1; r >= 0; r-- {
+			rowOff := hOff + r*maskSeqStride
+			ki := kvLimit
+			for ki-8 >= maxActive {
+				if *(*uint64)(unsafe.Pointer(&boolMask[rowOff+ki-8])) != 0 {
+					break
+				}
+				ki -= 8
+			}
+			for ki > maxActive {
+				ki--
+				if boolMask[rowOff+ki] {
+					maxActive = ki + 1
+					break
+				}
+			}
+			if maxActive == kvLimit {
+				return kvLimit
+			}
+		}
+	}
+	return maxActive
+}
+
 func sdpaMultiHeadHalf[T any](
 	backend *gobackend.Backend,
 	query, key, value, mask, bias, output *gobackend.Buffer,
@@ -1240,12 +1287,59 @@ func sdpaMultiHeadHalf[T any](
 	} else if handled {
 		return nil
 	}
+
+	// Compute tight per-batch effective KV limits from keyValueSeqLen, causal mask,
+	// and boolean attention mask so pre-allocated KV caches (e.g. past_present_share_buffer)
+	// convert and scan only the active KV prefix instead of the full cache capacity.
+	var effKVBuf [8]int32
+	var effKVLimits []int32
+	if info.batchSize <= len(effKVBuf) {
+		effKVLimits = effKVBuf[:info.batchSize]
+	} else {
+		effKVLimits = make([]int32, info.batchSize)
+	}
+	var rawBoolMask []bool
+	if mask != nil && mask.RawShape.DType == dtypes.Bool {
+		rawBoolMask = mask.Flat.([]bool)
+	}
+	maxEffKV := 0
+	trimmedKV := false
+	for b := range info.batchSize {
+		qLim := info.seqLen
+		if len(querySeqLen) > 0 {
+			qLim = max(0, min(int(querySeqLen[b]), info.seqLen))
+		}
+		kvLim := info.kvLen
+		if len(keyValueSeqLen) > 0 {
+			kvLim = max(0, min(int(keyValueSeqLen[b]), info.kvLen))
+		}
+		if data.causal && qLim < kvLim {
+			kvLim = qLim
+		}
+		if len(rawBoolMask) > 0 && kvLim > 0 {
+			kvLim = sdpaBoolMaskActiveKV(
+				rawBoolMask, b, maskBatchStride, maskHeadStride, maskSeqStride,
+				info.numKVHeads*info.groupSize, qLim, kvLim,
+			)
+		}
+		effKVLimits[b] = int32(kvLim)
+		if kvLim > maxEffKV {
+			maxEffKV = kvLim
+		}
+		if kvLim < info.kvLen {
+			trimmedKV = true
+		}
+	}
+	if trimmedKV {
+		keyValueSeqLen = effKVLimits
+	}
+
 	localQOut := !data.causal || info.numQBlocks == 1
 	// Keep K/V conversion inside each worker's L1/L2 scratch when a single Q-block
-	// covers the head, or when each KV head fits comfortably in L1/L2 (<= 128 KB F32)
+	// covers the head, or when each active KV head fits comfortably in L1/L2 (<= 128 KB F32)
 	// and fan-out duplication is modest, eliminating global kF32/vF32 allocations
 	// and the upfront conversion barrier.
-	kvHeadElems := info.kvLen * info.headDim
+	kvHeadElems := maxEffKV * info.headDim
 	localKV := localQOut && (info.numQBlocks == 1 || (info.numQBlocks <= 32 && kvHeadElems <= 32768))
 
 	var qF32, kF32, vF32, outF32 *gobackend.Buffer
@@ -1285,27 +1379,42 @@ func sdpaMultiHeadHalf[T any](
 		kSrc := key.Flat.([]T)
 		vDst := vF32.Flat.([]float32)
 		vSrc := value.Flat.([]T)
-		// When batchSize == 1 and keyValueSeqLen limits the active KV prefix on a contiguous
-		// sequence layout (BSHD or BHSD with numKVHeads == 1), convert only the active prefix
-		// instead of the full pre-allocated KV cache capacity.
-		if info.batchSize == 1 && len(keyValueSeqLen) > 0 &&
-			(data.axesLayout == compute.AttentionAxesLayoutBSHD || info.numKVHeads == 1) {
-			activeKV := max(0, min(int(keyValueSeqLen[0]), info.kvLen))
-			if data.causal && info.seqLen < activeKV {
-				activeKV = info.seqLen
+		if trimmedKV {
+			if data.axesLayout == compute.AttentionAxesLayoutBSHD || info.numKVHeads == 1 {
+				for b := range info.batchSize {
+					activeElems := int(effKVLimits[b]) * info.kvSeqStride
+					if activeElems == 0 {
+						continue
+					}
+					off := b * info.kvBatchStride
+					pairs = append(pairs,
+						sdpaHalfToF32Pair[T]{dst: kDst[off : off+activeElems], src: kSrc[off : off+activeElems]},
+						sdpaHalfToF32Pair[T]{dst: vDst[off : off+activeElems], src: vSrc[off : off+activeElems]},
+					)
+				}
+			} else {
+				// BHSD with multiple KV heads: convert only [0..activeKV) for each (batch, kvHead).
+				for b := range info.batchSize {
+					activeElems := int(effKVLimits[b]) * info.headDim
+					if activeElems == 0 {
+						continue
+					}
+					bOff := b * info.kvBatchStride
+					for h := range info.numKVHeads {
+						off := bOff + h*info.kvHeadStride
+						pairs = append(pairs,
+							sdpaHalfToF32Pair[T]{dst: kDst[off : off+activeElems], src: kSrc[off : off+activeElems]},
+							sdpaHalfToF32Pair[T]{dst: vDst[off : off+activeElems], src: vSrc[off : off+activeElems]},
+						)
+					}
+				}
 			}
-			activeElems := activeKV * info.kvSeqStride
-			if activeElems < len(kSrc) {
-				kDst = kDst[:activeElems]
-				kSrc = kSrc[:activeElems]
-				vDst = vDst[:activeElems]
-				vSrc = vSrc[:activeElems]
-			}
+		} else {
+			pairs = append(pairs,
+				sdpaHalfToF32Pair[T]{dst: kDst, src: kSrc},
+				sdpaHalfToF32Pair[T]{dst: vDst, src: vSrc},
+			)
 		}
-		pairs = append(pairs,
-			sdpaHalfToF32Pair[T]{dst: kDst, src: kSrc},
-			sdpaHalfToF32Pair[T]{dst: vDst, src: vSrc},
-		)
 	}
 
 	maskF32 := mask
@@ -1372,7 +1481,7 @@ func sdpaMultiHeadHalf[T any](
 	qBlockMaxElems := info.groupSize * info.qBlockSize * info.headDim
 	kvBlockElems := 0
 	if localKV {
-		kvBlockElems = info.kvLen * info.headDim
+		kvBlockElems = maxEffKV * info.headDim
 	}
 	workerTotalElems := info.scratchSize + 2*qBlockMaxElems + 2*kvBlockElems
 	workerScratchShape := shapes.Make(dtypes.Float32, workerTotalElems)

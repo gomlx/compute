@@ -139,8 +139,16 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 	}
 
 	// Fuse single-consumer FusedDense(ActivationNone) + FusedActivation(cfg) pairs
-	// into a single FusedDense(cfg) with a zero-cost pass-through FusedActivation(None).
-	fe.fuseSingleConsumerDenseActivations()
+	// and decomposed SiLU patterns Mul(x, Logistic(x)) into a single FusedDense(cfg).
+	if fe.fuseSingleConsumerDenseActivations() {
+		clear(fe.NumUses)
+		for i := range fe.Dependents {
+			fe.Dependents[i] = fe.Dependents[i][:0]
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
 
 	// Fuse single-consumer Add(x, residual) + FusedLayerNorm pairs into FusedLayerNorm
 	// with an extra residual input, eliminating the intermediate Add node and buffer.
@@ -266,50 +274,160 @@ type FusedActivationSource interface {
 	MarkFusedIntoInput()
 }
 
-// fuseSingleConsumerDenseActivations fuses FusedDense(ActivationNone) -> [Reshape*] -> FusedActivation(cfg)
-// when the FusedDense node (and any intervening shape-only Reshape/DynamicReshape views) has only a single
-// consumer and is not a function output (so no FusedActivationVJP or other node ever reads the pre-activation tensor).
-func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() {
+// fuseSingleConsumerDenseActivations fuses:
+//  1. FusedDense/FusedQuantizedDense(ActivationNone) -> [Reshape*] -> FusedActivation(cfg)
+//     when the dense node and intervening views have a single consumer and are not function outputs.
+//  2. Decomposed SiLU patterns FusedDense/FusedQuantizedDense(ActivationNone) -> [Reshape*] -> x -> Mul(x, Logistic(x))
+//     (or Mul(x, FusedActivation(Sigmoid, x))), absorbing ActivationSilu into the dense op and dead-eliminating
+//     both the sigmoid and multiply nodes.
+//
+// Returns true if any graph edges were rewired (requiring NumUses/Dependents recount).
+func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
+	rewired := false
+	f := fe.Function
 	for nodeIdx := range fe.NumNodesToProcess {
 		if fe.NumUses[nodeIdx] == 0 {
 			continue
 		}
-		actNode := fe.Function.Nodes[nodeIdx]
-		if actNode.OpType != compute.OpTypeFusedActivation || len(actNode.Inputs) != 1 {
+		node := f.Nodes[nodeIdx]
+
+		// Pattern 1: FusedDense/FusedQuantizedDense -> [Reshape*] -> FusedActivation(cfg)
+		if node.OpType == compute.OpTypeFusedActivation && len(node.Inputs) == 1 {
+			actSource, ok1 := node.Data.(FusedActivationSource)
+			if !ok1 {
+				continue
+			}
+			cfg := actSource.ActivationConfig()
+			consumerIdx := nodeIdx
+			denseNode := node.Inputs[0]
+			// Elementwise activations commute with shape-only views (Reshape / DynamicReshape).
+			for cfg.Type != compute.ActivationSwiGLU &&
+				(denseNode.OpType == compute.OpTypeReshape || denseNode.OpType == compute.OpTypeDynamicReshape) &&
+				len(denseNode.Inputs) >= 1 &&
+				fe.NumUses[denseNode.Index] == 1 &&
+				len(fe.Dependents[denseNode.Index]) == 1 &&
+				fe.Dependents[denseNode.Index][0] == consumerIdx {
+				consumerIdx = denseNode.Index
+				denseNode = denseNode.Inputs[0]
+			}
+			if denseNode.OpType != compute.OpTypeFusedDense && denseNode.OpType != compute.OpTypeFusedQuantizedDense {
+				continue
+			}
+			// Ensure consumerIdx is the sole consumer of denseNode (and denseNode is not in fe.OutputNodes).
+			if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != consumerIdx {
+				continue
+			}
+			denseTarget, ok2 := denseNode.Data.(FusedDenseActivationTarget)
+			if !ok2 {
+				continue
+			}
+			if denseTarget.TryFuseActivation(cfg) {
+				actSource.MarkFusedIntoInput()
+			}
 			continue
 		}
-		actSource, ok1 := actNode.Data.(FusedActivationSource)
-		if !ok1 {
+
+		// Pattern 2: decomposed SiLU: Mul(x, Logistic(x)) or Mul(Logistic(x), x)
+		// (also accepts FusedActivation(Sigmoid, x) in place of Logistic(x)).
+		if node.OpType != compute.OpTypeMul || len(node.Inputs) != 2 {
 			continue
 		}
-		cfg := actSource.ActivationConfig()
-		consumerIdx := nodeIdx
-		denseNode := actNode.Inputs[0]
-		// Elementwise activations commute with shape-only views (Reshape / DynamicReshape).
-		for cfg.Type != compute.ActivationSwiGLU &&
-			(denseNode.OpType == compute.OpTypeReshape || denseNode.OpType == compute.OpTypeDynamicReshape) &&
-			len(denseNode.Inputs) >= 1 &&
-			fe.NumUses[denseNode.Index] == 1 &&
-			len(fe.Dependents[denseNode.Index]) == 1 &&
-			fe.Dependents[denseNode.Index][0] == consumerIdx {
-			consumerIdx = denseNode.Index
+		isSigmoidOf := func(sig, x *Node) bool {
+			if sig == nil || len(sig.Inputs) != 1 || sig.Inputs[0] != x {
+				return false
+			}
+			if sig.OpType == compute.OpTypeLogistic {
+				return true
+			}
+			if sig.OpType == compute.OpTypeFusedActivation {
+				if src, ok := sig.Data.(FusedActivationSource); ok && src.ActivationConfig().Type == compute.ActivationSigmoid {
+					return true
+				}
+			}
+			return false
+		}
+		var xNode, sigNode *Node
+		if isSigmoidOf(node.Inputs[1], node.Inputs[0]) {
+			xNode, sigNode = node.Inputs[0], node.Inputs[1]
+		} else if isSigmoidOf(node.Inputs[0], node.Inputs[1]) {
+			xNode, sigNode = node.Inputs[1], node.Inputs[0]
+		} else {
+			continue
+		}
+		if xNode.Shape.DType != node.Shape.DType || !xNode.Shape.EqualDimensions(node.Shape) {
+			continue
+		}
+		// sigNode must be exclusively consumed by this Mul.
+		if fe.NumUses[sigNode.Index] != 1 || len(fe.Dependents[sigNode.Index]) != 1 || fe.Dependents[sigNode.Index][0] != nodeIdx {
+			continue
+		}
+		// xNode must be exclusively consumed by sigNode and this Mul (not a function output or closure capture).
+		if fe.NumUses[xNode.Index] != 2 || len(fe.Dependents[xNode.Index]) != 2 {
+			continue
+		}
+		d0, d1 := fe.Dependents[xNode.Index][0], fe.Dependents[xNode.Index][1]
+		if !((d0 == sigNode.Index && d1 == nodeIdx) || (d0 == nodeIdx && d1 == sigNode.Index)) {
+			continue
+		}
+		// Ensure mulNode is not captured by a closure.
+		outCount := 0
+		for _, out := range f.Outputs {
+			if out == node {
+				outCount++
+			}
+		}
+		if fe.NumUses[nodeIdx] != len(fe.Dependents[nodeIdx])+outCount {
+			continue
+		}
+
+		// Walk through any single-consumer Reshape/DynamicReshape views above xNode.
+		denseNode := xNode
+		if denseNode.OpType == compute.OpTypeReshape || denseNode.OpType == compute.OpTypeDynamicReshape {
+			consumerIdx := denseNode.Index
 			denseNode = denseNode.Inputs[0]
+			for (denseNode.OpType == compute.OpTypeReshape || denseNode.OpType == compute.OpTypeDynamicReshape) &&
+				len(denseNode.Inputs) >= 1 &&
+				fe.NumUses[denseNode.Index] == 1 &&
+				len(fe.Dependents[denseNode.Index]) == 1 &&
+				fe.Dependents[denseNode.Index][0] == consumerIdx {
+				consumerIdx = denseNode.Index
+				denseNode = denseNode.Inputs[0]
+			}
+			if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != consumerIdx {
+				continue
+			}
 		}
 		if denseNode.OpType != compute.OpTypeFusedDense && denseNode.OpType != compute.OpTypeFusedQuantizedDense {
 			continue
 		}
-		// Ensure consumerIdx is the sole consumer of denseNode (and denseNode is not in fe.OutputNodes).
-		if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != consumerIdx {
+		denseTarget, ok := denseNode.Data.(FusedDenseActivationTarget)
+		if !ok {
 			continue
 		}
-		denseTarget, ok2 := denseNode.Data.(FusedDenseActivationTarget)
-		if !ok2 {
+		if !denseTarget.TryFuseActivation(compute.ActivationConfig{Type: compute.ActivationSilu}) {
 			continue
 		}
-		if denseTarget.TryFuseActivation(cfg) {
-			actSource.MarkFusedIntoInput()
+
+		// Rewire all consumers and function outputs of mulNode directly to xNode.
+		for _, depIdx := range fe.Dependents[nodeIdx] {
+			depNode := f.Nodes[depIdx]
+			if depNode == nil {
+				continue
+			}
+			for k, in := range depNode.Inputs {
+				if in == node {
+					depNode.Inputs[k] = xNode
+				}
+			}
 		}
+		for i, out := range f.Outputs {
+			if out == node {
+				f.Outputs[i] = xNode
+			}
+		}
+		rewired = true
 	}
+	return rewired
 }
 
 // FusedDenseMultiSibling is implemented by nodeFusedDense so compile-time graph

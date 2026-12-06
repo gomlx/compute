@@ -247,3 +247,14 @@ Target workload: `KnightsAnalytics/qwen3-4B-int4` (ONNX `MatMulNBits` → `Quant
   - Decode: `22.03 tok/s` → **`24.20 tok/s`** (**`+9.85%`**, **`+61.0%` faster than ORT `15.03 tok/s`**, `54.7 GB/s` effective end-to-end = `90.6%` of DDR5 ceiling!)
   - Decode CPU: `184.3 ms/tok` → **`167.9 ms/tok`** (`avg_cores = 4.06`, **`13.3×` less CPU than ORT**)
   - Parity: improved `252/256 (98.44%)` → **`254/256 (99.22%)`** (exact F32 `SymOffset * d_w` avoids F16 rounding of `m_w`).
+
+### Optimization 4: Zero-Copy `Bitcast` Views + Active-Prefix `BHSD` Half-Precision `SDPA` + Decomposed `SiLU` Fusion (`Mul(x, Logistic(x))`)
+
+- **Zero-copy `execBitcast` view (`internal/gobackend/ops/bitcast.go`):** When `Bitcast` has compatible Go backing storage (e.g. `Uint8 ↔ Uint4/Int4/Uint2/Int2`) and the input is non-owned (e.g. `OpTypeConstant` weights), return a zero-copy `src.NewView(node.Shape)` instead of copying the buffer via `runtime.memmove`. Eliminates `2.26 GB` of eager `Bitcast` weight copies during first-run warmup (`MaxRSS` `6.4 → 5.8 GiB`, `runtime.memmove` cut in half).
+- **Active-prefix `SDPA` half-precision KV conversion (`internal/gobackend/fusedops/sdpa.go`):** `sdpaMultiHeadHalf` now scans boolean masks (8-byte word scan) and `keyValueSeqLen` up front to tighten per-batch `effKVLimits` before choosing `localKV` and before converting K/V, and trims per-head `[0..activeKV)` slices on `BHSD` (not just `BSHD` / single-head). On pre-allocated KV caches (`past_present_share_buffer=true`), short/medium prefills (`S <= 256`) stay L1/L2-local (`localKV=true`), completely eliminating global `kF32`/`vF32` allocation and conversion (`sdpaConvertHalfInputsToF32` `0.40s → 0s`), while long prefills convert only active prefix slots per KV head.
+- **Decomposed `SiLU` fusion (`internal/gobackend/executable.go`):** Extended `fuseSingleConsumerDenseActivations` to detect ONNX-style `Mul(x, Logistic(x))` / `Mul(Logistic(x), x)` (and `FusedActivation(Sigmoid, x)`), absorbing `ActivationSilu` directly into `FusedDense` / `FusedQuantizedDense` (through optional `Reshape` chains) and dead-eliminating both `Logistic` and `Mul` nodes (72 fewer ops/token on Qwen3-4B; `SiLU` now executes in F32 inside the `gate+up` output tile before F16 conversion).
+- **Result (`-n=4 -gen_tokens=64`, 3 warm examples):**
+  - Prefill: `269.8ms (248.35 tok/s)` → **`228.8ms (292.80 tok/s)`** (**`+17.9%`**, **`+55.6%` faster than ORT `188.19 tok/s`**)
+  - Decode: `24.20 tok/s` → **`24.37 tok/s`** (**`+62.1%` faster than ORT `15.03 tok/s`**)
+  - Decode CPU: `167.9 ms/tok` → **`166.6 ms/tok`** (`avg_cores = 4.06`, **`13.4×` less CPU than ORT**)
+  - MaxRSS: `6.4 GiB` → **`5.8 GiB`**.

@@ -2541,3 +2541,151 @@ func TestQuantLinearSiblingFusion(t *testing.T) {
 		})
 	}
 }
+
+// TestFusedQuantizedDenseDecomposedSiLUFusion verifies that ONNX-style decomposed SiLU
+// patterns Mul(x, Logistic(x)) and Mul(Logistic(x), x) (including through Reshape and
+// combined with gate+up sibling fusion) are absorbed into FusedQuantizedDense as ActivationSilu.
+func TestFusedQuantizedDenseDecomposedSiLUFusion(t *testing.T) {
+	b, err := gobackend.New("quantized_cache=always")
+	if err != nil {
+		t.Fatalf("gobackend.New: %v", err)
+	}
+	defer b.Finalize()
+
+	const (
+		M      = 4
+		K      = 128
+		N      = 64
+		kBlock = 32
+		numBlk = K / kBlock
+	)
+
+	packed := make([]uint8, N*K/2)
+	scales := make([]float32, N*numBlk)
+	for i := range scales {
+		scales[i] = 0.02 + float32(i%9)*0.004
+	}
+	for i := range packed {
+		packed[i] = uint8((i*7+3)&0x0F) | (uint8((i*11+5)&0x0F) << 4)
+	}
+
+	for _, reverseOrder := range []bool{false, true} {
+		name := "Mul_x_Logistic"
+		if reverseOrder {
+			name = "Mul_Logistic_x"
+		}
+		t.Run(name, func(t *testing.T) {
+			builder := b.Builder(name)
+			fn := builder.Main()
+			xParam, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+			wBuf, _ := b.BufferFromFlatData(0, append([]uint8(nil), packed...), shapes.Make(dtypes.Uint4, N, K))
+			scBuf, _ := b.BufferFromFlatData(0, append([]float32(nil), scales...), shapes.Make(dtypes.Float32, N, numBlk))
+			zpBuf, _ := b.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+			wConst, _ := fn.ConstantFromBuffer(wBuf, true)
+			scConst, _ := fn.ConstantFromBuffer(scBuf, true)
+			zpConst, _ := fn.ConstantFromBuffer(zpBuf, true)
+
+			denseOut, err := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:    compute.QuantLinear,
+					Scale:     scConst,
+					ZeroPoint: zpConst,
+					BlockAxis: 1,
+					BlockSize: kBlock,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reshaped, err := fn.Reshape(denseOut, 2, 2, N)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig, err := fn.Logistic(reshaped)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mul compute.Value
+			if reverseOrder {
+				mul, err = fn.Mul(sig, reshaped)
+			} else {
+				mul, err = fn.Mul(reshaped, sig)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = fn.Return([]compute.Value{mul}, nil)
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exec.Finalize()
+
+			qd := denseOut.(*gobackend.Node).Data.(*nodeFusedQuantizedDense)
+			if qd.activation.Type != compute.ActivationSilu {
+				t.Fatalf("expected decomposed SiLU to be fused into FusedQuantizedDense, got %v", qd.activation.Type)
+			}
+
+			// Reference graph using explicit ActivationSilu.
+			rb := b.Builder(name + "_ref")
+			rfn := rb.Main()
+			rx, _ := rfn.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+			rwBuf, _ := b.BufferFromFlatData(0, append([]uint8(nil), packed...), shapes.Make(dtypes.Uint4, N, K))
+			rscBuf, _ := b.BufferFromFlatData(0, append([]float32(nil), scales...), shapes.Make(dtypes.Float32, N, numBlk))
+			rzpBuf, _ := b.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+			rwC, _ := rfn.ConstantFromBuffer(rwBuf, true)
+			rscC, _ := rfn.ConstantFromBuffer(rscBuf, true)
+			rzpC, _ := rfn.ConstantFromBuffer(rzpBuf, true)
+			rDense, err := rfn.FusedQuantizedDense(rx, rwC, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:    compute.QuantLinear,
+					Scale:     rscC,
+					ZeroPoint: rzpC,
+					BlockAxis: 1,
+					BlockSize: kBlock,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+				Activation:      compute.ActivationConfig{Type: compute.ActivationSilu},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rReshaped, _ := rfn.Reshape(rDense, 2, 2, N)
+			_ = rfn.Return([]compute.Value{rReshaped}, nil)
+			refExec, err := rb.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refExec.Finalize()
+
+			xData := make([]float32, M*K)
+			for i := range xData {
+				xData[i] = float32(((i*13+7)%29)-14) * 0.05
+			}
+			xBuf, _ := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, M, K))
+			defer xBuf.Finalize()
+
+			gotOuts, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gotOuts[0].Finalize()
+			refOuts, err := refExec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refOuts[0].Finalize()
+
+			got := make([]float32, M*N)
+			want := make([]float32, M*N)
+			_ = gotOuts[0].ToFlatData(got)
+			_ = refOuts[0].ToFlatData(want)
+			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+				t.Fatalf("decomposed SiLU output mismatch:\n%s", diff)
+			}
+		})
+	}
+}
