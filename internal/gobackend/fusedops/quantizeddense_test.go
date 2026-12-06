@@ -1391,6 +1391,104 @@ func TestQuantizedCacheQuantLinearAndSupportConstants(t *testing.T) {
 		}
 	})
 
+	t.Run("QuantLinear_PerGraphScalarZP_CrossGraph", func(t *testing.T) {
+		// Regression test: two separate graphs (e.g. prefill & decode) sharing a donated
+		// packed Uint4 weight + Float16 scale, each constructing a fresh per-graph scalar
+		// zero-point Constant(uint8(8)), must produce identical ConstantIdentitySignature.
+		bRaw, err := gobackend.New("quantized_cache=balanced")
+		if err != nil {
+			t.Fatalf("gobackend.New failed: %+v", err)
+		}
+		defer bRaw.Finalize()
+
+		const (
+			K2     = 128
+			N2     = 64
+			groupK = 32
+		)
+		wPacked := make([]uint8, N2*(K2/2))
+		for i := range wPacked {
+			wPacked[i] = uint8(((i*7 + 3) & 0x0F) | (((i*11 + 5) & 0x0F) << 4))
+		}
+		wBuf, _ := bRaw.BufferFromFlatData(0, wPacked, shapes.Make(dtypes.Uint8, N2, K2/2))
+		sData := make([]float16.Float16, N2*(K2/groupK))
+		for i := range sData {
+			sData[i] = float16.FromFloat32(0.05)
+		}
+		sBuf, _ := bRaw.BufferFromFlatData(0, sData, shapes.Make(dtypes.Float16, N2, K2/groupK))
+
+		var wShared, sShared compute.Value
+		var execs []compute.Executable
+		defer func() {
+			for _, ex := range execs {
+				ex.Finalize()
+			}
+		}()
+		compileAndRun := func(M int) []float32 {
+			bldr := bRaw.Builder(fmt.Sprintf("scalar_zp_M%d", M))
+			fn := bldr.Main()
+			px, _ := fn.Parameter("x", shapes.Make(dtypes.Float16, M, K2), nil)
+			if wShared == nil {
+				wShared, err = fn.ConstantFromBuffer(wBuf, true)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(w): %+v", err)
+				}
+				sShared, err = fn.ConstantFromBuffer(sBuf, true)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(s): %+v", err)
+				}
+			}
+			cwBit, _ := fn.Bitcast(wShared, dtypes.Uint4)
+			cw, _ := fn.Reshape(cwBit, N2, K2)
+			// Fresh per-graph scalar constant (distinct *ConstantData pointer each time).
+			czp, _ := fn.Constant([]uint8{8})
+			out, err := fn.FusedQuantizedDense(px, cw, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:    compute.QuantLinear,
+					Scale:     sShared,
+					ZeroPoint: czp,
+					BlockAxis: 1,
+					BlockSize: groupK,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+			})
+			if err != nil {
+				t.Fatalf("M=%d FusedQuantizedDense: %+v", M, err)
+			}
+			_ = fn.Return([]compute.Value{out}, nil)
+			exec, err := bldr.Compile()
+			if err != nil {
+				t.Fatalf("M=%d Compile failed: %+v", M, err)
+			}
+			execs = append(execs, exec)
+
+			xData := make([]float16.Float16, M*K2)
+			for i := range xData {
+				xData[i] = float16.FromFloat32(float32((i%11)-5) * 0.1)
+			}
+			xb, _ := bRaw.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float16, M, K2))
+			outs, err := exec.Execute([]compute.Buffer{xb}, []bool{true}, 0)
+			if err != nil {
+				t.Fatalf("M=%d Execute: %+v", M, err)
+			}
+			defer outs[0].Finalize()
+			f16Out := make([]float16.Float16, M*N2)
+			_ = outs[0].ToFlatData(f16Out)
+			res := make([]float32, len(f16Out))
+			for i, v := range f16Out {
+				res[i] = v.Float32()
+			}
+			return res
+		}
+
+		outPrefill := compileAndRun(4)
+		outDecode := compileAndRun(1)
+		if ok, diff := testutil.IsInDelta(outPrefill[:N2], outDecode, 1e-2); !ok {
+			t.Fatalf("prefill row 0 vs decode mismatch:\n%s", diff)
+		}
+	})
+
 	t.Run("QuantLinear_ModeB1_NoWeightCacheAndNoF32ScaleCache", func(t *testing.T) {
 		bRaw, err := gobackend.New("quantized_cache=always")
 		if err != nil {

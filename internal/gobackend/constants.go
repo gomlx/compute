@@ -56,6 +56,11 @@ type ConstantData struct {
 	// that produced cachedForm.
 	cachedFormSignature string
 
+	// smallValSig holds a value-based signature ("Const(shape=vals)") for small constants (<= 16 elements)
+	// so distinct per-graph scalar/tiny constant instances with identical values share the same
+	// cross-graph caching signature even after rawBuffer is released.
+	smallValSig string
+
 	// forceCache indicates that a consumer op should populate cachedForm on the first execution
 	// (e.g., even for small batch sizes in DotGeneral, unless ForceSmallVariant is active in tests).
 	forceCache atomic.Bool
@@ -82,6 +87,9 @@ func NewConstantData(backend *Backend, shape shapes.Shape, flat any) (*ConstantD
 	cd := &ConstantData{
 		backend: backend,
 		shape:   shape.Clone(),
+	}
+	if shape.Size() <= 16 {
+		cd.smallValSig = fmt.Sprintf("Const(%s=%v)", shape, buf.Flat)
 	}
 	cd.rawBuffer.Store(buf)
 	return cd, nil
@@ -114,6 +122,9 @@ func NewConstantDataFromBuffer(backend *Backend, buf *Buffer, donate bool) (*Con
 		shape:             adopted.RawShape.Clone(),
 		isRawBufferPinned: !donate,
 		isExternalRaw:     !donate,
+	}
+	if adopted.RawShape.Size() <= 16 {
+		cd.smallValSig = fmt.Sprintf("Const(%s=%v)", adopted.RawShape, adopted.Flat)
 	}
 	cd.rawBuffer.Store(adopted)
 	return cd, nil
@@ -648,6 +659,9 @@ func ConstantIdentitySignature(node *Node) (string, bool) {
 		if !ok || cd == nil {
 			return "", false
 		}
+		if cd.smallValSig != "" {
+			return cd.smallValSig, true
+		}
 		return fmt.Sprintf("Const(%s,%p)", cd.shape, cd), true
 	}
 	if !node.IsConstant() || node.Shape.IsDynamic() || node.IsMultiOutputs() || len(node.CapturedInputs) > 0 {
@@ -688,8 +702,8 @@ func constantSubgraphExprSignature(node, targetConst *Node) (string, bool) {
 			return "", false
 		}
 		// Include small scalar/vector constant values in signature if available.
-		if buf := cd.Buffer(); buf != nil && cd.shape.Size() <= 16 {
-			return fmt.Sprintf("Const(%s=%v)", cd.shape, buf.Flat), true
+		if cd.smallValSig != "" {
+			return cd.smallValSig, true
 		}
 		return fmt.Sprintf("Const(%s,%p)", cd.shape, cd), true
 	}
