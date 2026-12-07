@@ -561,37 +561,36 @@ func GeluExactAVX2(in, out []float32) {
 }
 
 // Half-precision implementations:
-const halfChunk = 64
+const halfChunk = 256
 
-func reluBF16AVX2(data []bfloat16.BFloat16) {
+func applyBF16AVX2(data []bfloat16.BFloat16, fn func([]float32)) {
+	conv := gobackend.ActiveHalfSliceConverters()
 	var buf [halfChunk]float32
 	for i := 0; i < len(data); i += halfChunk {
 		end := min(i+halfChunk, len(data))
 		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		ReluAVX2(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
+		b := buf[:len(chunk)]
+		conv.BFloat16ToFloat32(b, chunk)
+		fn(b)
+		conv.Float32ToBFloat16(chunk, b)
 	}
 }
 
-func hardSwishBF16AVX2(data []bfloat16.BFloat16) {
+func applyF16AVX2(data []float16.Float16, fn func([]float32)) {
+	conv := gobackend.ActiveHalfSliceConverters()
 	var buf [halfChunk]float32
 	for i := 0; i < len(data); i += halfChunk {
 		end := min(i+halfChunk, len(data))
 		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		HardSwishAVX2(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
+		b := buf[:len(chunk)]
+		conv.Float16ToFloat32(b, chunk)
+		fn(b)
+		conv.Float32ToFloat16(chunk, b)
 	}
 }
+
+func reluBF16AVX2(data []bfloat16.BFloat16)      { applyBF16AVX2(data, ReluAVX2) }
+func hardSwishBF16AVX2(data []bfloat16.BFloat16) { applyBF16AVX2(data, HardSwishAVX2) }
 
 func packBF16AVX2(evenRes, oddRes archsimd.Float32x8) archsimd.Uint32x8 {
 	evenBits := evenRes.ToBits()
@@ -709,50 +708,9 @@ func SiluVJPAVX2BF16(y, x, dOutput, dx []bfloat16.BFloat16) {
 	}
 }
 
-func tanhBF16AVX2(data []bfloat16.BFloat16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		TanhAVX2(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func reluF16AVX2(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		ReluAVX2(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func hardSwishF16AVX2(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		HardSwishAVX2(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
+func tanhBF16AVX2(data []bfloat16.BFloat16)   { applyBF16AVX2(data, TanhAVX2) }
+func reluF16AVX2(data []float16.Float16)      { applyF16AVX2(data, ReluAVX2) }
+func hardSwishF16AVX2(data []float16.Float16) { applyF16AVX2(data, HardSwishAVX2) }
 
 func siluF16AVX2(data []float16.Float16) {
 	SiluAVX2F16(data, data)
@@ -843,20 +801,7 @@ func SiluVJPAVX2F16(y, x, dOutput, dx []float16.Float16) {
 	}
 }
 
-func tanhF16AVX2(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		TanhAVX2(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
+func tanhF16AVX2(data []float16.Float16) { applyF16AVX2(data, TanhAVX2) }
 
 // -----------------------------------------------------------------------------
 // Float64 Vector Math & GELU Operations (AVX2)

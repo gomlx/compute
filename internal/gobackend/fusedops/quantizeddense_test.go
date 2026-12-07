@@ -5,6 +5,7 @@ package fusedops
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 
@@ -1391,6 +1392,104 @@ func TestQuantizedCacheQuantLinearAndSupportConstants(t *testing.T) {
 		}
 	})
 
+	t.Run("QuantLinear_PerGraphScalarZP_CrossGraph", func(t *testing.T) {
+		// Regression test: two separate graphs (e.g. prefill & decode) sharing a donated
+		// packed Uint4 weight + Float16 scale, each constructing a fresh per-graph scalar
+		// zero-point Constant(uint8(8)), must produce identical ConstantIdentitySignature.
+		bRaw, err := gobackend.New("quantized_cache=balanced")
+		if err != nil {
+			t.Fatalf("gobackend.New failed: %+v", err)
+		}
+		defer bRaw.Finalize()
+
+		const (
+			K2     = 128
+			N2     = 64
+			groupK = 32
+		)
+		wPacked := make([]uint8, N2*(K2/2))
+		for i := range wPacked {
+			wPacked[i] = uint8(((i*7 + 3) & 0x0F) | (((i*11 + 5) & 0x0F) << 4))
+		}
+		wBuf, _ := bRaw.BufferFromFlatData(0, wPacked, shapes.Make(dtypes.Uint8, N2, K2/2))
+		sData := make([]float16.Float16, N2*(K2/groupK))
+		for i := range sData {
+			sData[i] = float16.FromFloat32(0.05)
+		}
+		sBuf, _ := bRaw.BufferFromFlatData(0, sData, shapes.Make(dtypes.Float16, N2, K2/groupK))
+
+		var wShared, sShared compute.Value
+		var execs []compute.Executable
+		defer func() {
+			for _, ex := range execs {
+				ex.Finalize()
+			}
+		}()
+		compileAndRun := func(M int) []float32 {
+			bldr := bRaw.Builder(fmt.Sprintf("scalar_zp_M%d", M))
+			fn := bldr.Main()
+			px, _ := fn.Parameter("x", shapes.Make(dtypes.Float16, M, K2), nil)
+			if wShared == nil {
+				wShared, err = fn.ConstantFromBuffer(wBuf, true)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(w): %+v", err)
+				}
+				sShared, err = fn.ConstantFromBuffer(sBuf, true)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(s): %+v", err)
+				}
+			}
+			cwBit, _ := fn.Bitcast(wShared, dtypes.Uint4)
+			cw, _ := fn.Reshape(cwBit, N2, K2)
+			// Fresh per-graph scalar constant (distinct *ConstantData pointer each time).
+			czp, _ := fn.Constant([]uint8{8})
+			out, err := fn.FusedQuantizedDense(px, cw, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:    compute.QuantLinear,
+					Scale:     sShared,
+					ZeroPoint: czp,
+					BlockAxis: 1,
+					BlockSize: groupK,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+			})
+			if err != nil {
+				t.Fatalf("M=%d FusedQuantizedDense: %+v", M, err)
+			}
+			_ = fn.Return([]compute.Value{out}, nil)
+			exec, err := bldr.Compile()
+			if err != nil {
+				t.Fatalf("M=%d Compile failed: %+v", M, err)
+			}
+			execs = append(execs, exec)
+
+			xData := make([]float16.Float16, M*K2)
+			for i := range xData {
+				xData[i] = float16.FromFloat32(float32((i%11)-5) * 0.1)
+			}
+			xb, _ := bRaw.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float16, M, K2))
+			outs, err := exec.Execute([]compute.Buffer{xb}, []bool{true}, 0)
+			if err != nil {
+				t.Fatalf("M=%d Execute: %+v", M, err)
+			}
+			defer outs[0].Finalize()
+			f16Out := make([]float16.Float16, M*N2)
+			_ = outs[0].ToFlatData(f16Out)
+			res := make([]float32, len(f16Out))
+			for i, v := range f16Out {
+				res[i] = v.Float32()
+			}
+			return res
+		}
+
+		outPrefill := compileAndRun(4)
+		outDecode := compileAndRun(1)
+		if ok, diff := testutil.IsInDelta(outPrefill[:N2], outDecode, 1e-2); !ok {
+			t.Fatalf("prefill row 0 vs decode mismatch:\n%s", diff)
+		}
+	})
+
 	t.Run("QuantLinear_ModeB1_NoWeightCacheAndNoF32ScaleCache", func(t *testing.T) {
 		bRaw, err := gobackend.New("quantized_cache=always")
 		if err != nil {
@@ -1949,6 +2048,643 @@ func TestFusedQuantizedDenseReshapeActivationFusion(t *testing.T) {
 			}
 			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
 				t.Fatalf("fused output mismatch:\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestQuantLinearCompactPanelFormats verifies that QuantLinear selects compact
+// F16-scale panel formats (QuantizedPanelUint4F16 for 4/2-bit, QuantizedPanelUint8F16Sym
+// for symmetric 8-bit, QuantizedPanelUint8F16 for asymmetric 8-bit) and matches
+// reference dequantized float32 matmul across both M=1 and M>1, Layouts, and tail shapes.
+func TestQuantLinearCompactPanelFormats(t *testing.T) {
+	b, err := gobackend.New("quantized_cache=always")
+	if err != nil {
+		t.Fatalf("gobackend.New: %v", err)
+	}
+	defer b.Finalize()
+
+	runCase := func(
+		t *testing.T,
+		dt dtypes.DType,
+		layout compute.DenseLayout,
+		M, K, N, kBlock int,
+		withZP bool,
+		scalarZP bool,
+		wantFmt gobackend.QuantizedPanelFormat,
+	) {
+		t.Helper()
+		numBlocks := (K + kBlock - 1) / kBlock
+		isIO := layout == compute.DenseLayoutInputOutputs
+
+		// Build deterministic quantized weights + float32 reference weights [N, K] or [K, N].
+		var wFlat any
+		var wShape shapes.Shape
+		wF32Ref := make([]float32, K*N) // indexed [k*N + n]
+
+		scaleCount := N * numBlocks
+		scales := make([]float32, scaleCount)
+		for i := range scales {
+			scales[i] = 0.02 + float32((i*7)%13)*0.005
+		}
+		var zpU8 []uint8
+		if withZP {
+			if scalarZP {
+				zpU8 = []uint8{8}
+			} else {
+				zpU8 = make([]uint8, scaleCount)
+				for i := range zpU8 {
+					if dt == dtypes.Uint4 {
+						zpU8[i] = uint8(5 + (i % 7))
+					} else {
+						zpU8[i] = uint8(110 + (i % 35))
+					}
+				}
+			}
+		}
+
+		getScale := func(k, n int) float32 {
+			blk := k / kBlock
+			if isIO {
+				return scales[blk*N+n]
+			}
+			return scales[n*numBlocks+blk]
+		}
+		getZP := func(k, n int) float32 {
+			if !withZP {
+				return 0
+			}
+			if scalarZP {
+				return float32(zpU8[0])
+			}
+			blk := k / kBlock
+			if isIO {
+				return float32(zpU8[blk*N+n])
+			}
+			return float32(zpU8[n*numBlocks+blk])
+		}
+
+		switch dt {
+		case dtypes.Uint4, dtypes.Int4:
+			var totalElems int
+			if isIO {
+				wShape = shapes.Make(dt, K, N)
+				totalElems = K * N
+			} else {
+				wShape = shapes.Make(dt, N, K)
+				totalElems = N * K
+			}
+			packed := make([]uint8, (totalElems+1)/2)
+			for idx := range totalElems {
+				var qVal int
+				var nib uint8
+				if dt == dtypes.Uint4 {
+					qVal = (idx*11 + 3) % 16
+					nib = uint8(qVal)
+				} else {
+					qVal = ((idx*11 + 3) % 16) - 8
+					nib = uint8(qVal) & 0x0F
+				}
+				if idx&1 == 0 {
+					packed[idx>>1] |= nib
+				} else {
+					packed[idx>>1] |= nib << 4
+				}
+				var k, n int
+				if isIO {
+					k, n = idx/N, idx%N
+				} else {
+					n, k = idx/K, idx%K
+				}
+				wF32Ref[k*N+n] = (float32(qVal) - getZP(k, n)) * getScale(k, n)
+			}
+			wFlat = packed
+
+		case dtypes.Uint8:
+			if isIO {
+				wShape = shapes.Make(dt, K, N)
+			} else {
+				wShape = shapes.Make(dt, N, K)
+			}
+			raw := make([]uint8, K*N)
+			for idx := range raw {
+				qVal := uint8((idx*17 + 5) % 251)
+				raw[idx] = qVal
+				var k, n int
+				if isIO {
+					k, n = idx/N, idx%N
+				} else {
+					n, k = idx/K, idx%K
+				}
+				wF32Ref[k*N+n] = (float32(qVal) - getZP(k, n)) * getScale(k, n)
+			}
+			wFlat = raw
+
+		case dtypes.Int8:
+			if isIO {
+				wShape = shapes.Make(dt, K, N)
+			} else {
+				wShape = shapes.Make(dt, N, K)
+			}
+			raw := make([]int8, K*N)
+			for idx := range raw {
+				qVal := int8(((idx*19 + 7) % 251) - 125)
+				raw[idx] = qVal
+				var k, n int
+				if isIO {
+					k, n = idx/N, idx%N
+				} else {
+					n, k = idx/K, idx%K
+				}
+				wF32Ref[k*N+n] = (float32(qVal) - getZP(k, n)) * getScale(k, n)
+			}
+			wFlat = raw
+		}
+
+		builder := b.Builder("compact_linear")
+		fn := builder.Main()
+		xParam, err := fn.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wBuf, err := b.BufferFromFlatData(0, wFlat, wShape)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wConst, err := fn.ConstantFromBuffer(wBuf, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var scShape shapes.Shape
+		var blockAxis int
+		if isIO {
+			scShape = shapes.Make(dtypes.Float32, numBlocks, N)
+			blockAxis = 0
+		} else {
+			scShape = shapes.Make(dtypes.Float32, N, numBlocks)
+			blockAxis = 1
+		}
+		scBuf, err := b.BufferFromFlatData(0, scales, scShape)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scConst, err := fn.ConstantFromBuffer(scBuf, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var zpConst compute.Value
+		if withZP {
+			var zpShape shapes.Shape
+			if scalarZP {
+				zpShape = shapes.Make(dtypes.Uint8)
+			} else {
+				zpShape = shapes.Make(dtypes.Uint8, scShape.Dimensions...)
+			}
+			zpBuf, zErr := b.BufferFromFlatData(0, zpU8, zpShape)
+			if zErr != nil {
+				t.Fatal(zErr)
+			}
+			zpConst, err = fn.ConstantFromBuffer(zpBuf, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		y, err := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+			WeightQuantization: &compute.Quantization{
+				Scheme:    compute.QuantLinear,
+				Scale:     scConst,
+				ZeroPoint: zpConst,
+				BlockAxis: blockAxis,
+				BlockSize: kBlock,
+			},
+			WeightLayout:    layout,
+			QuantizedMatmul: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		yNode := y.(*gobackend.Node)
+		qd := yNode.Data.(*nodeFusedQuantizedDense)
+		_, gotFmt, _, ok := linearPanelSpec(qd)
+		if !ok || gotFmt != wantFmt {
+			t.Fatalf("linearPanelSpec: got (fmt=%v, ok=%v), want (fmt=%v, ok=true)", gotFmt, ok, wantFmt)
+		}
+
+		if err := fn.Return([]compute.Value{y}, nil); err != nil {
+			t.Fatal(err)
+		}
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+
+		xData := make([]float32, M*K)
+		for i := range xData {
+			xData[i] = float32(((i*13+5)%31)-15) * 0.05
+		}
+		xBuf, err := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, M, K))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer xBuf.Finalize()
+
+		outs, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer outs[0].Finalize()
+		got := make([]float32, M*N)
+		if err := outs[0].ToFlatData(got); err != nil {
+			t.Fatal(err)
+		}
+
+		want := make([]float32, M*N)
+		for m := range M {
+			for n := range N {
+				var sum float64
+				for k := range K {
+					sum += float64(xData[m*K+k]) * float64(wF32Ref[k*N+n])
+				}
+				want[m*N+n] = float32(sum)
+			}
+		}
+
+		// Allow dynamic int8 activation quantization + float16 scale tolerance.
+		var maxAbs, maxErr float64
+		for i := range want {
+			if a := math.Abs(float64(want[i])); a > maxAbs {
+				maxAbs = a
+			}
+			if e := math.Abs(float64(want[i] - got[i])); e > maxErr {
+				maxErr = e
+			}
+		}
+		tol := 0.03*maxAbs + 0.05
+		if maxErr > tol {
+			t.Fatalf("maxErr=%g exceeds tol=%g (maxAbs=%g)", maxErr, tol, maxAbs)
+		}
+	}
+
+	t.Run("Uint4_OI_FastPacked_M1_ScalarZP", func(t *testing.T) {
+		runCase(t, dtypes.Uint4, compute.DenseLayoutOutputsInput, 1, 128, 48, 32, true, true, gobackend.QuantizedPanelUint4F16Sym)
+	})
+	t.Run("Uint4_OI_FastPacked_M9_BlockZP", func(t *testing.T) {
+		runCase(t, dtypes.Uint4, compute.DenseLayoutOutputsInput, 9, 128, 37, 32, true, false, gobackend.QuantizedPanelUint4F16)
+	})
+	t.Run("Int4_OI_FastPacked_M1", func(t *testing.T) {
+		runCase(t, dtypes.Int4, compute.DenseLayoutOutputsInput, 1, 128, 48, 32, false, false, gobackend.QuantizedPanelUint4F16Sym)
+	})
+	t.Run("Int4_OI_FastPacked_M7", func(t *testing.T) {
+		runCase(t, dtypes.Int4, compute.DenseLayoutOutputsInput, 7, 128, 35, 32, false, false, gobackend.QuantizedPanelUint4F16Sym)
+	})
+	t.Run("Uint4_OI_TailK_NonMultiple", func(t *testing.T) {
+		runCase(t, dtypes.Uint4, compute.DenseLayoutOutputsInput, 3, 82, 21, 32, true, true, gobackend.QuantizedPanelUint4F16)
+	})
+	t.Run("Uint4_IO_Generic_M4", func(t *testing.T) {
+		runCase(t, dtypes.Uint4, compute.DenseLayoutInputOutputs, 4, 128, 33, 32, true, true, gobackend.QuantizedPanelUint4F16Sym)
+	})
+	t.Run("Int8_OI_Sym_M5", func(t *testing.T) {
+		runCase(t, dtypes.Int8, compute.DenseLayoutOutputsInput, 5, 128, 36, 32, false, false, gobackend.QuantizedPanelUint8F16Sym)
+	})
+	t.Run("Uint8_OI_Sym_M1", func(t *testing.T) {
+		runCase(t, dtypes.Uint8, compute.DenseLayoutOutputsInput, 1, 128, 32, 32, false, false, gobackend.QuantizedPanelUint8F16Sym)
+	})
+	t.Run("Uint8_OI_Asym_M4", func(t *testing.T) {
+		runCase(t, dtypes.Uint8, compute.DenseLayoutOutputsInput, 4, 128, 36, 32, true, false, gobackend.QuantizedPanelUint8F16)
+	})
+
+	t.Run("BalancedCache_AdmitsLargeUint4Linear", func(t *testing.T) {
+		// K=2560, N=3584 -> raw Uint4 weight is 4.59 MB (> 4 MiB balanced threshold).
+		// With QuantizedPanelUint4F16 (1.11x raw <= 1.75x), balanced mode must cache it.
+		bBal, bErr := gobackend.New("quantized_cache=balanced")
+		if bErr != nil {
+			t.Fatalf("gobackend.New: %v", bErr)
+		}
+		defer bBal.Finalize()
+		const K, N, kBlock = 2560, 3584, 32
+		numBlocks := K / kBlock
+		builder := bBal.Builder("balanced_uint4")
+		fn := builder.Main()
+		xParam, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, 1, K), nil)
+		wBuf, _ := bBal.BufferFromFlatData(0, make([]uint8, N*K/2), shapes.Make(dtypes.Uint4, N, K))
+		scBuf, _ := bBal.BufferFromFlatData(0, make([]float32, N*numBlocks), shapes.Make(dtypes.Float32, N, numBlocks))
+		zpBuf, _ := bBal.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+		wConst, _ := fn.ConstantFromBuffer(wBuf, true)
+		scConst, _ := fn.ConstantFromBuffer(scBuf, true)
+		zpConst, _ := fn.ConstantFromBuffer(zpBuf, true)
+		y, yErr := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+			WeightQuantization: &compute.Quantization{
+				Scheme:    compute.QuantLinear,
+				Scale:     scConst,
+				ZeroPoint: zpConst,
+				BlockAxis: 1,
+				BlockSize: kBlock,
+			},
+			WeightLayout:    compute.DenseLayoutOutputsInput,
+			QuantizedMatmul: true,
+		})
+		if yErr != nil {
+			t.Fatal(yErr)
+		}
+		_ = fn.Return([]compute.Value{y}, nil)
+		exec, cErr := builder.Compile()
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		defer exec.Finalize()
+
+		qd := y.(*gobackend.Node).Data.(*nodeFusedQuantizedDense)
+		if qd.wConstantData == nil {
+			t.Fatalf("expected balanced cache to admit 4.59 MB Uint4 QuantLinear panel (ratio 1.11x <= 1.75x)")
+		}
+	})
+}
+
+// TestQuantLinearSiblingFusion verifies compile-time sibling fusion for QuantLinear
+// (e.g., Q+K+V sharing x and a scalar zero-point) in both M=1 (unified parallel wave +
+// in-wave F16 output conversion) and M=10 (prefill) paths, for both cached and uncached weights.
+func TestQuantLinearSiblingFusion(t *testing.T) {
+	for _, cacheMode := range []string{"quantized_cache=always", "quantized_cache=never"} {
+		t.Run(cacheMode, func(t *testing.T) {
+			b, err := gobackend.New(cacheMode)
+			if err != nil {
+				t.Fatalf("gobackend.New(%q): %v", cacheMode, err)
+			}
+			defer b.Finalize()
+
+			const (
+				K      = 128
+				kBlock = 32
+				numBlk = K / kBlock
+			)
+			ns := []int{64, 32, 48}
+
+			for _, M := range []int{1, 10} {
+				t.Run(fmt.Sprintf("M%d", M), func(t *testing.T) {
+					builder := b.Builder(fmt.Sprintf("qlin_multi_%s_M%d", cacheMode, M))
+					fn := builder.Main()
+					xParam, err := fn.Parameter("x", shapes.Make(dtypes.Float16, M, K), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					zpBuf, _ := b.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+					zpConst, _ := fn.ConstantFromBuffer(zpBuf, true)
+
+					wRefs := make([][]float32, len(ns))
+					outsVal := make([]compute.Value, len(ns))
+					for s, N := range ns {
+						packed := make([]uint8, N*K/2)
+						scales := make([]float16.Float16, N*numBlk)
+						for i := range scales {
+							scales[i] = float16.FromFloat32(0.02 + float32((i+s*5)%11)*0.004)
+						}
+						wRef := make([]float32, N*K)
+						for n := range N {
+							for k := range K {
+								idx := n*K + k
+								q := (idx*7 + s*3 + 1) % 16
+								if idx&1 == 0 {
+									packed[idx>>1] |= uint8(q)
+								} else {
+									packed[idx>>1] |= uint8(q) << 4
+								}
+								wRef[idx] = (float32(q) - 8.0) * scales[n*numBlk+k/kBlock].Float32()
+							}
+						}
+						wRefs[s] = wRef
+
+						wBuf, _ := b.BufferFromFlatData(0, packed, shapes.Make(dtypes.Uint4, N, K))
+						scBuf, _ := b.BufferFromFlatData(0, scales, shapes.Make(dtypes.Float16, N, numBlk))
+						wConst, _ := fn.ConstantFromBuffer(wBuf, true)
+						scConst, _ := fn.ConstantFromBuffer(scBuf, true)
+
+						y, yErr := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+							WeightQuantization: &compute.Quantization{
+								Scheme:    compute.QuantLinear,
+								Scale:     scConst,
+								ZeroPoint: zpConst,
+								BlockAxis: 1,
+								BlockSize: kBlock,
+							},
+							WeightLayout:    compute.DenseLayoutOutputsInput,
+							QuantizedMatmul: true,
+						})
+						if yErr != nil {
+							t.Fatal(yErr)
+						}
+						outsVal[s] = y
+					}
+					if err := fn.Return(outsVal, nil); err != nil {
+						t.Fatal(err)
+					}
+					exec, err := builder.Compile()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer exec.Finalize()
+
+					// Verify that the 3 siblings were fused into a single multi-output node.
+					for s, y := range outsVal {
+						n := y.(*gobackend.Node)
+						if !n.IsNodeSelectOutput || n.SelectOutputIdx != s {
+							t.Fatalf("sibling %d was not fused into multi-output node (IsNodeSelectOutput=%v, idx=%d)", s, n.IsNodeSelectOutput, n.SelectOutputIdx)
+						}
+					}
+
+					xF16 := make([]float16.Float16, M*K)
+					xF32 := make([]float32, M*K)
+					for i := range xF16 {
+						v := float32(((i*13+5)%29)-14) * 0.05
+						xF16[i] = float16.FromFloat32(v)
+						xF32[i] = xF16[i].Float32()
+					}
+					xBuf, _ := b.BufferFromFlatData(0, xF16, shapes.Make(dtypes.Float16, M, K))
+					defer xBuf.Finalize()
+
+					// Execute twice to exercise both first-run cache build and cached steady-state.
+					for run := range 2 {
+						gotBufs, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+						if err != nil {
+							t.Fatalf("run %d: Execute: %v", run, err)
+						}
+						for s, N := range ns {
+							gotF16 := make([]float16.Float16, M*N)
+							if err := gotBufs[s].ToFlatData(gotF16); err != nil {
+								t.Fatal(err)
+							}
+							gotBufs[s].Finalize()
+							var maxAbs, maxErr float64
+							for m := range M {
+								for n := range N {
+									var sum float64
+									for k := range K {
+										sum += float64(xF32[m*K+k]) * float64(wRefs[s][n*K+k])
+									}
+									if a := math.Abs(sum); a > maxAbs {
+										maxAbs = a
+									}
+									if e := math.Abs(sum - float64(gotF16[m*N+n].Float32())); e > maxErr {
+										maxErr = e
+									}
+								}
+							}
+							tol := 0.03*maxAbs + 0.05
+							if maxErr > tol {
+								t.Fatalf("run %d sibling %d: maxErr=%g > tol=%g (maxAbs=%g)", run, s, maxErr, tol, maxAbs)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestFusedQuantizedDenseDecomposedSiLUFusion verifies that ONNX-style decomposed SiLU
+// patterns Mul(x, Logistic(x)) and Mul(Logistic(x), x) (including through Reshape and
+// combined with gate+up sibling fusion) are absorbed into FusedQuantizedDense as ActivationSilu.
+func TestFusedQuantizedDenseDecomposedSiLUFusion(t *testing.T) {
+	b, err := gobackend.New("quantized_cache=always")
+	if err != nil {
+		t.Fatalf("gobackend.New: %v", err)
+	}
+	defer b.Finalize()
+
+	const (
+		M      = 4
+		K      = 128
+		N      = 64
+		kBlock = 32
+		numBlk = K / kBlock
+	)
+
+	packed := make([]uint8, N*K/2)
+	scales := make([]float32, N*numBlk)
+	for i := range scales {
+		scales[i] = 0.02 + float32(i%9)*0.004
+	}
+	for i := range packed {
+		packed[i] = uint8((i*7+3)&0x0F) | (uint8((i*11+5)&0x0F) << 4)
+	}
+
+	for _, reverseOrder := range []bool{false, true} {
+		name := "Mul_x_Logistic"
+		if reverseOrder {
+			name = "Mul_Logistic_x"
+		}
+		t.Run(name, func(t *testing.T) {
+			builder := b.Builder(name)
+			fn := builder.Main()
+			xParam, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+			wBuf, _ := b.BufferFromFlatData(0, append([]uint8(nil), packed...), shapes.Make(dtypes.Uint4, N, K))
+			scBuf, _ := b.BufferFromFlatData(0, append([]float32(nil), scales...), shapes.Make(dtypes.Float32, N, numBlk))
+			zpBuf, _ := b.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+			wConst, _ := fn.ConstantFromBuffer(wBuf, true)
+			scConst, _ := fn.ConstantFromBuffer(scBuf, true)
+			zpConst, _ := fn.ConstantFromBuffer(zpBuf, true)
+
+			denseOut, err := fn.FusedQuantizedDense(xParam, wConst, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:    compute.QuantLinear,
+					Scale:     scConst,
+					ZeroPoint: zpConst,
+					BlockAxis: 1,
+					BlockSize: kBlock,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reshaped, err := fn.Reshape(denseOut, 2, 2, N)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig, err := fn.Logistic(reshaped)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mul compute.Value
+			if reverseOrder {
+				mul, err = fn.Mul(sig, reshaped)
+			} else {
+				mul, err = fn.Mul(reshaped, sig)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = fn.Return([]compute.Value{mul}, nil)
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exec.Finalize()
+
+			qd := denseOut.(*gobackend.Node).Data.(*nodeFusedQuantizedDense)
+			if qd.activation.Type != compute.ActivationSilu {
+				t.Fatalf("expected decomposed SiLU to be fused into FusedQuantizedDense, got %v", qd.activation.Type)
+			}
+
+			// Reference graph using explicit ActivationSilu.
+			rb := b.Builder(name + "_ref")
+			rfn := rb.Main()
+			rx, _ := rfn.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+			rwBuf, _ := b.BufferFromFlatData(0, append([]uint8(nil), packed...), shapes.Make(dtypes.Uint4, N, K))
+			rscBuf, _ := b.BufferFromFlatData(0, append([]float32(nil), scales...), shapes.Make(dtypes.Float32, N, numBlk))
+			rzpBuf, _ := b.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+			rwC, _ := rfn.ConstantFromBuffer(rwBuf, true)
+			rscC, _ := rfn.ConstantFromBuffer(rscBuf, true)
+			rzpC, _ := rfn.ConstantFromBuffer(rzpBuf, true)
+			rDense, err := rfn.FusedQuantizedDense(rx, rwC, nil, compute.FusedQuantizedDenseConfig{
+				WeightQuantization: &compute.Quantization{
+					Scheme:    compute.QuantLinear,
+					Scale:     rscC,
+					ZeroPoint: rzpC,
+					BlockAxis: 1,
+					BlockSize: kBlock,
+				},
+				WeightLayout:    compute.DenseLayoutOutputsInput,
+				QuantizedMatmul: true,
+				Activation:      compute.ActivationConfig{Type: compute.ActivationSilu},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rReshaped, _ := rfn.Reshape(rDense, 2, 2, N)
+			_ = rfn.Return([]compute.Value{rReshaped}, nil)
+			refExec, err := rb.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refExec.Finalize()
+
+			xData := make([]float32, M*K)
+			for i := range xData {
+				xData[i] = float32(((i*13+7)%29)-14) * 0.05
+			}
+			xBuf, _ := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, M, K))
+			defer xBuf.Finalize()
+
+			gotOuts, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gotOuts[0].Finalize()
+			refOuts, err := refExec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refOuts[0].Finalize()
+
+			got := make([]float32, M*N)
+			want := make([]float32, M*N)
+			_ = gotOuts[0].ToFlatData(got)
+			_ = refOuts[0].ToFlatData(want)
+			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+				t.Fatalf("decomposed SiLU output mismatch:\n%s", diff)
 			}
 		})
 	}

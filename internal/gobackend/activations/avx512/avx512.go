@@ -1033,37 +1033,36 @@ func GeluApproxAVX512F16(in, out []float16.Float16) {
 }
 
 // Half-precision implementations:
-const halfChunk = 64
+const halfChunk = 256
 
-func reluBF16AVX512(data []bfloat16.BFloat16) {
+func applyBF16AVX512(data []bfloat16.BFloat16, fn func([]float32)) {
+	conv := gobackend.ActiveHalfSliceConverters()
 	var buf [halfChunk]float32
 	for i := 0; i < len(data); i += halfChunk {
 		end := min(i+halfChunk, len(data))
 		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		ReluAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
+		b := buf[:len(chunk)]
+		conv.BFloat16ToFloat32(b, chunk)
+		fn(b)
+		conv.Float32ToBFloat16(chunk, b)
 	}
 }
 
-func hardSwishBF16AVX512(data []bfloat16.BFloat16) {
+func applyF16AVX512(data []float16.Float16, fn func([]float32)) {
+	conv := gobackend.ActiveHalfSliceConverters()
 	var buf [halfChunk]float32
 	for i := 0; i < len(data); i += halfChunk {
 		end := min(i+halfChunk, len(data))
 		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		HardSwishAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
+		b := buf[:len(chunk)]
+		conv.Float16ToFloat32(b, chunk)
+		fn(b)
+		conv.Float32ToFloat16(chunk, b)
 	}
 }
+
+func reluBF16AVX512(data []bfloat16.BFloat16)      { applyBF16AVX512(data, ReluAVX512) }
+func hardSwishBF16AVX512(data []bfloat16.BFloat16) { applyBF16AVX512(data, HardSwishAVX512) }
 
 func siluBF16AVX512(data []bfloat16.BFloat16) {
 	SiluAVX512BF16(data, data)
@@ -1181,50 +1180,9 @@ func SiluVJPAVX512BF16(y, x, dOutput, dx []bfloat16.BFloat16) {
 	}
 }
 
-func tanhBF16AVX512(data []bfloat16.BFloat16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		TanhAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func reluF16AVX512(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		ReluAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func hardSwishF16AVX512(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		HardSwishAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
+func tanhBF16AVX512(data []bfloat16.BFloat16)      { applyBF16AVX512(data, TanhAVX512) }
+func reluF16AVX512(data []float16.Float16)         { applyF16AVX512(data, ReluAVX512) }
+func hardSwishF16AVX512(data []float16.Float16)    { applyF16AVX512(data, HardSwishAVX512) }
 
 func siluF16AVX512(data []float16.Float16) {
 	SiluAVX512F16(data, data)
@@ -1315,20 +1273,7 @@ func SiluVJPAVX512F16(y, x, dOutput, dx []float16.Float16) {
 	}
 }
 
-func tanhF16AVX512(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		TanhAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
+func tanhF16AVX512(data []float16.Float16) { applyF16AVX512(data, TanhAVX512) }
 
 func SigmoidAVX512(data []float32) {
 	SigmoidKernelAVX512(data, data)
@@ -1427,122 +1372,11 @@ func SeluKernelAVX512(in, out []float32) {
 	}
 }
 
-func sigmoidBF16AVX512(data []bfloat16.BFloat16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		SigmoidAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func hardSigmoidBF16AVX512(data []bfloat16.BFloat16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		HardSigmoidAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func leakyReluBF16AVX512(data []bfloat16.BFloat16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		LeakyReluAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func seluBF16AVX512(data []bfloat16.BFloat16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		SeluAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = bfloat16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func sigmoidF16AVX512(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		SigmoidAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func hardSigmoidF16AVX512(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		HardSigmoidAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func leakyReluF16AVX512(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		LeakyReluAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
-
-func seluF16AVX512(data []float16.Float16) {
-	var buf [halfChunk]float32
-	for i := 0; i < len(data); i += halfChunk {
-		end := min(i+halfChunk, len(data))
-		chunk := data[i:end]
-		for j, v := range chunk {
-			buf[j] = v.Float32()
-		}
-		SeluAVX512(buf[:len(chunk)])
-		for j := range chunk {
-			chunk[j] = float16.FromFloat32(buf[j])
-		}
-	}
-}
+func sigmoidBF16AVX512(data []bfloat16.BFloat16)     { applyBF16AVX512(data, SigmoidAVX512) }
+func hardSigmoidBF16AVX512(data []bfloat16.BFloat16) { applyBF16AVX512(data, HardSigmoidAVX512) }
+func leakyReluBF16AVX512(data []bfloat16.BFloat16)   { applyBF16AVX512(data, LeakyReluAVX512) }
+func seluBF16AVX512(data []bfloat16.BFloat16)        { applyBF16AVX512(data, SeluAVX512) }
+func sigmoidF16AVX512(data []float16.Float16)        { applyF16AVX512(data, SigmoidAVX512) }
+func hardSigmoidF16AVX512(data []float16.Float16)    { applyF16AVX512(data, HardSigmoidAVX512) }
+func leakyReluF16AVX512(data []float16.Float16)      { applyF16AVX512(data, LeakyReluAVX512) }
+func seluF16AVX512(data []float16.Float16)           { applyF16AVX512(data, SeluAVX512) }

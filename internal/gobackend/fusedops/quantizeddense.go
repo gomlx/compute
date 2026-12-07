@@ -120,9 +120,11 @@ type nodeFusedQuantizedDense struct {
 	quantizedMatmul  bool
 	activation       compute.ActivationConfig
 
-	hasWScale   bool
-	hasWZP      bool
-	hasXScale   bool
+	hasWScale         bool
+	hasWZP            bool
+	hasConstScalarWZP bool
+	constScalarWZP    float32
+	hasXScale         bool
 	hasXZP      bool
 	hasOutScale bool
 	hasOutZP    bool
@@ -695,11 +697,43 @@ func FusedQuantizedDense(
 	}
 	if wZPNode != nil {
 		data.wZPDType = wZPNode.Shape.DType
+		if v, ok := extractConstScalarFloat32Node(wZPNode); ok {
+			data.hasConstScalarWZP = true
+			data.constScalarWZP = v
+		}
 	}
 	configureQuantizedDenseCaching(data, wNode, wScaleNode, wZPNode, xScaleNode, xZPNode, oScaleNode, oZPNode, biasNode)
 
 	node, _ := f.GetOrCreateNode(compute.OpTypeFusedQuantizedDense, info.OutputShape, inputs, data)
 	return node, nil
+}
+
+// extractConstScalarFloat32Node unwraps trivial shape/broadcast wrappers around a 1-element
+// OpTypeConstant node and returns its scalar float32 value.
+func extractConstScalarFloat32Node(n *gobackend.Node) (float32, bool) {
+	for n != nil {
+		switch n.OpType {
+		case compute.OpTypeConstant:
+			cd, ok := n.Data.(*gobackend.ConstantData)
+			if !ok {
+				return 0, false
+			}
+			return cd.ScalarFloat32()
+		case compute.OpTypeReshape, compute.OpTypeBroadcastInDim:
+			if len(n.Inputs) != 1 {
+				return 0, false
+			}
+			n = n.Inputs[0]
+		case compute.OpTypeBitcast:
+			if len(n.Inputs) != 1 || n.Inputs[0].Shape.DType != n.Shape.DType {
+				return 0, false
+			}
+			n = n.Inputs[0]
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 func configureSupportFloat32Cache(node *gobackend.Node) (supportCacheKind, int64, int64) {
@@ -795,18 +829,18 @@ func configureQuantizedDenseCaching(
 		return
 	}
 
-	if kBlock, ok := linearPanelKBlock(data); ok {
+	if kBlock, panelFmt, _, ok := linearPanelSpec(data); ok {
 		sSig, zpSig, constOK := scaleAndZPSigs()
 		if constOK {
 			numSubBlocks := (data.info.K + kBlock - 1) / kBlock
 			bPad := (kBlock + 3) &^ 3
-			subBlkBytes := QuantizedPanelStripSubBlockBytes(bPad / 4)
+			stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, bPad/4)
 			totalStrips := (data.info.N + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 			data.weightCacheKind = weightCacheLinearPanel
-			data.weightCachedBytes = int64(totalStrips) * int64(numSubBlocks) * int64(subBlkBytes)
+			data.weightCachedBytes = int64(totalStrips) * int64(stripBytes)
 			data.weightCacheSig = fmt.Sprintf(
-				"QDLinearPanel(dt=%s,layout=%v,K=%d,N=%d,kBlock=%d,sL=%+v,zpL=%+v,s=%s,zp=%s)",
-				wNode.Shape.DType, data.weightLayout, data.info.K, data.info.N, kBlock,
+				"QDLinearPanel(dt=%s,fmt=%d,layout=%v,K=%d,N=%d,kBlock=%d,sL=%+v,zpL=%+v,s=%s,zp=%s)",
+				wNode.Shape.DType, panelFmt, data.weightLayout, data.info.K, data.info.N, kBlock,
 				data.info.WeightScaleLayout, data.info.WeightZeroPointLayout, sSig, zpSig,
 			)
 		}
@@ -968,37 +1002,11 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 }
 
 func convertFloat32SliceToFloat16(backend *gobackend.Backend, src []float32, dst []float16.Float16) {
-	n := len(src)
-	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-		backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-			s := src[start:end]
-			d := dst[start:end]
-			for i, v := range s {
-				d[i] = float16.FromFloat32(v)
-			}
-		})
-		return
-	}
-	for i, v := range src {
-		dst[i] = float16.FromFloat32(v)
-	}
+	gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().Float32ToFloat16)
 }
 
 func convertFloat32SliceToBFloat16(backend *gobackend.Backend, src []float32, dst []bfloat16.BFloat16) {
-	n := len(src)
-	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-		backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-			s := src[start:end]
-			d := dst[start:end]
-			for i, v := range s {
-				d[i] = bfloat16.FromFloat32(v)
-			}
-		})
-		return
-	}
-	for i, v := range src {
-		dst[i] = bfloat16.FromFloat32(v)
-	}
+	gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().Float32ToBFloat16)
 }
 
 func applyActivationConfigFloat32(backend *gobackend.Backend, cfg compute.ActivationConfig, data []float32) {
@@ -1177,19 +1185,7 @@ func bufferToFloat32Slice(backend *gobackend.Backend, buf *gobackend.Buffer) ([]
 		}
 		src := buf.Flat.([]float16.Float16)[:n]
 		dst := tmp.Flat.([]float32)[:n]
-		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-			backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-				s := src[start:end]
-				d := dst[start:end]
-				for i, v := range s {
-					d[i] = v.Float32()
-				}
-			})
-		} else {
-			for i, v := range src {
-				dst[i] = v.Float32()
-			}
-		}
+		gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().Float16ToFloat32)
 		return dst, func() { backend.PutBuffer(tmp) }, nil
 	case dtypes.BFloat16:
 		n := buf.RawShape.Size()
@@ -1199,19 +1195,7 @@ func bufferToFloat32Slice(backend *gobackend.Backend, buf *gobackend.Buffer) ([]
 		}
 		src := buf.Flat.([]bfloat16.BFloat16)[:n]
 		dst := tmp.Flat.([]float32)[:n]
-		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n >= 32768 {
-			backend.Scheduler.ParallelizeChunks(n, 16384, func(start, end int) {
-				s := src[start:end]
-				d := dst[start:end]
-				for i, v := range s {
-					d[i] = v.Float32()
-				}
-			})
-		} else {
-			for i, v := range src {
-				dst[i] = v.Float32()
-			}
-		}
+		gobackend.ParallelConvertSlice(backend, dst, src, gobackend.ActiveHalfSliceConverters().BFloat16ToFloat32)
 		return dst, func() { backend.PutBuffer(tmp) }, nil
 	default:
 		return nil, nil, errors.Errorf("expected float buffer (Float32/Float16/BFloat16), got %s", buf.RawShape.DType)

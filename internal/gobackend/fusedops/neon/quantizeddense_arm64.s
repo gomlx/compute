@@ -2406,3 +2406,297 @@ super_loop_1x16q4k:
 store_1x16q4k:
 	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R4)
 	RET
+
+// ============================================================================
+// QuantizedPanelUint4F16Sym ARM64 NEON kernels (1.00x raw 4-bit symmetric)
+// ============================================================================
+
+// func quantizedPanelKernel3x16Uint4F16SymNEONAsm(
+//     qxPtr unsafe.Pointer,       // +0(FP)
+//     qxRowBytes int,             // +8(FP)
+//     dxPairPtr unsafe.Pointer,   // +16(FP)
+//     dxRowBytes int,             // +24(FP)
+//     stripPtr unsafe.Pointer,    // +32(FP)
+//     biasPtr unsafe.Pointer,     // +40(FP)
+//     outPtr unsafe.Pointer,      // +48(FP)
+//     outRowBytes int,            // +56(FP)
+//     numPairs int,               // +64(FP)
+//     quadsPerSubBlk int,         // +72(FP)
+//     numMBlocks int,             // +80(FP)
+//     symOffset float32,          // +88(FP)
+// )
+TEXT ·quantizedPanelKernel3x16Uint4F16SymNEONAsm(SB), NOSPLIT, $0-92
+	MOVD qxPtr+0(FP), R0
+	MOVD qxRowBytes+8(FP), R1
+	MOVD dxPairPtr+16(FP), R2
+	MOVD dxRowBytes+24(FP), R3
+	MOVD stripPtr+32(FP), R4
+	MOVD biasPtr+40(FP), R5
+	MOVD outPtr+48(FP), R6
+	MOVD outRowBytes+56(FP), R7
+	MOVD numPairs+64(FP), R8
+	MOVD quadsPerSubBlk+72(FP), R9
+	MOVD numMBlocks+80(FP), R10
+	MOVWU symOffset+88(FP), R25
+	LSL $5, R9, R23               // R23 = (quads/2)*64 = wBytes per sub-block
+
+	CMP $0, R10
+	BLE done_3x16u4s
+
+	MOVI_16B_0F(3)
+
+mblock_loop_3x16u4s:
+	MOVD R0, R12
+	ADD R1, R12, R13
+	ADD R1, R13, R14
+	MOVD R2, R15
+	ADD R3, R15, R16
+	ADD R3, R16, R17
+	MOVD R4, R19
+	MOVD R8, R20
+
+	CBZ R5, zero_acc_3x16u4s
+	VLD1 (R5), [V4.S4, V5.S4, V6.S4, V7.S4]
+	VMOV V4.B16, V8.B16;  VMOV V5.B16, V9.B16;  VMOV V6.B16, V10.B16; VMOV V7.B16, V11.B16
+	VMOV V4.B16, V12.B16; VMOV V5.B16, V13.B16; VMOV V6.B16, V14.B16; VMOV V7.B16, V15.B16
+	JMP check_pairs_3x16u4s
+
+zero_acc_3x16u4s:
+	VEOR V4.B16, V4.B16, V4.B16;   VEOR V5.B16, V5.B16, V5.B16;   VEOR V6.B16, V6.B16, V6.B16;   VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16;   VEOR V9.B16, V9.B16, V9.B16;   VEOR V10.B16, V10.B16, V10.B16; VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16; VEOR V13.B16, V13.B16, V13.B16; VEOR V14.B16, V14.B16, V14.B16; VEOR V15.B16, V15.B16, V15.B16
+
+check_pairs_3x16u4s:
+	CMP $0, R20
+	BLE store_3x16u4s
+
+pair_loop_3x16u4s:
+	// --- Sub-block 0 ---
+	ZERO_I32_ACC_3x16_NEON
+	CMP $8, R9
+	BEQ q0_8_3x16u4s
+	CMP $4, R9
+	BEQ q0_4_3x16u4s
+	LSR $1, R9, R21
+	CMP $0, R21
+	BLE scale0_3x16u4s
+q0_gen_3x16u4s:
+	VLD1.P 8(R12), [V0.S2]
+	VLD1.P 8(R13), [V1.S2]
+	VLD1.P 8(R14), [V2.S2]
+	QUAD_PAIR_STEP_3x16_U4(0, 1)
+	SUBS $1, R21, R21
+	BNE q0_gen_3x16u4s
+	JMP scale0_3x16u4s
+q0_8_3x16u4s:
+	VLD1.P 16(R12), [V0.B16]
+	VLD1.P 16(R13), [V1.B16]
+	VLD1.P 16(R14), [V2.B16]
+	QUAD_PAIR_STEP_3x16_U4(0, 1)
+	QUAD_PAIR_STEP_3x16_U4(2, 3)
+q0_4_3x16u4s:
+	VLD1.P 16(R12), [V0.B16]
+	VLD1.P 16(R13), [V1.B16]
+	VLD1.P 16(R14), [V2.B16]
+	QUAD_PAIR_STEP_3x16_U4(0, 1)
+	QUAD_PAIR_STEP_3x16_U4(2, 3)
+
+scale0_3x16u4s:
+	VLD1.P 8(R15), [V0.S2]; VLD1.P 8(R16), [V1.S2]; VLD1.P 8(R17), [V2.S2]
+	ADD R23, R19, R24
+	LOAD_F16x16_28(R24)
+	APPLY_DW_3x16
+	FMOVS R25, F20
+	DUP_4S_S0(20, 20)
+	FMUL_4S(28, 28, 20); FMUL_4S(29, 29, 20); FMUL_4S(30, 30, 20); FMUL_4S(31, 31, 20)
+	APPLY_MW_3x16(28, 29, 30, 31)
+
+	// --- Sub-block 1 ---
+	ZERO_I32_ACC_3x16_NEON
+	CMP $8, R9
+	BEQ q1_8_3x16u4s
+	CMP $4, R9
+	BEQ q1_4_3x16u4s
+	LSR $1, R9, R21
+	CMP $0, R21
+	BLE scale1_3x16u4s
+q1_gen_3x16u4s:
+	VLD1.P 8(R12), [V0.S2]
+	VLD1.P 8(R13), [V1.S2]
+	VLD1.P 8(R14), [V2.S2]
+	QUAD_PAIR_STEP_3x16_U4(0, 1)
+	SUBS $1, R21, R21
+	BNE q1_gen_3x16u4s
+	JMP scale1_3x16u4s
+q1_8_3x16u4s:
+	VLD1.P 16(R12), [V0.B16]
+	VLD1.P 16(R13), [V1.B16]
+	VLD1.P 16(R14), [V2.B16]
+	QUAD_PAIR_STEP_3x16_U4(0, 1)
+	QUAD_PAIR_STEP_3x16_U4(2, 3)
+q1_4_3x16u4s:
+	VLD1.P 16(R12), [V0.B16]
+	VLD1.P 16(R13), [V1.B16]
+	VLD1.P 16(R14), [V2.B16]
+	QUAD_PAIR_STEP_3x16_U4(0, 1)
+	QUAD_PAIR_STEP_3x16_U4(2, 3)
+
+scale1_3x16u4s:
+	VLD1.P 8(R15), [V0.S2]; VLD1.P 8(R16), [V1.S2]; VLD1.P 8(R17), [V2.S2]
+	ADD $32, R19, R24
+	LOAD_F16x16_28(R24)
+	ADD $64, R19, R19
+	APPLY_DW_3x16
+	FMOVS R25, F20
+	DUP_4S_S0(20, 20)
+	FMUL_4S(28, 28, 20); FMUL_4S(29, 29, 20); FMUL_4S(30, 30, 20); FMUL_4S(31, 31, 20)
+	APPLY_MW_3x16(28, 29, 30, 31)
+
+	SUBS $1, R20, R20
+	BNE pair_loop_3x16u4s
+
+store_3x16u4s:
+	MOVD R6, R21
+	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R21)
+	ADD R7, R21, R21
+	VST1 [V8.S4, V9.S4, V10.S4, V11.S4], (R21)
+	ADD R7, R21, R21
+	VST1 [V12.S4, V13.S4, V14.S4, V15.S4], (R21)
+
+	ADD R1, R0, R0
+	ADD R1<<1, R0, R0
+	ADD R3, R2, R2
+	ADD R3<<1, R2, R2
+	ADD R7, R21, R6
+	SUBS $1, R10, R10
+	BNE mblock_loop_3x16u4s
+
+done_3x16u4s:
+	RET
+
+// func quantizedPanelKernel1x16Uint4F16SymNEONAsm(
+//     qxPtr unsafe.Pointer,       // +0(FP)
+//     dxPairPtr unsafe.Pointer,   // +8(FP)
+//     stripPtr unsafe.Pointer,    // +16(FP)
+//     biasPtr unsafe.Pointer,     // +24(FP)
+//     outPtr unsafe.Pointer,      // +32(FP)
+//     numPairs int,               // +40(FP)
+//     quadsPerSubBlk int,         // +48(FP)
+//     symOffset float32,          // +56(FP)
+// )
+TEXT ·quantizedPanelKernel1x16Uint4F16SymNEONAsm(SB), NOSPLIT, $0-60
+	MOVD qxPtr+0(FP), R0
+	MOVD dxPairPtr+8(FP), R1
+	MOVD stripPtr+16(FP), R2
+	MOVD biasPtr+24(FP), R3
+	MOVD outPtr+32(FP), R4
+	MOVD numPairs+40(FP), R5
+	MOVD quadsPerSubBlk+48(FP), R6
+	MOVWU symOffset+56(FP), R11
+	LSL $5, R6, R9                // R9 = (quads/2)*64 = wBytes per sub-block
+
+	MOVI_16B_0F(3)
+
+	CBZ R3, zero_acc_1x16u4s
+	VLD1 (R3), [V4.S4, V5.S4, V6.S4, V7.S4]
+	JMP check_pairs_1x16u4s
+
+zero_acc_1x16u4s:
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+
+check_pairs_1x16u4s:
+	CMP $0, R5
+	BLE store_1x16u4s
+
+pair_loop_1x16u4s:
+	// --- Sub-block 0 ---
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16
+	VEOR V19.B16, V19.B16, V19.B16
+
+	CMP $8, R6
+	BEQ q0_8_1x16u4s
+	CMP $4, R6
+	BEQ q0_4_1x16u4s
+	LSR $1, R6, R8
+	CMP $0, R8
+	BLE scale0_1x16u4s
+q0_gen_1x16u4s:
+	VLD1.P 8(R0), [V0.S2]
+	QUAD_PAIR_STEP_1x16_U4(0, 1)
+	SUBS $1, R8, R8
+	BNE q0_gen_1x16u4s
+	JMP scale0_1x16u4s
+q0_8_1x16u4s:
+	VLD1.P 16(R0), [V0.B16]
+	QUAD_PAIR_STEP_1x16_U4(0, 1)
+	QUAD_PAIR_STEP_1x16_U4(2, 3)
+q0_4_1x16u4s:
+	VLD1.P 16(R0), [V0.B16]
+	QUAD_PAIR_STEP_1x16_U4(0, 1)
+	QUAD_PAIR_STEP_1x16_U4(2, 3)
+
+scale0_1x16u4s:
+	VLD1.P 8(R1), [V0.S2]
+	ADD R9, R2, R10
+	LOAD_F16x16_28(R10)
+	SCVTF_4S(16, 16); SCVTF_4S(17, 17); SCVTF_4S(18, 18); SCVTF_4S(19, 19)
+	FMUL_4S_LANE(16, 16, 0, 0); FMUL_4S_LANE(17, 17, 0, 0); FMUL_4S_LANE(18, 18, 0, 0); FMUL_4S_LANE(19, 19, 0, 0)
+	FMLA_4S(4, 16, 28); FMLA_4S(5, 17, 29); FMLA_4S(6, 18, 30); FMLA_4S(7, 19, 31)
+	FMOVS R11, F20
+	DUP_4S_S0(20, 20)
+	FMUL_4S(28, 28, 20); FMUL_4S(29, 29, 20); FMUL_4S(30, 30, 20); FMUL_4S(31, 31, 20)
+	FMLA_4S_LANE(4, 28, 0, 1); FMLA_4S_LANE(5, 29, 0, 1); FMLA_4S_LANE(6, 30, 0, 1); FMLA_4S_LANE(7, 31, 0, 1)
+
+	// --- Sub-block 1 ---
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16
+	VEOR V19.B16, V19.B16, V19.B16
+
+	CMP $8, R6
+	BEQ q1_8_1x16u4s
+	CMP $4, R6
+	BEQ q1_4_1x16u4s
+	LSR $1, R6, R8
+	CMP $0, R8
+	BLE scale1_1x16u4s
+q1_gen_1x16u4s:
+	VLD1.P 8(R0), [V0.S2]
+	QUAD_PAIR_STEP_1x16_U4(0, 1)
+	SUBS $1, R8, R8
+	BNE q1_gen_1x16u4s
+	JMP scale1_1x16u4s
+q1_8_1x16u4s:
+	VLD1.P 16(R0), [V0.B16]
+	QUAD_PAIR_STEP_1x16_U4(0, 1)
+	QUAD_PAIR_STEP_1x16_U4(2, 3)
+q1_4_1x16u4s:
+	VLD1.P 16(R0), [V0.B16]
+	QUAD_PAIR_STEP_1x16_U4(0, 1)
+	QUAD_PAIR_STEP_1x16_U4(2, 3)
+
+scale1_1x16u4s:
+	PRFM_PLDL1STRM_R2(512)
+	VLD1.P 8(R1), [V0.S2]
+	ADD $32, R2, R10
+	LOAD_F16x16_28(R10)
+	ADD $64, R2, R2
+	SCVTF_4S(16, 16); SCVTF_4S(17, 17); SCVTF_4S(18, 18); SCVTF_4S(19, 19)
+	FMUL_4S_LANE(16, 16, 0, 0); FMUL_4S_LANE(17, 17, 0, 0); FMUL_4S_LANE(18, 18, 0, 0); FMUL_4S_LANE(19, 19, 0, 0)
+	FMLA_4S(4, 16, 28); FMLA_4S(5, 17, 29); FMLA_4S(6, 18, 30); FMLA_4S(7, 19, 31)
+	FMOVS R11, F20
+	DUP_4S_S0(20, 20)
+	FMUL_4S(28, 28, 20); FMUL_4S(29, 29, 20); FMUL_4S(30, 30, 20); FMUL_4S(31, 31, 20)
+	FMLA_4S_LANE(4, 28, 0, 1); FMLA_4S_LANE(5, 29, 0, 1); FMLA_4S_LANE(6, 30, 0, 1); FMLA_4S_LANE(7, 31, 0, 1)
+
+	SUBS $1, R5, R5
+	BNE pair_loop_1x16u4s
+
+store_1x16u4s:
+	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R4)
+	RET

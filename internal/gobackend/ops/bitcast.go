@@ -59,29 +59,33 @@ func execBitcast(backend *gobackend.Backend, node *gobackend.Node, inputs []*gob
 	srcDType := src.RawShape.DType
 	sameBitWidth := srcDType.Bits() == targetDType.Bits()
 
-	// Reuse owned buffer only when the flat slice's Go element type is compatible
+	// Reuse or view buffer only when the flat slice's Go element type is compatible
 	// with downstream operations on the target dtype. For same-bit-width types
 	// with matching Go types this is trivially true. For different-bit-width types
-	// involving sub-byte types (e.g. Uint8 ↔ Int4), both use []uint8 storage so
-	// reuse is safe. But Uint8 → Float16 must allocate because Float16 operations
+	// involving sub-byte types (e.g. Uint8 ↔ Uint4/Int4), both use []uint8 storage so
+	// reuse/aliasing is safe. But Uint8 → Float16 must allocate because Float16 operations
 	// expect []float16.Float16, not []uint8.
-	canReuse := false
-	if inputsOwned[0] {
-		if sameBitWidth && srcDType.GoType() == targetDType.GoType() {
-			canReuse = true
-		} else if !sameBitWidth {
-			// For different-bit-width bitcasts, reuse only when both source and
-			// target use the same underlying Go storage type. Sub-byte types
-			// (Int2, Uint2, Int4, Uint4) all store as []uint8.
-			_, srcIsUint8 := src.Flat.([]uint8)
-			tgtIsUint8 := targetDType.GoType().Kind() == reflect.Uint8
-			canReuse = srcIsUint8 && tgtIsUint8
-		}
+	storageCompatible := false
+	if sameBitWidth && srcDType.GoType() == targetDType.GoType() {
+		storageCompatible = true
+	} else if !sameBitWidth {
+		// For different-bit-width bitcasts, reuse/view only when both source and
+		// target use the same underlying Go storage type. Sub-byte types
+		// (Int2, Uint2, Int4, Uint4) all store as []uint8.
+		_, srcIsUint8 := src.Flat.([]uint8)
+		tgtIsUint8 := targetDType.GoType().Kind() == reflect.Uint8
+		storageCompatible = srcIsUint8 && tgtIsUint8
 	}
-	if canReuse {
-		src.RawShape = node.Shape
-		inputs[0] = nil // signal to executor that input buffer was reused
-		return src, nil
+	if storageCompatible {
+		if inputsOwned[0] {
+			src.RawShape = node.Shape
+			inputs[0] = nil // signal to executor that input buffer was reused
+			return src, nil
+		}
+		if !backend.NoOps && src.RawShape.Size() > 0 {
+			// Return a zero-copy read-only view pinning the root buffer until released.
+			return src.NewView(node.Shape), nil
+		}
 	}
 
 	// Not owned or Go type mismatch: allocate via the standard pool and copy

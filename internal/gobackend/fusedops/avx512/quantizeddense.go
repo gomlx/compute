@@ -186,6 +186,49 @@ func quantizedPanelKernel1x16Uint8F16SymContigAVX512VNNIAsm(
 )
 
 //go:noescape
+func quantizedPanelKernel6x32Uint4F16SymAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	qxRowBytes int,
+	dxPairPtr unsafe.Pointer,
+	dxRowBytes int,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	outRowBytes int,
+	numPairs int,
+	quadsPerSubBlk int,
+	numMBlocks int,
+	symOffset float32,
+)
+
+//go:noescape
+func quantizedPanelKernel1x32Uint4F16SymAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	strip0Ptr unsafe.Pointer,
+	strip1Ptr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numPairs int,
+	quadsPerSubBlk int,
+	symOffset float32,
+)
+
+//go:noescape
+func quantizedPanelKernel1x16Uint4F16SymContigAVX512VNNIAsm(
+	qxPtr unsafe.Pointer,
+	dxPairPtr unsafe.Pointer,
+	stripPtr unsafe.Pointer,
+	biasPtr unsafe.Pointer,
+	outPtr unsafe.Pointer,
+	numPairs int,
+	quadsPerSubBlk int,
+	numStrips int,
+	symOffset float32,
+)
+
+//go:noescape
 func quantizedPanelKernel1x16Uint4F16ContigAVX512VNNIAsm(
 	qxPtr unsafe.Pointer,
 	dxPairPtr unsafe.Pointer,
@@ -262,6 +305,8 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 		switch format {
 		case gobackend.QuantizedPanelUint4F16:
 			quantizedPanelKernel6x32Uint4F16AVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
+		case gobackend.QuantizedPanelUint4F16Sym:
+			quantizedPanelKernel6x32Uint4F16SymAVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, symOffset)
 		case gobackend.QuantizedPanelUint8F16:
 			quantizedPanelKernel6x32Uint8F16AVX512VNNIAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, s0Ptr, s1Ptr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
 		case gobackend.QuantizedPanelUint8F16Sym:
@@ -277,6 +322,8 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 		switch format {
 		case gobackend.QuantizedPanelUint4F16:
 			quantizedPanelKernel1x32Uint4F16AVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSubBlocks, quads)
+		case gobackend.QuantizedPanelUint4F16Sym:
+			quantizedPanelKernel1x32Uint4F16SymAVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numPairs, quads, symOffset)
 		case gobackend.QuantizedPanelUint8F16:
 			quantizedPanelKernel1x32Uint8F16AVX512VNNIAsm(qxPtr, dxPtr, s0Ptr, s1Ptr, bPtr, oPtr, numSubBlocks, quads)
 		case gobackend.QuantizedPanelUint8F16Sym:
@@ -294,6 +341,8 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 			quantizedPanelKernel1x16Q4KContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSuperBlocks, nStrips)
 		case gobackend.QuantizedPanelUint8F16Sym:
 			quantizedPanelKernel1x16Uint8F16SymContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, nStrips, symOffset)
+		case gobackend.QuantizedPanelUint4F16Sym:
+			quantizedPanelKernel1x16Uint4F16SymContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, nStrips, symOffset)
 		case gobackend.QuantizedPanelUint4F16:
 			quantizedPanelKernel1x16Uint4F16ContigAVX512VNNIAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, nStrips)
 		case gobackend.QuantizedPanelUint8F16:
@@ -303,6 +352,7 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 
 	has1x16Contig := format == gobackend.QuantizedPanelQ4K ||
 		format == gobackend.QuantizedPanelUint8F16Sym ||
+		format == gobackend.QuantizedPanelUint4F16Sym ||
 		format == gobackend.QuantizedPanelUint4F16 ||
 		format == gobackend.QuantizedPanelUint8F16
 

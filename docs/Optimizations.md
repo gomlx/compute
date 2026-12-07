@@ -195,3 +195,90 @@ Because DRAM bandwidth saturates at far fewer cores than compute-bound prefill �
 - After `FusedLinearAttention` shrank to `2.7%` on Q4_K_M, `unpackGGMLRowToStripCol` accounted for `50.4%` (`125.2s`) because large Q4_K/Q8_0 matrices exceed `DefaultQuantizedCacheMaxWeightBytes` (`4 MiB`) under `quantized_cache=balanced`.
 - Tested (a) super-block-outer L1d-resident unpacking with batch SIMD `Float16ToFloat32` (`10.1s → 9.9s`, `125.2s → 125.4s` CPU) and (b) sequential row-major with per-row batch SIMD `Float16ToFloat32` (`10.3s`).
 - Both were neutral within noise because unpacking uncached `~2.5 GiB` weights per passage across 16 concurrent embedders is DRAM-read-bandwidth bound; discarded to keep the codebase simple (callers with spare RAM can use `go:quantized_cache=always`).
+
+---
+
+## QuantLinear (`Uint4`/`Int4`/`Uint8`/`Int8`) LLM Decode & Prefill Optimization Log
+
+Target workload: `KnightsAnalytics/qwen3-4B-int4` (ONNX `MatMulNBits` → `QuantLinear` `Uint4`, `kBlock=32`, scalar `zeroPoint=8`, `F16` scales, `2.26 GB` raw weights, 36 layers, GQA 32:8, `Float16` KV cache) on AMD Ryzen 9 9950X3D (16 cores, AVX-512 VNNI, `60.4 GB/s` DDR5, `DRAMWorkers = 4`), compared against ONNX Runtime CPU 1.31.1 (`ort-cpu-qwen3-4b-int4.json`: 10 warm examples `276.69 tok/s` prefill, `14.00 tok/s` decode; Ex #2 `19` prompt / `259` gen: `171.13 tok/s` prefill, `14.94 tok/s` decode).
+
+### Baseline (`GOMLX_BACKEND=go`, Ex #2 `19` prompt / `32` gen)
+
+- **Fix first (`45e90e1`):** `ConstantIdentitySignature` and `constantSubgraphExprSignature` (`internal/gobackend/constants.go`) now embed value signatures (`smallValSig`) for small constants (`<= 16 B`) instead of pointer addresses so separate prefill + decode graphs sharing donated `model.Store` `Uint4` weights with fresh per-graph scalar `Constant(uint8(8))` zero-points share one cached panel instead of colliding.
+- **Baseline measurement:** Prefill `667.6ms` (`28.46 tok/s`), Decode `1.62 tok/s` (`CPUTime/tok = 7.4s`, `avg_cores = 11.94`), MaxRSS `11.0 GiB`, `64/64` (`100%`) teacher-forced parity.
+- **Profile (`/tmp/go_qwen3_base.prof`):** `unpackQuantLinearStrips` + `unpackSubByteSpanInt8` + `BlockParamLayout.Index` = **`73.71%`** (`356.16s`). Root cause: `QuantLinear` always packed into legacy `QuantizedPanelUint8F32` (`1.25 B/w` = `2.22×` raw `Uint4`), exceeding `quantized_cache=balanced`'s `1.75×` threshold, so EVERY layer weight was unpacked from scratch on EVERY token!
+
+### Optimization 1: Compact `QuantLinear` Panel Formats (`QuantizedPanelUint4F16`, `Uint8F16Sym`, `Uint8F16`) + Fast 4-Bit Packing
+
+- Added `linearPanelSpec` (`internal/gobackend/fusedops/quantizeddense_panel.go`) selecting compact F16-scale K4 panels for `QuantLinear`:
+  - `Uint4`/`Int4`/`Uint2`/`Int2` (with even `quads`, e.g., `kBlock` multiple of 8): `QuantizedPanelUint4F16` (`320 B` per 16×32 sub-block = `0.625 B/w` = `1.11×` raw `Uint4` — cuts panel footprint **2.0×**, passes `quantized_cache=balanced`'s `1.75×` gate, and dispatches `1x16Contig` + `PREFETCHNTA` + `DRAMWorkers` kernels across AVX-512, AVX2, NEON, and scalar).
+  - `Uint8`/`Int8` without `wZP` (even `numSubBlocks`): `QuantizedPanelUint8F16Sym` (`1.00×` raw).
+  - Other `QuantLinear` cases: `QuantizedPanelUint8F16` (instead of F32-scale `Uint8F32`).
+- Added a direct zero-scratch packed 4-bit nibble-packing fast path in `unpackQuantLinearStrips` for `OutputsInput [N, K]` `Uint4`/`Int4` (using `xorMask = 0x88` for signed `Int4`). Also fixed `linearPanelKBlock` to accept per-tensor/per-channel `wZP` (`zpKBlock >= K`) when `K` is not a multiple of `kBlock`.
+- **Result (Ex #2 `19` prompt / `32` gen):**
+  - Prefill: `667.6ms (28.46 tok/s)` → **`104.1ms (182.46 tok/s)`** (**`6.4×`** faster; beats ORT `171.13 tok/s`)
+  - Decode: `1.62 tok/s` → **`21.13 tok/s`** (**`13.0×`** faster; **`+41%`** faster than ORT `14.94 tok/s`!)
+  - Decode CPU: `7,400 ms/tok` → **`288.4 ms/tok`** (**`25.7×`** less CPU time)
+  - MaxRSS: `11.0 GiB` → **`5.8 GiB`**
+  - Parity: **`64/64 (100.00%)`** exact match.
+  - On `-n=4 -gen_tokens=64` (3 warm examples, `67` prompt / `192` gen): Prefill `324.6ms (206.44 tok/s)`, Decode `21.00 tok/s`, `CPUTime/tok = 290.3ms` (`avg_cores = 6.10`), MaxRSS `6.3 GiB`.
+
+### Optimization 2: `QuantLinear` Sibling Fusion (`quantizeddense_multi.go`) + Hardware SIMD Half Conversions (`ActiveHalfSliceConverters`)
+
+- Extended compile-time sibling fusion (`fuseSiblingFusedQuantizedDenseNodes` in `executable.go` and `quantizeddense_multi.go`) from GGML-only to `QuantLinear`, fusing `Q+K+V` (3→1) and `gate+up` (2→1) across all 36 layers (`253 → 145` matmul launches/token, single `ParallelizeChunksUpTo(DRAMWorkers)` wave per group, shared `qx`/`dxPairs` quantization, and baked weight/scale/zero-point constant caching).
+- Upgraded `bufferToFloat32Slice`, `convertFloat32SliceToFloat16`, `convertFloat32SliceToBFloat16` (`fusedops/quantizeddense.go`), and half-precision activation wrappers (`activations/avx512/avx512.go`, `activations/avx2/avx2.go`) from scalar Go conversion loops to `gobackend.ActiveHalfSliceConverters()` (`VCVTPH2PS` / `VCVTPS2PH` / AVX2 F16C / NEON), and fused L1d-hot in-wave `F32 → F16/BF16` output conversion inside `execFusedMultiQuantizedDense`.
+- **Note on interaction:** Sibling fusion alone (before SIMD F16 + in-wave conversion) dropped `CPUTime/tok` by `31.5%` (`290.3ms → 198.8ms`, `avg_cores 6.10 → 4.03`) while slightly slowing decode (`21.00 → 20.35 tok/s`) because scalar F16 conversion and `Sigmoid(gate)` serialized behind `up_proj`. Adding hardware SIMD F16 conversion and in-wave conversion immediately turned it into a decisive win across both decode and prefill.
+- **Result (`-n=4 -gen_tokens=64`, 3 warm examples):**
+  - Prefill: `324.6ms (206.44 tok/s)` → **`286.2ms (234.10 tok/s)`** (**`+13.4%`**, `+24.4%` faster than ORT `188.19 tok/s`)
+  - Decode: `21.00 tok/s` → **`22.03 tok/s`** (**`+4.9%`**, **`+46.6%` faster than ORT `15.03 tok/s`**)
+  - Decode CPU: `290.3 ms/tok` (`avg_cores = 6.10`) → **`184.3 ms/tok`** (`avg_cores = 4.06`, **`-36.5%` CPU time**, `12.2×` less CPU than ORT!)
+
+### Optimization 3: Exact-Size `QuantizedPanelUint4F16Sym` (`1.00×` Raw) for Constant-ZP / Symmetric 4-Bit `QuantLinear` & GGML `Q4_0`
+
+- Added `QuantizedPanelUint4F16Sym` (`internal/gobackend/quantizeddense_arch.go`): pairs adjacent 16×32 sub-blocks into 64-byte-aligned `576 B` (`9 × 64 B`) blocks `[256 B w0][256 B w1][32 B F16 d_w0][32 B F16 d_w1]` = **`288 B`/sub-block = `0.5625 B/w` = exact `1.00×` raw**, reconstructing `m_w = SymOffset * d_w` in-register instead of reading redundant `m_w` from DRAM (`-252 MB/tok` on Qwen3-4B, `-10.0%` DRAM traffic).
+- Cached 1-element constant scalar values (`ConstantData.ScalarFloat32()` in `internal/gobackend/constants.go`) so `linearPanelSpec` deterministically selects `QuantizedPanelUint4F16Sym` for symmetric `Int4`/`Uint4`/`Int2`/`Uint2` and constant scalar zero-point `QuantLinear` (e.g., ONNX `MatMulNBits` `Uint4` with scalar `zeroPoint=8` → `SymOffset = -8.0`), as well as `QuantizedPanelUint8F16Sym` for constant-ZP 8-bit `QuantLinear`, even across multiple graph compilations after raw buffers are released. Also upgraded GGML `Q4_0` (`K%64 == 0`) from `QuantizedPanelUint4F16` (`1.11×`) to `QuantizedPanelUint4F16Sym` (`1.00×`).
+- Implemented full assembly microkernels across all 3 SIMD architectures + scalar fallback:
+  - **AVX-512 VNNI** (`fusedops/avx512/quantizeddense_amd64.s`): `6x32`, `1x32`, and strictly-forward-sequential `1x16Contig` (`0..512` B monotonic cache-line reads, `PREFETCHNTA` on every cache line, 3-instruction factored `SCALE_ROW_16_SYM`).
+  - **AVX2** (`fusedops/avx2/quantizeddense_amd64.s`): `3x16` and `1x16` (+ `PREFETCHNTA`).
+  - **ARM64 NEON** (`fusedops/neon/quantizeddense_arm64.s`): `3x16` and `1x16` (+ `PRFM PLDL1STRM`).
+  - Verified with `-race` on AMD Ryzen 9 9950X3D (AVX-512 + AVX2), Intel Core i9-12900K (`wallabi`, AVX2), and Apple M6 (`pea`, ARM64 NEON).
+- **Result (`-n=4 -gen_tokens=64`, 3 warm examples):**
+  - Prefill: `286.2ms (234.10 tok/s)` → **`269.8ms (248.35 tok/s)`** (**`+6.1%`**, `+32.0%` faster than ORT `188.19 tok/s`)
+  - Decode: `22.03 tok/s` → **`24.20 tok/s`** (**`+9.85%`**, **`+61.0%` faster than ORT `15.03 tok/s`**, `54.7 GB/s` effective end-to-end = `90.6%` of DDR5 ceiling!)
+  - Decode CPU: `184.3 ms/tok` → **`167.9 ms/tok`** (`avg_cores = 4.06`, **`13.3×` less CPU than ORT**)
+  - Parity: improved `252/256 (98.44%)` → **`254/256 (99.22%)`** (exact F32 `SymOffset * d_w` avoids F16 rounding of `m_w`).
+
+### Optimization 4: Zero-Copy `Bitcast` Views + Active-Prefix `BHSD` Half-Precision `SDPA` + Decomposed `SiLU` Fusion (`Mul(x, Logistic(x))`)
+
+- **Zero-copy `execBitcast` view (`internal/gobackend/ops/bitcast.go`):** When `Bitcast` has compatible Go backing storage (e.g. `Uint8 ↔ Uint4/Int4/Uint2/Int2`) and the input is non-owned (e.g. `OpTypeConstant` weights), return a zero-copy `src.NewView(node.Shape)` instead of copying the buffer via `runtime.memmove`. Eliminates `2.26 GB` of eager `Bitcast` weight copies during first-run warmup (`MaxRSS` `6.4 → 5.8 GiB`, `runtime.memmove` cut in half).
+- **Active-prefix `SDPA` half-precision KV conversion (`internal/gobackend/fusedops/sdpa.go`):** `sdpaMultiHeadHalf` now scans boolean masks (8-byte word scan) and `keyValueSeqLen` up front to tighten per-batch `effKVLimits` before choosing `localKV` and before converting K/V, and trims per-head `[0..activeKV)` slices on `BHSD` (not just `BSHD` / single-head). On pre-allocated KV caches (`past_present_share_buffer=true`), short/medium prefills (`S <= 256`) stay L1/L2-local (`localKV=true`), completely eliminating global `kF32`/`vF32` allocation and conversion (`sdpaConvertHalfInputsToF32` `0.40s → 0s`), while long prefills convert only active prefix slots per KV head.
+- **Decomposed `SiLU` fusion (`internal/gobackend/executable.go`):** Extended `fuseSingleConsumerDenseActivations` to detect ONNX-style `Mul(x, Logistic(x))` / `Mul(Logistic(x), x)` (and `FusedActivation(Sigmoid, x)`), absorbing `ActivationSilu` directly into `FusedDense` / `FusedQuantizedDense` (through optional `Reshape` chains) and dead-eliminating both `Logistic` and `Mul` nodes (72 fewer ops/token on Qwen3-4B; `SiLU` now executes in F32 inside the `gate+up` output tile before F16 conversion).
+- **Result (`-n=4 -gen_tokens=64`, 3 warm examples):**
+  - Prefill: `269.8ms (248.35 tok/s)` → **`228.8ms (292.80 tok/s)`** (**`+17.9%`**, **`+55.6%` faster than ORT `188.19 tok/s`**)
+  - Decode: `24.20 tok/s` → **`24.37 tok/s`** (**`+62.1%` faster than ORT `15.03 tok/s`**)
+  - Decode CPU: `167.9 ms/tok` → **`166.6 ms/tok`** (`avg_cores = 4.06`, **`13.4×` less CPU than ORT**)
+  - MaxRSS: `6.4 GiB` → **`5.8 GiB`**.
+
+### Full 11-Example Validation (`-n=11 -prompt_tokens=1024 -gen_tokens=512`, 10 Warm Examples)
+
+Exact workload comparison against `ort-cpu-qwen3-4b-int4.json` (`1,511` prompt tokens, `3,984` generated tokens, `KnightsAnalytics/qwen3-4B-int4` on AMD Ryzen 9 9950X3D):
+
+| Metric | ONNX Runtime CPU 1.31.1 | GoMLX `"go"` (Before) | GoMLX `"go"` (After Opt 1–4) | Speedup vs ORT CPU |
+| :--- | ---: | ---: | ---: | ---: |
+| **Prefill (`1,511` tok)** | `5.5s` (`276.69 tok/s`) | ~`28.5 tok/s` | **`2.7s` (`565.36 tok/s`)** | **`2.04×`** |
+| **Decode (`3,974` tok)** | `4m43s` (`14.00 tok/s`) | `1.62 tok/s` | **`2m48s` (`23.62 tok/s`)** | **`1.69×` (`+68.7%`)** |
+| **Total Wall Time** | `4m49s` (`289.3s`) | ~`40m+` | **`2m50s` (`170.7s`)** | **`1.69×`** |
+| **Decode CPUTime/tok** | `2,240 ms/tok` | `7,400 ms/tok` | **`174.7 ms/tok`** (`4.12` cores) | **`12.8×` less CPU** |
+| **Teacher-Forced Parity** | reference | `100%` (short) | **`4,258 / 4,291 (99.23%)`** | — |
+
+Final full-run CPU profile breakdown (`794.09s` total samples):
+- `quantizedPanelKernel1x16Uint4F16SymContigAVX512VNNIAsm`: **`84.16%`** (`668.31s`)
+- `xsync.CPUPause`: `4.43%` (`35.16s`)
+- `quantizedPanelKernel6x32Uint4F16SymAVX512VNNIAsm`: `3.51%` (`27.91s`)
+- `sdpaMultiHeadHalf` (total across `143,424` calls): `2.90%` (`23.06s`)
+- All other transformer ops combined (`RMSNorm`, `RoPE`, `KV update`, `Add`, `Mul`, `ArgMax`, `Gather`, etc.): `< 4.5%`.
+
+### Attempted & Discarded: L1d-Chunked Portable-SIMD Half Decode SDPA (`trySDPADecodeHalfL1Chunked`)
+
+- Tested replacing `sdpaMultiHeadHalf` on single-token unmasked decode when `numKVHeads >= DRAMWorkers` with a `DRAMWorkers`-capped, `tileLen=64` L1d-chunked online-softmax loop calling portable-SIMD `sdpaDecodeSplitBlockSIMD`.
+- Although it cut `float16ToFloat32AVX512Asm` from `2.31% → 0.96%` and `xsync.CPUPause` from `4.43% → 3.79%`, full `-n=11` decode slowed from **`23.62 → 22.97 tok/s`** (`2m48s → 2m53s`, `CPUTime/tok 174.7 → 177.2ms`) because on `kvLen = 500..1536` the KV cache is L3-resident on Ryzen 9 9950X3D (128 MiB L3), so `sdpaMultiHeadHalf`'s 8-head parallel hand-tuned AVX-512 assembly (`sdpaAVX512BlockFloat32`) outperformed 4-worker portable SIMD + online-softmax tile merges. Reverted to keep the faster path.
