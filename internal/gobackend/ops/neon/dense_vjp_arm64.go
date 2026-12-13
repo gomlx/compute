@@ -51,7 +51,17 @@ func ExecTallSkinnyAtBFloat32ARM64(
 
 	maxParallelism := 1
 	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && m*p*q >= 16384 {
-		maxParallelism = backend.Scheduler.AdjustedMaxParallelism()
+		if useSME && m*p*q > 4*1024*1024 {
+			wholeChip := backend.Scheduler.AcquireWholeChip()
+			if wholeChip {
+				defer backend.Scheduler.ReleaseWholeChip(wholeChip)
+				maxParallelism = backend.Scheduler.UnscaledParallelism()
+			} else {
+				maxParallelism = backend.Scheduler.AdjustedMaxParallelism()
+			}
+		} else {
+			maxParallelism = backend.Scheduler.AdjustedMaxParallelism()
+		}
 	}
 
 	numSlices := 1
@@ -166,6 +176,7 @@ func ExecTallSkinnyAtBFloat32ARM64(
 	} else if useSME {
 		var nextTask atomic.Int64
 		var activeFastSME atomic.Int32
+		var committedWorkers atomic.Int32
 		backend.Scheduler.SaturateUpTo(maxWorkers, func() {
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
@@ -174,15 +185,19 @@ func ExecTallSkinnyAtBFloat32ARM64(
 			if hasSME {
 				if !isEfficiencyCore {
 					activeFastSME.Add(1)
+					defer activeFastSME.Add(-1)
 				}
-				defer func() {
-					if !isEfficiencyCore {
-						activeFastSME.Add(-1)
-					}
-					simdarch.ReleaseSME(clusterID)
-				}()
+				committedWorkers.Add(1)
+				defer committedWorkers.Add(-1)
+				defer simdarch.ReleaseSME(clusterID)
 			} else if isEfficiencyCore {
-				return
+				if !committedWorkers.CompareAndSwap(0, 1) {
+					return
+				}
+				defer committedWorkers.Add(-1)
+			} else {
+				committedWorkers.Add(1)
+				defer committedWorkers.Add(-1)
 			}
 
 			for {

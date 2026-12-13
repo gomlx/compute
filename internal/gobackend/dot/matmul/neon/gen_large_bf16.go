@@ -493,14 +493,16 @@ func neonLargeParallelWithParamsBFloat16( //alt:bf16
 	numKPanels := (contractingSize + params.PanelContractingSize - 1) / params.PanelContractingSize
 	isSMEKernel := NEONUseAsm && params.LHSL1KernelRows >= 16 //alt:f32|bf16|f16
 	//alt:f64  isSMEKernel := NEONUseAsm && params.LHSL1KernelRows >= 8 && params.RHSL1KernelCols >= 8
-	useM1Direct := NEONUseAsm && lhsCrossSize == 1 && len(cachedLHSPanels) == 0 && (params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16 || params.RHSL1KernelCols == 32) //alt:f32|bf16
-	//alt:f64  useM1Direct := NEONUseAsm && lhsCrossSize == 1 && len(cachedLHSPanels) == 0 && (params.RHSL1KernelCols == 4 || params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16)
-	//alt:f16  useM1Direct := false
+	m1DirectAllowed := NEONUseAsm && (params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16 || params.RHSL1KernelCols == 32) //alt:f32|bf16
+	//alt:f64  m1DirectAllowed := NEONUseAsm && (params.RHSL1KernelCols == 4 || params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16)
+	//alt:f16  m1DirectAllowed := false
+	useM1Direct := m1DirectAllowed && lhsCrossSize == 1 && len(cachedLHSPanels) == 0
 	numColPanels := (rhsCrossSize + params.RHSPanelCrossSize - 1) / params.RHSPanelCrossSize
 	rhsPanelsPerBatch := numKPanels * numColPanels
 	numRowPanels := (lhsCrossSize + params.LHSPanelCrossSize - 1) / params.LHSPanelCrossSize
 	lhsPanelsPerBatch := numKPanels * numRowPanels
-	needTempOutput := (useM1Direct && rhsCrossSize%params.RHSL1KernelCols != 0) || (!useM1Direct && !isSMEKernel && ((lhsCrossSize%params.LHSL1KernelRows != 0) || (rhsCrossSize%params.RHSL1KernelCols != 0)))
+	needM1TailTemp := m1DirectAllowed && isSMEKernel && len(cachedLHSPanels) == 0 && (lhsCrossSize%params.LHSL1KernelRows == 1) && (rhsCrossSize%params.RHSL1KernelCols != 0)
+	needTempOutput := (useM1Direct && rhsCrossSize%params.RHSL1KernelCols != 0) || needM1TailTemp || (!useM1Direct && !isSMEKernel && ((lhsCrossSize%params.LHSL1KernelRows != 0) || (rhsCrossSize%params.RHSL1KernelCols != 0)))
 
 	var workBuf [1024]matmul.WorkItem
 	var workItems []matmul.WorkItem
@@ -787,8 +789,12 @@ func neonLargeParallelWithParamsBFloat16( //alt:bf16
 		)
 		if needTempOutput {
 			var ok bool
-			packedOutputRef, packedOutput, ok = GetBuffer[float32](backend, params.LHSPanelCrossSize*params.RHSPanelCrossSize) //alt:f32|bf16|f16
-			//alt:f64  packedOutputRef, packedOutput, ok = GetBuffer[float64](backend, params.LHSPanelCrossSize*params.RHSPanelCrossSize)
+			tempRows := params.LHSPanelCrossSize
+			if useM1Direct || isSMEKernel {
+				tempRows = 1
+			}
+			packedOutputRef, packedOutput, ok = GetBuffer[float32](backend, tempRows*params.RHSPanelCrossSize) //alt:f32|bf16|f16
+			//alt:f64  packedOutputRef, packedOutput, ok = GetBuffer[float64](backend, tempRows*params.RHSPanelCrossSize)
 			if !ok {
 				return
 			}
@@ -796,8 +802,9 @@ func neonLargeParallelWithParamsBFloat16( //alt:bf16
 			if numKPanels > 1 {
 				maxAccumPanels := min(64, numRowPanels)
 				accumRows := params.LHSPanelCrossSize
-				if useM1Direct {
+				if useM1Direct || isSMEKernel {
 					accumRows = 1
+					maxAccumPanels = 1
 				}
 				accumOutputRef, accumOutput, ok = GetBuffer[float32](backend, maxAccumPanels*accumRows*params.RHSPanelCrossSize) //alt:f32|bf16|f16
 				//alt:f64  accumOutputRef, accumOutput, ok = GetBuffer[float64](backend, maxAccumPanels*accumRows*params.RHSPanelCrossSize)
@@ -1212,9 +1219,10 @@ func neonLargeMultiWithParamsBFloat16( //alt:bf16
 	eff := backend.Scheduler.EffectiveParallelism()
 	isSMEKernel := NEONUseAsm && params.LHSL1KernelRows >= 16 //alt:f32|bf16|f16
 	//alt:f64  isSMEKernel := NEONUseAsm && params.LHSL1KernelRows >= 8 && params.RHSL1KernelCols >= 8
-	useM1Direct := NEONUseAsm && batchSize == 1 && lhsCrossSize == 1 && (params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16 || params.RHSL1KernelCols == 32) //alt:f32|bf16
-	//alt:f64  useM1Direct := NEONUseAsm && batchSize == 1 && lhsCrossSize == 1 && (params.RHSL1KernelCols == 4 || params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16)
-	//alt:f16  useM1Direct := false
+	m1DirectAllowed := NEONUseAsm && (params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16 || params.RHSL1KernelCols == 32) //alt:f32|bf16
+	//alt:f64  m1DirectAllowed := NEONUseAsm && (params.RHSL1KernelCols == 4 || params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16)
+	//alt:f16  m1DirectAllowed := false
+	useM1Direct := m1DirectAllowed && batchSize == 1 && lhsCrossSize == 1
 	minFlopsPerWorker := matmul.MinLargeMatMulFlopsPerWorker
 	if hasPackedCache {
 		minFlopsPerWorker = matmul.MinCachedLargeMatMulFlopsPerWorker
@@ -1278,7 +1286,7 @@ func neonLargeMultiWithParamsBFloat16( //alt:bf16
 		rhsPanelsPerBatch[tIdx] = numKPanels * numColPanels
 		if t.RHSCrossSize%tParams.RHSL1KernelCols != 0 {
 			needM1TempOutput = true
-			if !isSMEKernel {
+			if !isSMEKernel || (m1DirectAllowed && lhsCrossSize%tParams.LHSL1KernelRows == 1) {
 				needTempOutput = true
 			}
 		}
@@ -1485,15 +1493,21 @@ func neonLargeMultiWithParamsBFloat16( //alt:bf16
 		)
 		if needTempOutput {
 			var ok bool
-			packedOutputRef, packedOutput, ok = GetBuffer[float32](backend, params.LHSPanelCrossSize*params.RHSPanelCrossSize) //alt:f32|bf16|f16
-			//alt:f64  packedOutputRef, packedOutput, ok = GetBuffer[float64](backend, params.LHSPanelCrossSize*params.RHSPanelCrossSize)
+			tempSize := params.LHSPanelCrossSize * params.RHSPanelCrossSize
+			accumSize := maxMPanelsPerSubChunk * params.LHSPanelCrossSize * params.RHSPanelCrossSize
+			if isSMEKernel {
+				tempSize = params.RHSPanelCrossSize
+				accumSize = params.RHSPanelCrossSize
+			}
+			packedOutputRef, packedOutput, ok = GetBuffer[float32](backend, tempSize) //alt:f32|bf16|f16
+			//alt:f64  packedOutputRef, packedOutput, ok = GetBuffer[float64](backend, tempSize)
 			if !ok {
 				return
 			}
 			defer ReleaseBuffer(packedOutputRef)
 			if numKPanels > 1 {
-				accumOutputRef, accumOutput, ok = GetBuffer[float32](backend, maxMPanelsPerSubChunk*params.LHSPanelCrossSize*params.RHSPanelCrossSize) //alt:f32|bf16|f16
-				//alt:f64  accumOutputRef, accumOutput, ok = GetBuffer[float64](backend, maxMPanelsPerSubChunk*params.LHSPanelCrossSize*params.RHSPanelCrossSize)
+				accumOutputRef, accumOutput, ok = GetBuffer[float32](backend, accumSize) //alt:f32|bf16|f16
+				//alt:f64  accumOutputRef, accumOutput, ok = GetBuffer[float64](backend, accumSize)
 				if !ok {
 					return
 				}
@@ -1668,8 +1682,9 @@ func neonLargeMatrixSliceBFloat16( //alt:bf16
 			numMPanels = ((rowEnd - 1) / params.LHSPanelCrossSize) - (rowStart / params.LHSPanelCrossSize) + 1
 		}
 		canCacheAllLHS := len(packedLHS) >= numMPanels*numKPanels*lhsPanelBufSize
-		useM1Direct := NEONUseAsm && rowEnd-rowStart == 1 && len(cachedLHSPanels) == 0 && (params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16 || params.RHSL1KernelCols == 32) //alt:f32|bf16
-		//alt:f64  useM1Direct := NEONUseAsm && rowEnd-rowStart == 1 && len(cachedLHSPanels) == 0 && (params.RHSL1KernelCols == 4 || params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16)
+		canUseM1Temp := rhsPanelWidth%params.RHSL1KernelCols == 0 || len(packedOutput) >= params.RHSPanelCrossSize || (numKPanels > 1 && len(accumBuffer) >= params.RHSPanelCrossSize)                  //alt:f32|bf16|f64
+		useM1Direct := NEONUseAsm && rowEnd-rowStart == 1 && len(cachedLHSPanels) == 0 && canUseM1Temp && (params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16 || params.RHSL1KernelCols == 32) //alt:f32|bf16
+		//alt:f64  useM1Direct := NEONUseAsm && rowEnd-rowStart == 1 && len(cachedLHSPanels) == 0 && canUseM1Temp && (params.RHSL1KernelCols == 4 || params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16)
 		//alt:f16  useM1Direct := false
 		accumPanelRows := params.LHSPanelCrossSize
 		if useM1Direct {
