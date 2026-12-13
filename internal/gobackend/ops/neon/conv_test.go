@@ -7,6 +7,8 @@ package neon
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -14,23 +16,31 @@ import (
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/ops"
+	"github.com/gomlx/compute/internal/gobackend/simdarch"
 	"github.com/gomlx/compute/shapes"
 )
 
-func compareConvBuffers(t *testing.T, label string, gotBuf, wantBuf *gobackend.Buffer, tol float64) {
-	t.Helper()
+func checkConvBuffers(label string, gotBuf, wantBuf *gobackend.Buffer, tol float64) error {
 	got := gotBuf.Flat.([]float32)
 	want := wantBuf.Flat.([]float32)
 	if len(got) != len(want) {
-		t.Fatalf("%s: length mismatch got %d, want %d", label, len(got), len(want))
+		return fmt.Errorf("%s: length mismatch got %d, want %d", label, len(got), len(want))
 	}
 	for i := range got {
 		diff := math.Abs(float64(got[i] - want[i]))
 		relTol := tol * math.Max(1.0, math.Abs(float64(want[i])))
 		if diff > relTol || math.IsNaN(float64(got[i])) {
-			t.Fatalf("%s: mismatch at flat idx %d: got %v, want %v (diff %v > %v)",
+			return fmt.Errorf("%s: mismatch at flat idx %d: got %v, want %v (diff %v > %v)",
 				label, i, got[i], want[i], diff, relTol)
 		}
+	}
+	return nil
+}
+
+func compareConvBuffers(t *testing.T, label string, gotBuf, wantBuf *gobackend.Buffer, tol float64) {
+	t.Helper()
+	if err := checkConvBuffers(label, gotBuf, wantBuf, tol); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -487,4 +497,197 @@ func TestConvKernelGradSME32x32DirectEdgeSizes(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestConvSMEConcurrencyAndContention is a regression test for issue #108:
+// concurrent Conv ops (inter-op parallel or concurrent Execute calls) under SME
+// cluster contention must never drop all workers and return unwritten or zero buffers.
+func TestConvSMEConcurrencyAndContention(t *testing.T) {
+	if !gobackend.IsSMEAllowed {
+		t.Skip("ARM64 SME is not supported or allowed on this host")
+	}
+
+	bIntf, err := gobackend.New("")
+	if err != nil {
+		t.Fatalf("gobackend.New failed: %+v", err)
+	}
+	backend := bIntf.(*gobackend.Backend)
+	defer backend.Finalize()
+
+	axesFwd := compute.ConvolveAxesConfig{
+		InputBatch:           0,
+		InputSpatial:         []int{1, 2},
+		InputChannels:        3,
+		KernelSpatial:        []int{0, 1},
+		KernelInputChannels:  2,
+		KernelOutputChannels: 3,
+		OutputBatch:          0,
+		OutputSpatial:        []int{1, 2},
+		OutputChannels:       3,
+	}
+
+	// 1. Concurrent Conv2DStandard (both 3x3 and 1x1) across goroutines while holding
+	// cluster SME locks on background workers to simulate heavy SME contention.
+	for _, tc := range []struct {
+		name  string
+		inC   int
+		outC  int
+		kSize int
+		pad   [][2]int
+	}{
+		{"3x3_Direct2D", 32, 64, 3, [][2]int{{1, 1}, {1, 1}}},
+		{"1x1_Unit", 64, 64, 1, nil},
+	} {
+		t.Run("Standard_"+tc.name, func(t *testing.T) {
+			inShape := shapes.Make(dtypes.Float32, 1, 64, 128, tc.inC)
+			kerShape := shapes.Make(dtypes.Float32, tc.kSize, tc.kSize, tc.inC, tc.outC)
+
+			builder := backend.Builder("conv_std_concurrent_" + tc.name)
+			fn := builder.Main()
+			inOp, err := fn.Parameter("x", inShape, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kerOp, err := fn.Parameter("k", kerShape, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outOp, err := fn.ConvGeneral(inOp, kerOp, axesFwd, []int{1, 1}, tc.pad, nil, nil, 1, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			convNode := outOp.(*gobackend.Node)
+
+			inBuf := makeDeterministicBuffer(t, backend, inShape, 1.0)
+			defer backend.PutBuffer(inBuf)
+			kerBuf := makeDeterministicBuffer(t, backend, kerShape, 2.0)
+			defer backend.PutBuffer(kerBuf)
+
+			inputs := []*gobackend.Buffer{inBuf, kerBuf}
+			owned := []bool{false, false}
+
+			wantBuf, err := execConvGeneralNEON(backend, convNode, inputs, owned)
+			if err != nil {
+				t.Fatalf("execConvGeneralNEON failed: %+v", err)
+			}
+			defer backend.PutBuffer(wantBuf)
+
+			// Run concurrently across 6 goroutines for several rounds.
+			const numGoroutines = 6
+			const numRounds = 5
+			var wg sync.WaitGroup
+			for g := range numGoroutines {
+				wg.Add(1)
+				go func(gid int) {
+					defer wg.Done()
+					for r := range numRounds {
+						gotBuf, err := execConvGeneralSME(backend, convNode, inputs, owned)
+						if err != nil {
+							t.Errorf("goroutine %d round %d: execConvGeneralSME failed: %+v", gid, r, err)
+							return
+						}
+						if err := checkConvBuffers(fmt.Sprintf("g%d_r%d", gid, r), gotBuf, wantBuf, 1e-4); err != nil {
+							t.Error(err)
+							backend.PutBuffer(gotBuf)
+							return
+						}
+						backend.PutBuffer(gotBuf)
+					}
+				}(g)
+			}
+			wg.Wait()
+		})
+	}
+
+	// 2. Conv2DKernelGrad under SME cluster contention (previously risked dropping all workers
+	// via remainingWorkers when SaturateUpTo ran fewer helpers than maxWorkers or SME was busy).
+	t.Run("KernelGrad_Contention", func(t *testing.T) {
+		axesVJP := compute.ConvolveAxesConfig{
+			InputBatch:           3,
+			InputSpatial:         []int{1, 2},
+			InputChannels:        0,
+			KernelSpatial:        []int{1, 2},
+			KernelInputChannels:  0,
+			KernelOutputChannels: 3,
+			OutputBatch:          2,
+			OutputSpatial:        []int{0, 1},
+			OutputChannels:       3,
+		}
+		inShape := shapes.Make(dtypes.Float32, 4, 32, 32, 32)
+		kerShape := shapes.Make(dtypes.Float32, 4, 32, 32, 64)
+		builder := backend.Builder("conv_kgrad_concurrent")
+		fn := builder.Main()
+		inOp, err := fn.Parameter("x", inShape, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kerOp, err := fn.Parameter("k", kerShape, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outOp, err := fn.ConvGeneral(inOp, kerOp, axesVJP, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		convNode := outOp.(*gobackend.Node)
+
+		inBuf := makeDeterministicBuffer(t, backend, inShape, 0.5)
+		defer backend.PutBuffer(inBuf)
+		kerBuf := makeDeterministicBuffer(t, backend, kerShape, 1.5)
+		defer backend.PutBuffer(kerBuf)
+
+		inputs := []*gobackend.Buffer{inBuf, kerBuf}
+		owned := []bool{false, false}
+
+		wantBuf, err := execConvGeneralNEON(backend, convNode, inputs, owned)
+		if err != nil {
+			t.Fatalf("execConvGeneralNEON failed: %+v", err)
+		}
+		defer backend.PutBuffer(wantBuf)
+
+		// Occupy SME locks from helper goroutines while executing ConvKernelGradSME.
+		stopCh := make(chan struct{})
+		var lockWg sync.WaitGroup
+		for range runtime.GOMAXPROCS(0) {
+			lockWg.Add(1)
+			go func() {
+				defer lockWg.Done()
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				cl, ok, _ := simdarch.AcquireSME()
+				if ok {
+					defer simdarch.ReleaseSME(cl)
+				}
+				<-stopCh
+			}()
+		}
+
+		// Yield briefly so lock holders acquire SME before we run concurrent rounds.
+		for range 8 {
+			runtime.Gosched()
+		}
+		var execWg sync.WaitGroup
+		for g := range 4 {
+			execWg.Add(1)
+			go func(gid int) {
+				defer execWg.Done()
+				for r := range 4 {
+					gotBuf, err := execConvGeneralSME(backend, convNode, inputs, owned)
+					if err != nil {
+						t.Errorf("goroutine %d round %d: execConvGeneralSME failed: %+v", gid, r, err)
+						return
+					}
+					if err := checkConvBuffers(fmt.Sprintf("kgrad_g%d_r%d", gid, r), gotBuf, wantBuf, 2e-4); err != nil {
+						t.Error(err)
+						backend.PutBuffer(gotBuf)
+						return
+					}
+					backend.PutBuffer(gotBuf)
+				}
+			}(g)
+		}
+		execWg.Wait()
+		close(stopCh)
+		lockWg.Wait()
+	})
 }

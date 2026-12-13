@@ -6,6 +6,8 @@ package neon_test
 
 import (
 	"math/rand/v2"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/gomlx/compute/internal/gobackend"
@@ -146,5 +148,67 @@ func BenchmarkTallSkinnyAtBFloat32ARM64(b *testing.B) {
 	for b.Loop() {
 		neon.ExecTallSkinnyAtBFloat32ARM64(backend, a, bMat, m, p, q, out)
 	}
+}
+
+func TestTallSkinnyAtBSMEContention(t *testing.T) {
+	if !gobackend.IsSMEAllowed {
+		t.Skip("ARM64 SME is not supported or allowed on this host")
+	}
+	backend, err := gobackend.NewBackend()
+	if err != nil {
+		t.Fatalf("NewBackend failed: %+v", err)
+	}
+
+	const m, p, q = 8192, 64, 96
+	a := make([]float32, m*p)
+	bMat := make([]float32, m*q)
+	for i := range a {
+		a[i] = float32((i%31)-15) * 0.02
+	}
+	for i := range bMat {
+		bMat[i] = float32((i%29)-14) * 0.02
+	}
+	want := refAtB(a, bMat, m, p, q)
+
+	stopCh := make(chan struct{})
+	var lockWg sync.WaitGroup
+	for range runtime.GOMAXPROCS(0) {
+		lockWg.Add(1)
+		go func() {
+			defer lockWg.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			cl, ok, _ := simdarch.AcquireSME()
+			if ok {
+				defer simdarch.ReleaseSME(cl)
+			}
+			<-stopCh
+		}()
+	}
+	for range 8 {
+		runtime.Gosched()
+	}
+
+	var execWg sync.WaitGroup
+	for g := range 4 {
+		execWg.Add(1)
+		go func(gid int) {
+			defer execWg.Done()
+			got := make([]float32, p*q)
+			for r := range 4 {
+				if !neon.ExecTallSkinnyAtBFloat32ARM64(backend, a, bMat, m, p, q, got) {
+					t.Errorf("g%d r%d: ExecTallSkinnyAtBFloat32ARM64 returned false", gid, r)
+					return
+				}
+				if ok, diff := testutil.IsInDelta(want, got, 1e-2); !ok {
+					t.Errorf("g%d r%d: mismatch: %s", gid, r, diff)
+					return
+				}
+			}
+		}(g)
+	}
+	execWg.Wait()
+	close(stopCh)
+	lockWg.Wait()
 }
 

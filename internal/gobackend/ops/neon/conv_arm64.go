@@ -494,8 +494,9 @@ func execConvStandardNEON(
 		}
 	}
 
+	flops := M * K * N
 	maxWorkers := min(numMTiles, backend.Scheduler.AdjustedMaxParallelism())
-	if maxWorkers <= 1 || M*K*N < 16384 {
+	if maxWorkers <= 1 || flops < 16384 {
 		var patchBuf []float32
 		if !p.Is1x1Unit || M%4 != 0 {
 			patchBufObj, bufSlice, err := ops.GetScratchFloat32(backend, patchBufSize)
@@ -1003,8 +1004,16 @@ func execConvStandardSME(
 		}
 	}
 
+	flops := M * K * N
 	maxWorkers := min(numMTiles, backend.Scheduler.AdjustedMaxParallelism())
-	if maxWorkers <= 1 || M*K*N < 16384 {
+	if flops > 4*1024*1024 && numMTiles > 1 {
+		wholeChip := backend.Scheduler.AcquireWholeChip()
+		if wholeChip {
+			defer backend.Scheduler.ReleaseWholeChip(wholeChip)
+			maxWorkers = min(numMTiles, backend.Scheduler.UnscaledParallelism())
+		}
+	}
+	if maxWorkers <= 1 || flops < 16384 {
 		patchBufObj, patchBuf, err := ops.GetScratchFloat32(backend, mTile*K)
 		if err != nil {
 			backend.PutBuffer(output)
@@ -1028,8 +1037,9 @@ func execConvStandardSME(
 	}
 
 	var nextTile atomic.Int64
-	var activeSME atomic.Int32
 	var activeFastSME atomic.Int32
+	var committedWorkers atomic.Int32
+	var workerErr atomic.Pointer[error]
 	neonNeedsPatchBuf := !(canDirect2D && outHW > 0 && p.OutW%4 == 0 && M%4 == 0) && !(p.Is1x1Unit && M%4 == 0)
 	backend.Scheduler.SaturateUpTo(maxWorkers, func() {
 		runtime.LockOSThread()
@@ -1037,26 +1047,30 @@ func execConvStandardSME(
 
 		clusterID, useSME, isEfficiencyCore := simdarch.AcquireSMEWithLimit(2, 1)
 		if useSME {
-			activeSME.Add(1)
 			if !isEfficiencyCore {
 				activeFastSME.Add(1)
+				defer activeFastSME.Add(-1)
 			}
-			defer func() {
-				if !isEfficiencyCore {
-					activeFastSME.Add(-1)
-				}
-				activeSME.Add(-1)
-				simdarch.ReleaseSME(clusterID)
-			}()
+			committedWorkers.Add(1)
+			defer committedWorkers.Add(-1)
+			defer simdarch.ReleaseSME(clusterID)
 		} else if isEfficiencyCore {
-			// Efficiency cluster SME is already saturated; avoid slow E-core NEON tail stalls.
-			return
+			// Efficiency cluster SME is already saturated; avoid slow E-core NEON tail stalls
+			// unless no other worker has committed to processing tiles yet.
+			if !committedWorkers.CompareAndSwap(0, 1) {
+				return
+			}
+			defer committedWorkers.Add(-1)
+		} else {
+			committedWorkers.Add(1)
+			defer committedWorkers.Add(-1)
 		}
 
 		var patchBuf []float32
 		if useSME || neonNeedsPatchBuf {
 			patchBufObj, bufSlice, err := ops.GetScratchFloat32(backend, mTile*K)
 			if err != nil {
+				workerErr.CompareAndSwap(nil, &err)
 				return
 			}
 			defer backend.PutBuffer(patchBufObj)
@@ -1067,6 +1081,7 @@ func execConvStandardSME(
 		if useSME {
 			packedLHSBuf, bufSlice, err := ops.GetScratchFloat32(backend, K*32)
 			if err != nil {
+				workerErr.CompareAndSwap(nil, &err)
 				return
 			}
 			defer backend.PutBuffer(packedLHSBuf)
@@ -1102,6 +1117,10 @@ func execConvStandardSME(
 			}
 		}
 	})
+	if errPtr := workerErr.Load(); errPtr != nil {
+		backend.PutBuffer(output)
+		return nil, *errPtr
+	}
 	return output, nil
 }
 
@@ -1138,9 +1157,9 @@ func execConvKernelGradNEON(
 	panelsPerFilter := numRowPanels * numColPanels
 	baseTasks := kH * kW * panelsPerFilter
 
-	maxParallelism := backend.Scheduler.AdjustedMaxParallelism()
 	totalOutRows := p.BatchSize * p.OutH
 	totalPixels := totalOutRows * p.OutW
+	maxParallelism := backend.Scheduler.AdjustedMaxParallelism()
 	numSlices := 1
 	if maxParallelism > 1 && totalOutRows >= 4 && totalPixels >= 16384 {
 		switch {
@@ -1288,9 +1307,17 @@ func execConvKernelGradSME(
 	panelsPerFilter := numRowPanels * numColPanels
 	baseTasks := kH * kW * panelsPerFilter
 
-	maxParallelism := backend.Scheduler.AdjustedMaxParallelism()
 	totalOutRows := p.BatchSize * p.OutH
 	totalPixels := totalOutRows * p.OutW
+	flops := totalPixels * kH * kW * inC * outC
+	maxParallelism := backend.Scheduler.AdjustedMaxParallelism()
+	if flops > 4*1024*1024 {
+		wholeChip := backend.Scheduler.AcquireWholeChip()
+		if wholeChip {
+			defer backend.Scheduler.ReleaseWholeChip(wholeChip)
+			maxParallelism = backend.Scheduler.UnscaledParallelism()
+		}
+	}
 	numSlices := 1
 	if maxParallelism > 1 && totalOutRows >= 16 && totalPixels >= 32768 {
 		switch {
@@ -1548,31 +1575,12 @@ func execConvKernelGradSME(
 	}
 
 	var nextTask atomic.Int64
-	var activeSME atomic.Int32
-	var remainingWorkers atomic.Int32
-	remainingWorkers.Store(int32(maxWorkers))
-	backend.Scheduler.SaturateUpTo(maxWorkers, func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		clusterID, useSME, isEfficiencyCore := simdarch.AcquireSME()
-		if useSME {
-			activeSME.Add(1)
-			defer func() {
-				activeSME.Add(-1)
-				simdarch.ReleaseSME(clusterID)
-				remainingWorkers.Add(-1)
-			}()
-		} else {
-			if remainingWorkers.Add(-1) > 0 || activeSME.Load() > 0 {
-				return
-			}
-		}
-
+	var activeFastSME atomic.Int32
+	runKernelGradLoop := func(useSME, isEfficiencyCore bool) {
 		for {
 			// Avoid letting the slower Efficiency cluster SME unit grab one
 			// of the final 2 tasks when faster Super/Performance SME units are active.
-			if useSME && isEfficiencyCore && activeSME.Load() > 1 && totalTasks-int(nextTask.Load()) <= 2 {
+			if useSME && isEfficiencyCore && activeFastSME.Load() > 0 && totalTasks-int(nextTask.Load()) <= 2 {
 				break
 			}
 			taskIdx := int(nextTask.Add(1) - 1)
@@ -1604,7 +1612,32 @@ func execConvKernelGradSME(
 				processRangeNEON(partialSlices[sliceIdx], ky, kx, cInStart, validRows, cOutStart, validCols, rStart, rEnd)
 			}
 		}
+	}
+
+	backend.Scheduler.SaturateUpTo(maxWorkers, func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		clusterID, useSME, isEfficiencyCore := simdarch.AcquireSMEWithSpin(1, 1, 524288)
+		if !useSME {
+			return
+		}
+		if !isEfficiencyCore {
+			activeFastSME.Add(1)
+			defer activeFastSME.Add(-1)
+		}
+		defer simdarch.ReleaseSME(clusterID)
+
+		runKernelGradLoop(true, isEfficiencyCore)
 	})
+
+	// If all SME units were occupied by concurrent operations and zero tasks were claimed,
+	// execute the remaining tasks in parallel on NEON.
+	if int(nextTask.Load()) < totalTasks {
+		backend.Scheduler.SaturateUpTo(maxWorkers, func() {
+			runKernelGradLoop(false, false)
+		})
+	}
 
 	for s := 1; s < numSlices; s++ {
 		addSliceFloat32NEON(out, partialSlices[s])
