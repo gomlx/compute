@@ -1,7 +1,5 @@
 ## v0.1.43 - 2026-12-14
 
-## Unreleased
-
 - 2026-12-14:
   - `internal/gobackend`, `support/backendtest`, CI:
     - Merged PR #110 fixing a parallel-execution data race when releasing closure-captured inputs (`internal/gobackend/executable.go`) and double/premature release of donated captured buffers in `execIf` (`internal/gobackend/ops/if.go`), with regression tests `TestParallelIfsSharingCapturedValue` and `TestIfDonatedCapturedValue`.
@@ -16,24 +14,32 @@
 
 ## v0.1.42 - 2026-12-13
 
+- 2026-12-13:
+  - `internal/gobackend` (PR #109, fixes #108):
+    - Fixed skipped ARM64 SME `ConvGeneral` (`execConvStandardSME`, `execConvKernelGradSME` in `ops/neon/conv_arm64.go`) and `FusedDenseVJP` (`ExecTallSkinnyAtBFloat32ARM64` in `ops/neon/dense_vjp_arm64.go`) ops under concurrent SME contention that could return unwritten pooled buffers: guaranteed active worker progress (`committedWorkers`), added brief spin-acquire (`simdarch.AcquireSMEWithSpin`) with NEON fallback for remaining tiles, and added `WholeChip` serialization for large (`> 4M` MAC) ops to avoid multi-op SME contention storms.
+    - Fixed intermittent `M=1` tail matmul slice-bounds panic in `neonLargeMatrixSlice*` (`dot/matmul/neon/large.go` and regenerated `gen_large_{bf16,f16,f64}.go`) when `lhsCrossSize % LHSL1KernelRows == 1` by fixing `needM1TailTemp` and `accumRows` allocation.
+    - Added regression tests `TestParallelConvBranches`, `TestConvSMEConcurrencyAndContention`, `TestTallSkinnyAtBSMEContention`, and `TestSMELargeM1TailRemainder`.
+  - `docs`:
+    - Added initial experimental profiling design document (`docs/Profiling.md`).
+
 ## v0.1.41 - 2026-12-07
 
-## v0.1.40 - 2026-12-06
-
-## v0.1.39 - 2026-12-05
-
-## v0.1.38 - 2026-12-04
-
-## Unreleased
-
-- 2026-12-06:
-  - `internal/gobackend`:
-    - Fixed stale `FunctionExecutable` node indices on non-main functions and closures after `Builder.Optimize()` (`builder.go`): recompile returned non-main functions and closures after optimization/DAG sorting so `Schedule`, `NumUses`, and `Dependents` stay consistent with post-optimization `Node.Index` values. Added regression test `TestFunctionRecompileAfterOptimize`.
+- 2026-12-07:
+  - `internal/gobackend` (PR #107):
     - Fixed cross-graph constant-cache signature collisions (`constants.go`): `ConstantIdentitySignature` and `constantSubgraphExprSignature` now embed value-based signatures for small constants (`<= 16 B`, e.g. per-graph scalar `zeroPoint`) instead of pointer addresses so separate prefill and decode graphs sharing donated weights reuse the same cached panel.
     - Enabled compact F16-scale panel formats (`QuantizedPanelUint4F16` for 4/2-bit, `QuantizedPanelUint8F16Sym` for symmetric 8-bit, `QuantizedPanelUint8F16` for asymmetric 8-bit) and direct 4-bit nibble packing for `QuantLinear` (`fusedops/quantizeddense.go`, `fusedops/quantizeddense_panel.go`). Cuts 4-bit `QuantLinear` panel size `2.0×` (`2.22× → 1.11×` raw), allowing `quantized_cache=balanced` to cache layer weights and dispatch `1x16Contig` + `PREFETCHNTA` + `DRAMWorkers` kernels (`KnightsAnalytics/qwen3-4B-int4` decode jumped `1.62 → 21.13 tok/s`, prefill `28.5 → 182.5 tok/s`, MaxRSS `11.0 → 5.8 GiB`).
     - Extended compile-time sibling fusion (`executable.go`, `fusedops/quantizeddense_multi.go`) to `QuantLinear` (fusing `Q+K+V` and `gate+up` into single multi-output waves sharing quantized activations and baked constant caching), fused in-wave L1d-hot `F32 → F16/BF16` output conversion, and upgraded `fusedops/quantizeddense.go` and `activations/{avx512,avx2}` half-precision conversion loops to use hardware SIMD `ActiveHalfSliceConverters()` (`KnightsAnalytics/qwen3-4B-int4` `-n=4`: decode `21.00 → 22.03 tok/s`, prefill `206.4 → 234.1 tok/s`, `CPUTime/tok` `-36.5%` from `290.3 → 184.3 ms/tok`).
     - Added exact-size `QuantizedPanelUint4F16Sym` (`1.00×` raw, 64-byte-aligned `576 B` paired sub-blocks omitting redundant `m_w`) across AVX-512 VNNI (`6x32`, `1x32`, `1x16Contig` + `PREFETCHNTA`), AVX2 (`3x16`, `1x16` + `PREFETCHNTA`), ARM64 NEON (`3x16`, `1x16` + `PRFM PLDL1STRM`), and scalar (`constants.go`, `quantizeddense_arch.go`, `fusedops/{quantizeddense,quantizeddense_panel,quantizeddense_ggml_unpack}.go`, `fusedops/{avx512,avx2,neon}/quantizeddense*`). Enabled for symmetric / constant-scalar-ZP 4-bit `QuantLinear` (e.g. ONNX `MatMulNBits` `Uint4` `zp=8`) and GGML `Q4_0` (`KnightsAnalytics/qwen3-4B-int4` `-n=4`: decode `22.03 → 24.20 tok/s` [`+61%` vs ORT CPU], prefill `234.1 → 248.4 tok/s`, `CPUTime/tok` `184.3 → 167.9 ms/tok`, parity `99.22%`).
     - Added zero-copy `execBitcast` views (`ops/bitcast.go`), active-prefix `BHSD` & boolean-mask half-precision KV conversion in `sdpaMultiHeadHalf` (`fusedops/sdpa.go`), and compile-time decomposed `SiLU` fusion (`Mul(x, Logistic(x))` → `ActivationSilu` absorbed into `FusedDense`/`FusedQuantizedDense`, `executable.go`) (`KnightsAnalytics/qwen3-4B-int4` `-n=4`: prefill `248.4 → 292.8 tok/s` [`+17.9%`, `+55.6%` vs ORT CPU], decode `24.20 → 24.37 tok/s` [`+62.1%` vs ORT CPU], MaxRSS `6.4 → 5.8 GiB`).
+
+## v0.1.40 - 2026-12-06
+
+- 2026-12-06:
+  - `internal/gobackend`:
+    - Fixed stale `FunctionExecutable` node indices on non-main functions and closures after `Builder.Optimize()` (`builder.go`): recompile returned non-main functions and closures after optimization/DAG sorting so `Schedule`, `NumUses`, and `Dependents` stay consistent with post-optimization `Node.Index` values. Added regression test `TestFunctionRecompileAfterOptimize`.
+  - Added GitHub Sponsors configuration (`.github/FUNDING.yml`) and Sponsor badge in `README.md`.
+
+## v0.1.39 - 2026-12-05
 
 - 2026-12-05:
   - Added a one-time cached DRAM bandwidth saturation probe and per-op worker cap for memory-bandwidth-bound `"go"` backend decode ops (`support/envutil/envutil.go`, `gobackend/gobackend.go`, `internal/gobackend/{gobackend,executable,hw_probe,hw_probe_linux,hw_probe_darwin,hw_probe_other,hw_probe_test}.go`, `internal/gobackend/scheduler/scheduler.go`, `internal/gobackend/fusedops/{quantizeddense_multi,linear_attention,sdpa_decode_split}.go`, `internal/gobackend/fusedops/{avx512,avx2,neon}/quantizeddense.go`):
@@ -78,6 +84,10 @@
     - On AMD Ryzen 9 9950X3D (AVX-512, `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, Dolly benchmark, 10 warm examples, default `GOMLX_BACKEND=go`):
       - Prefill improved from `320.64 tok/s` (`4.8s`) to **`553.07 tok/s` (`2.8s`)** (61% faster than Ollama CPU `344.27 tok/s` / `4.5s`).
       - Decode improved **3.0×** from `5.15 tok/s` (`CPUTime/tok=2.6s`) to **`15.43 tok/s` (`CPUTime/tok=1.1s`, sustaining `~53 GB/s` DDR5 bandwidth vs Ollama CPU `17.74 tok/s` / `53.9 GB/s`)**.
+
+## v0.1.38 - 2026-12-04
+
+- 2026-12-04:
   - Optimized `"go"` backend `FusedLinearAttention` with a chunkwise WY path reusing existing `matmul` kernels and an L1d-resident column-tiled portable SIMD recurrence (`internal/gobackend/linear_attention_arch.go`, `internal/gobackend/fusedops/linear_attention.go`, `internal/gobackend/fusedops/linear_attention_chunked.go`, `internal/gobackend/fusedops/linear_attention_simd.go`, `internal/gobackend/fusedops/linear_attention_test.go`, `support/backendtest/benchmarks.go`):
     - **Chunkwise WY via existing `matmul`** (`linear_attention_chunked.go`): for scalar-decay and non-decay variants (Simple Linear Attention, Mamba-2/SSD, DeltaNet, Gated DeltaNet / Qwen3.5) with `seqLen >= 4`, computes intra-chunk `Q@K^T` and `K@K^T` once per `(batch, kvHead)` group and shares them across all `headRepeat` value heads, solves the unit lower-triangular WY system `(I + L) X = B` in-place via register-pinned portable SIMD forward substitution, and delegates all matrix multiplications (`Q@K^T`, `K@K^T`, `W@S`, `Q_dec@S`, `A@V_new`, `K_dec^T@V_new`) to the existing `dot/matmul` implementations (automatically leveraging AVX-512, AVX2, ARM64 NEON, Apple SME, and NoSIMD with zero duplicated GEMM code). For single-chunk zero-state inference (`InitialState == nil`, `!ReturnFinalState`, `seqLen <= 96`), skips all recurrent state matmuls and allocations completely; uses dynamic exact chunk lengths with zero padding and overflow-free `exp(G[i] - G[j])` with automatic recurrent fallback on extreme positive log-decay.
     - **Column-tiled lazy-scale portable SIMD recurrence** (`linear_attention.go`, `linear_attention_simd.go`, `linear_attention_arch.go`): for short sequences (`seqLen < 4`, e.g. `seqLen == 1` autoregressive decode), channel-wise decay (`GLA`/`KDA`), and `Float64`, exploits column independence along `headVDim` to keep `state[headKDim, tileV]` L1d-resident, fuses decay via lazy cumulative scaling (cutting 4 state sweeps down to 2: read-only `k^T S` + fused `S += k delta^T; o += q^T S`), eliminates per-head heap allocations via `sync.Pool`, uses `ActiveHalfSliceConverters()` for SIMD `Float16`/`BFloat16` conversions, and registers `PrioritySIMD` kernels with 4-row unrolled register-pinned accumulators.
@@ -89,6 +99,19 @@
     - Extensible `FusedLinearAttentionConfig` struct (`LogDecay`, `Beta`, `InitialState`, `UseQKL2Norm`, `QueryScale`, `TiledKVHeads`, `ReturnFinalState`, `QuantizedMatmuls`) unifying all 6 linear-attention / state-space variants (standard linear attention, GLA scalar decay, KDA channel-wise decay, DeltaNet, Gated DeltaNet, and KDA DeltaNet), both `AxesLayoutBSHD` and `AxesLayoutBHSD`, Grouped Value Attention (interleaved or tiled), fused Q/K L2 normalization, optional `InitialState` and `FinalState`, dynamic batch/sequence dimensions, and all 4 float dtypes (`Float32`, `Float64`, `Float16`, `BFloat16`, with optional mixed-precision float `LogDecay`/`Beta`/`InitialState`).
     - Implemented parallelized `"go"` backend `FusedLinearAttention` kernel across all 4 float dtypes and variants.
     - Added 11 compliance test cases (`TestCompliance/FusedOps/FusedLinearAttention/*`) in `support/backendtest`.
+
+- 2026-12-02:
+  - `support/xsync`, `internal/gobackend/scheduler` (PR #102):
+    - Added `xsync.SpinChan[T]` (`support/xsync/spinchan.go`, `spinchan_test.go`) — a bounded, lock-free Vyukov MPMC ring buffer with cache-line-isolated sequence counters, `TrySendMany`, linearizable `Close()`, 3-phase adaptive spin-before-park receiving (hardware `CPUPause()` → `runtime.Gosched()` → zero-alloc LIFO parker with external cancellation), and per-architecture `CPUPause()` stubs (`PAUSE` on `amd64`, `ISB $15` on `arm64`).
+    - Migrated `scheduler.Scheduler.intraOpQueue` onto `xsync.SpinChan`, unified `RunIntraOpTasks`/`ParallelizeChunks`/`SaturateUpTo` into `fanOut()`, and added `GOMLX_GO_SPIN_POOL` (`envutil.GoBackendSpinPool`, enabled by default on `amd64`, disabled on `arm64`), `Scheduler.WithSpinPool(bool)`, and `Scheduler.Close()` (`M=1` `BFloat16` QKV microbenchmark `2.13×` faster on Zen 5; Apple M6 decode `+5.0%–7.5%` from LIFO wakeup ordering).
+  - `internal/gobackend` (PR #101):
+    - Round 2 LLM generation optimizations for the `"go"` backend (see `docs/OptimizeGenerate.md`, Section 12):
+      - Vectorized `Float16`/`BFloat16 <-> Float32` `ConvertDType` via `ActiveHalfSliceConverters()` on `amd64` and `arm64` (`ops/convertdtype.go`).
+      - Zero-copy contiguous `Buffer.NewSubView` for `Slice` and 2D row `Gather` (`buffers.go`, `ops/slice.go`, `ops/gather.go`), preserving sub-slice offsets across chained `NewView` calls.
+      - Fast zero-fill (`clear`), zero-copy no-op `NewView`, and parallel single-pass interior-free zero-padding in `Pad`/`DynamicPad` (`ops/pad.go`).
+      - Parallel portable Go SIMD 1D channels-last depthwise `ConvGeneral` (`ops/convgeneral_depthwise*.go`, specialized unrolled `K == 4` + general `K`).
+      - General folded-constant subgraph caching (`folded_constants.go`, `executable.go`, `exec.go`) lazily caching pure-constant non-trivial frontiers (`<= 4 MiB`/frontier, `<= 64 MiB`/executable) with `Executable.Finalize()` cleanup.
+      - Memory-aware worker sizing for batched small `MatMul` (`dot/matmul/{avx512,avx2,neon}/small.go`), portable SIMD `FusedRoPE` + fast `ropeCosIndexer` (`fusedops/rope*.go`), and `FusedScaledDotProductAttention` LPT causal prefill dispatch, active-prefix half conversion, 4-head GQA AVX-512/AVX2 decode batching, and Split-KV FlashDecoding (`fusedops/sdpa*.go`, `fusedops/{avx512,avx2}/sdpa.go`).
 
 ## v0.1.37 - 2026-12-01
 
@@ -103,6 +126,9 @@
     - Added comprehensive `RMSNorm` compliance tests under `TestFusedOps/FusedLayerNorm/RMSNorm` (`Simple`, `WithGamma`, `WithGammaOffset`, `BFloat16`, `Float16`, `Float64`, `NonTrailingAxis`, `VJP`) in `support/backendtest/fusedops.go`.
 
 ## v0.1.36 - 2026-11-29
+
+- 2026-11-29:
+  - Added version tag sections to `docs/CHANGELOG.md`.
 
 ## v0.1.35 - 2026/11/27
 
