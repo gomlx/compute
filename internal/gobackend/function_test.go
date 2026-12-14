@@ -1676,6 +1676,32 @@ func TestParallelIfsSharingCapturedValue(t *testing.T) {
 	}
 }
 
+// TestIfDonatedCapturedValue checks that a captured buffer donated to the executed If branch isn't
+// released again after the If, while it's still in use as the If output.
+func TestIfDonatedCapturedValue(t *testing.T) {
+	builder := backend.Builder(t.Name())
+	mainFn := builder.Main()
+	x := must.M1(mainFn.Parameter("x", shapes.Make(dtypes.Float32), nil))
+	negX := must.M1(mainFn.Neg(x)) // Only used by trueBranch, so it is donated to it.
+	trueBranch := must.M1(mainFn.Closure())
+	must.M(trueBranch.Return([]compute.Value{negX}, nil))
+	falseBranch := must.M1(mainFn.Closure())
+	must.M(falseBranch.Return([]compute.Value{x}, nil))
+	pred := must.M1(mainFn.Constant([]bool{true}))
+	ifOut := must.M1(mainFn.If(pred, trueBranch, falseBranch))[0]
+	must.M(mainFn.Return([]compute.Value{must.M1(mainFn.Neg(ifOut))}, nil))
+	exec := must.M1(builder.Compile())
+	defer exec.Finalize()
+
+	outputs, err := exec.Execute([]compute.Buffer{makeBuffer(t, shapes.Make(dtypes.Float32), []float32{1})}, nil, 0)
+	if err != nil {
+		t.Fatalf("Execute failed: %+v", err)
+	}
+	if got := outputs[0].(*gobackend.Buffer).Flat.([]float32)[0]; got != 1 {
+		t.Fatalf("got %v, want 1", got)
+	}
+}
+
 // TestClosureCaptureExecutionWithWhile tests that captured values work correctly with While operations.
 func TestClosureCaptureExecutionWithWhile(t *testing.T) {
 	builder := backend.Builder("test_closure_capture_while")
