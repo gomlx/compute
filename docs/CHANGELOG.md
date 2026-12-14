@@ -1,6 +1,10 @@
 ## Unreleased
 
 - 2026-12-14:
+  - `internal/gobackend`, `support/backendtest`, CI:
+    - Merged PR #110 fixing a parallel-execution data race when releasing closure-captured inputs (`internal/gobackend/executable.go`) and double/premature release of donated captured buffers in `execIf` (`internal/gobackend/ops/if.go`), with regression tests `TestParallelIfsSharingCapturedValue` and `TestIfDonatedCapturedValue`.
+    - Added backend compliance tests for `If` (single-branch owned/in-place/consumed-and-reused captures, donated parameter capture, parallel sibling shared capture) and `While` (computed captures, parallel sibling shared capture) in `support/backendtest/function.go`.
+    - Added `go test -race ./...` (default and `GOEXPERIMENT=simd`) to `.github/workflows/linux_amd64_tests.yaml`.
   - `compute`, `notimplemented`, `profile`, `internal/gobackend`, `support/backendtest`:
     - Implemented experimental profiling & Builder annotation architecture designed in `docs/Profiling.md`:
       - Added `Builder.{PushAnnotation,PopAnnotation,CurrentAnnotation}` (`notimplemented.Builder` no-op defaults) and `Capabilities.Profiling` (`ProfilingCapabilities`).
