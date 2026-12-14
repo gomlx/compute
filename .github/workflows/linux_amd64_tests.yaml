@@ -39,8 +39,18 @@ jobs:
         run: |
           go test ./...
 
+      - name: Test with Race Detector
+        run: |
+          go test -race ./...
+
       - name: Test with SIMD
         env:
           GOEXPERIMENT: simd
         run: |
           go test ./...
+
+      - name: Test with SIMD and Race Detector
+        env:
+          GOEXPERIMENT: simd
+        run: |
+          go test -race ./...

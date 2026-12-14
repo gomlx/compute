@@ -412,4 +412,630 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 			}
 		})
 	})
+
+	t.Run("If", func(t *testing.T) {
+		testutil.SkipIfMissing(t, b, compute.OpTypeIf)
+
+		t.Run("Basic", func(t *testing.T) {
+			builder := b.Builder("test_if_basic")
+			mainFn := builder.Main()
+			pred, _ := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+			x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 3), nil)
+
+			trueBranch, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			ten, _ := trueBranch.Constant([]float32{10, 10, 10}, 3)
+			tOut, _ := trueBranch.Add(x, ten)
+			if err := trueBranch.Return([]compute.Value{tOut}, nil); err != nil {
+				t.Fatalf("trueBranch.Return failed: %+v", err)
+			}
+
+			falseBranch, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			two, _ := falseBranch.Constant([]float32{2, 2, 2}, 3)
+			fOut, _ := falseBranch.Mul(x, two)
+			if err := falseBranch.Return([]compute.Value{fOut}, nil); err != nil {
+				t.Fatalf("falseBranch.Return failed: %+v", err)
+			}
+
+			ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("If not implemented: %v", err)
+				}
+				t.Fatalf("If failed: %+v", err)
+			}
+			if err := mainFn.Return(ifOuts, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with If not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			bx, _ := testutil.ToBuffer(b, []float32{1, 2, 3})
+			defer bx.Finalize()
+
+			for _, tc := range []struct {
+				pred bool
+				want []float32
+			}{
+				{true, []float32{11, 12, 13}},
+				{false, []float32{2, 4, 6}},
+			} {
+				bp, _ := testutil.ToBuffer(b, tc.pred)
+				outs, err := exec.Execute([]compute.Buffer{bp, bx}, nil, 0)
+				_ = bp.Finalize()
+				if err != nil {
+					t.Fatalf("Execute(pred=%v) failed: %+v", tc.pred, err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer(pred=%v) failed: %+v", tc.pred, err)
+				}
+				if ok, diff := testutil.IsEqual(tc.want, got); !ok {
+					t.Errorf("If(pred=%v) mismatch:\n%s", tc.pred, diff)
+				}
+			}
+		})
+
+		// CapturedSingleBranchOwned exercises an owned intermediate value captured by only one branch
+		// (so backends supporting donation can donate it to that branch), returned directly from If,
+		// and consumed by a downstream op. Tests both taken and untaken branches.
+		t.Run("CapturedSingleBranchOwned", func(t *testing.T) {
+			builder := b.Builder("test_if_captured_single_branch_owned")
+			mainFn := builder.Main()
+			pred, _ := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+			x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 4), nil)
+			negX, _ := mainFn.Neg(x) // Only captured by trueBranch.
+
+			trueBranch, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			if err := trueBranch.Return([]compute.Value{negX}, nil); err != nil {
+				t.Fatalf("trueBranch.Return failed: %+v", err)
+			}
+
+			falseBranch, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			if err := falseBranch.Return([]compute.Value{x}, nil); err != nil {
+				t.Fatalf("falseBranch.Return failed: %+v", err)
+			}
+
+			ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("If not implemented: %v", err)
+				}
+				t.Fatalf("If failed: %+v", err)
+			}
+			out, _ := mainFn.Neg(ifOuts[0])
+			if err := mainFn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with If not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			bx, _ := testutil.ToBuffer(b, []float32{1, -2, 3, -4})
+			defer bx.Finalize()
+
+			for _, tc := range []struct {
+				pred bool
+				want []float32
+			}{
+				{true, []float32{1, -2, 3, -4}},
+				{false, []float32{-1, 2, -3, 4}},
+			} {
+				bp, _ := testutil.ToBuffer(b, tc.pred)
+				outs, err := exec.Execute([]compute.Buffer{bp, bx}, nil, 0)
+				_ = bp.Finalize()
+				if err != nil {
+					t.Fatalf("Execute(pred=%v) failed: %+v", tc.pred, err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer(pred=%v) failed: %+v", tc.pred, err)
+				}
+				if ok, diff := testutil.IsEqual(tc.want, got); !ok {
+					t.Errorf("CapturedSingleBranchOwned(pred=%v) mismatch:\n%s", tc.pred, diff)
+				}
+			}
+		})
+
+		// CapturedSingleBranchInPlace exercises a donated single-branch captured intermediate
+		// mutated in-place inside the taken branch and consumed downstream.
+		t.Run("CapturedSingleBranchInPlace", func(t *testing.T) {
+			builder := b.Builder("test_if_captured_single_branch_inplace")
+			mainFn := builder.Main()
+			pred, _ := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+			x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 4), nil)
+			two, _ := mainFn.Constant([]float32{2, 2, 2, 2}, 4)
+			scaled, _ := mainFn.Mul(x, two) // Only captured by trueBranch.
+
+			trueBranch, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			one, _ := trueBranch.Constant([]float32{1, 1, 1, 1}, 4)
+			tOut, _ := trueBranch.Add(scaled, one)
+			if err := trueBranch.Return([]compute.Value{tOut}, nil); err != nil {
+				t.Fatalf("trueBranch.Return failed: %+v", err)
+			}
+
+			falseBranch, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			if err := falseBranch.Return([]compute.Value{x}, nil); err != nil {
+				t.Fatalf("falseBranch.Return failed: %+v", err)
+			}
+
+			ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("If not implemented: %v", err)
+				}
+				t.Fatalf("If failed: %+v", err)
+			}
+			ten, _ := mainFn.Constant([]float32{10, 10, 10, 10}, 4)
+			out, _ := mainFn.Add(ifOuts[0], ten)
+			if err := mainFn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with If not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			bx, _ := testutil.ToBuffer(b, []float32{1, 2, 3, 4})
+			defer bx.Finalize()
+
+			for _, tc := range []struct {
+				pred bool
+				want []float32
+			}{
+				{true, []float32{13, 15, 17, 19}},
+				{false, []float32{11, 12, 13, 14}},
+			} {
+				bp, _ := testutil.ToBuffer(b, tc.pred)
+				outs, err := exec.Execute([]compute.Buffer{bp, bx}, nil, 0)
+				_ = bp.Finalize()
+				if err != nil {
+					t.Fatalf("Execute(pred=%v) failed: %+v", tc.pred, err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer(pred=%v) failed: %+v", tc.pred, err)
+				}
+				if ok, diff := testutil.IsEqual(tc.want, got); !ok {
+					t.Errorf("CapturedSingleBranchInPlace(pred=%v) mismatch:\n%s", tc.pred, diff)
+				}
+			}
+		})
+
+		// CapturedSingleBranchConsumedAndReused exercises a donated capture that is freed inside the
+		// branch (via ConvertDType to a different dtype) and whose pooled buffer may be reacquired for
+		// the branch's same-sized output buffer — catching double-release bugs even without pass-through.
+		t.Run("CapturedSingleBranchConsumedAndReused", func(t *testing.T) {
+			builder := b.Builder("test_if_captured_consumed_reused")
+			mainFn := builder.Main()
+			pred, _ := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+			x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 4), nil)
+			negX, _ := mainFn.Neg(x) // Only captured by trueBranch.
+
+			trueBranch, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			asInt, _ := trueBranch.ConvertDType(negX, dtypes.Int32)
+			backF32, _ := trueBranch.ConvertDType(asInt, dtypes.Float32)
+			if err := trueBranch.Return([]compute.Value{backF32}, nil); err != nil {
+				t.Fatalf("trueBranch.Return failed: %+v", err)
+			}
+
+			falseBranch, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			if err := falseBranch.Return([]compute.Value{x}, nil); err != nil {
+				t.Fatalf("falseBranch.Return failed: %+v", err)
+			}
+
+			ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("If not implemented: %v", err)
+				}
+				t.Fatalf("If failed: %+v", err)
+			}
+			one, _ := mainFn.Constant([]float32{1, 1, 1, 1}, 4)
+			out, _ := mainFn.Add(ifOuts[0], one)
+			if err := mainFn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with If not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			bx, _ := testutil.ToBuffer(b, []float32{1, 2, 3, 4})
+			defer bx.Finalize()
+
+			for _, tc := range []struct {
+				pred bool
+				want []float32
+			}{
+				{true, []float32{0, -1, -2, -3}},
+				{false, []float32{2, 3, 4, 5}},
+			} {
+				bp, _ := testutil.ToBuffer(b, tc.pred)
+				outs, err := exec.Execute([]compute.Buffer{bp, bx}, nil, 0)
+				_ = bp.Finalize()
+				if err != nil {
+					t.Fatalf("Execute(pred=%v) failed: %+v", tc.pred, err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer(pred=%v) failed: %+v", tc.pred, err)
+				}
+				if ok, diff := testutil.IsEqual(tc.want, got); !ok {
+					t.Errorf("CapturedSingleBranchConsumedAndReused(pred=%v) mismatch:\n%s", tc.pred, diff)
+				}
+			}
+		})
+
+		// CapturedDonatedParameter exercises a donated input parameter captured by a single branch.
+		t.Run("CapturedDonatedParameter", func(t *testing.T) {
+			builder := b.Builder("test_if_captured_donated_param")
+			mainFn := builder.Main()
+			pred, _ := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+			x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 4), nil)
+
+			trueBranch, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			if err := trueBranch.Return([]compute.Value{x}, nil); err != nil {
+				t.Fatalf("trueBranch.Return failed: %+v", err)
+			}
+
+			falseBranch, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			zeros, _ := falseBranch.Constant([]float32{0, 0, 0, 0}, 4)
+			if err := falseBranch.Return([]compute.Value{zeros}, nil); err != nil {
+				t.Fatalf("falseBranch.Return failed: %+v", err)
+			}
+
+			ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("If not implemented: %v", err)
+				}
+				t.Fatalf("If failed: %+v", err)
+			}
+			out, _ := mainFn.Neg(ifOuts[0])
+			if err := mainFn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with If not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			for _, tc := range []struct {
+				pred bool
+				want []float32
+			}{
+				{true, []float32{-1, -2, -3, -4}},
+				{false, []float32{0, 0, 0, 0}},
+			} {
+				bp, _ := testutil.ToBuffer(b, tc.pred)
+				bx, _ := testutil.ToBuffer(b, []float32{1, 2, 3, 4})
+				outs, err := exec.Execute([]compute.Buffer{bp, bx}, []bool{false, true}, 0)
+				_ = bp.Finalize()
+				_ = bx.Finalize() // No-op after donation.
+				if err != nil {
+					t.Fatalf("Execute(pred=%v) failed: %+v", tc.pred, err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer(pred=%v) failed: %+v", tc.pred, err)
+				}
+				if ok, diff := testutil.IsEqual(tc.want, got); !ok {
+					t.Errorf("CapturedDonatedParameter(pred=%v) mismatch:\n%s", tc.pred, diff)
+				}
+			}
+		})
+
+		// ParallelSiblingsSharedCapture runs two sibling If ops sharing an owned captured value
+		// across repeated iterations, exercising concurrent captured-buffer cleanup under -race.
+		t.Run("ParallelSiblingsSharedCapture", func(t *testing.T) {
+			builder := b.Builder("test_if_parallel_siblings_shared_capture")
+			mainFn := builder.Main()
+			x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 4), nil)
+			negX, _ := mainFn.Neg(x)
+			pred, _ := mainFn.Constant([]bool{true})
+
+			makeIf := func(addBias float32) compute.Value {
+				tBranch, err := mainFn.Closure()
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Closure not implemented: %v", err)
+					}
+					t.Fatalf("Closure failed: %+v", err)
+				}
+				bias, _ := tBranch.Constant([]float32{addBias, addBias, addBias, addBias}, 4)
+				tOut, _ := tBranch.Add(negX, bias)
+				if err := tBranch.Return([]compute.Value{tOut}, nil); err != nil {
+					t.Fatalf("tBranch.Return failed: %+v", err)
+				}
+
+				fBranch, err := mainFn.Closure()
+				if err != nil {
+					t.Fatalf("Closure failed: %+v", err)
+				}
+				if err := fBranch.Return([]compute.Value{negX}, nil); err != nil {
+					t.Fatalf("fBranch.Return failed: %+v", err)
+				}
+
+				outs, err := mainFn.If(pred, tBranch, fBranch)
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("If not implemented: %v", err)
+					}
+					t.Fatalf("If failed: %+v", err)
+				}
+				return outs[0]
+			}
+
+			sum, _ := mainFn.Add(makeIf(1), makeIf(2))
+			if err := mainFn.Return([]compute.Value{sum}, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with If not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			bx, _ := testutil.ToBuffer(b, []float32{1, 2, 3, 4})
+			defer bx.Finalize()
+			// (-x + 1) + (-x + 2) = -2x + 3
+			want := []float32{1, -1, -3, -5}
+			for iter := range 50 {
+				outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+				if err != nil {
+					t.Fatalf("iter %d Execute failed: %+v", iter, err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("iter %d FromBuffer failed: %+v", iter, err)
+				}
+				if ok, diff := testutil.IsEqual(want, got); !ok {
+					t.Fatalf("iter %d mismatch:\n%s", iter, diff)
+				}
+			}
+		})
+	})
+
+	t.Run("While", func(t *testing.T) {
+		testutil.SkipIfMissing(t, b, compute.OpTypeWhile)
+
+		// BasicWithCapturedComputedValues captures owned computed values (not constants) in both
+		// cond and body closures, verifying captured buffers survive across multiple iterations.
+		t.Run("BasicWithCapturedComputedValues", func(t *testing.T) {
+			builder := b.Builder("test_while_captured_computed")
+			mainFn := builder.Main()
+			initCounter, _ := mainFn.Parameter("counter", shapes.Make(dtypes.Float32), nil)
+			negStep, _ := mainFn.Parameter("neg_step", shapes.Make(dtypes.Float32), nil)
+			negLimit, _ := mainFn.Parameter("neg_limit", shapes.Make(dtypes.Float32), nil)
+			step, _ := mainFn.Neg(negStep)
+			limit, _ := mainFn.Neg(negLimit)
+
+			cond, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			cParam, _ := cond.Parameter("c", shapes.Make(dtypes.Float32), nil)
+			lt, _ := cond.LessThan(cParam, limit)
+			if err := cond.Return([]compute.Value{lt}, nil); err != nil {
+				t.Fatalf("cond.Return failed: %+v", err)
+			}
+
+			body, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure failed: %+v", err)
+			}
+			bParam, _ := body.Parameter("c", shapes.Make(dtypes.Float32), nil)
+			next, _ := body.Add(bParam, step)
+			if err := body.Return([]compute.Value{next}, nil); err != nil {
+				t.Fatalf("body.Return failed: %+v", err)
+			}
+
+			whileOuts, err := mainFn.While(cond, body, initCounter)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("While not implemented: %v", err)
+				}
+				t.Fatalf("While failed: %+v", err)
+			}
+			one, _ := mainFn.Constant([]float32{1})
+			out, _ := mainFn.Add(whileOuts[0], one)
+			if err := mainFn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with While not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			bCounter, _ := testutil.ToBuffer(b, float32(0))
+			bNegStep, _ := testutil.ToBuffer(b, float32(-1))
+			bNegLimit, _ := testutil.ToBuffer(b, float32(-5))
+			defer bCounter.Finalize()
+			defer bNegStep.Finalize()
+			defer bNegLimit.Finalize()
+
+			outs, err := exec.Execute([]compute.Buffer{bCounter, bNegStep, bNegLimit}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute failed: %+v", err)
+			}
+			got, err := testutil.FromBuffer(b, outs[0])
+			_ = outs[0].Finalize()
+			if err != nil {
+				t.Fatalf("FromBuffer failed: %+v", err)
+			}
+			if ok, diff := testutil.IsEqual(float32(6), got); !ok {
+				t.Errorf("While output mismatch:\n%s", diff)
+			}
+		})
+
+		// ParallelSiblingsSharedCapture runs two sibling While ops sharing owned computed captures
+		// across repeated iterations, exercising concurrent captured-buffer cleanup under -race.
+		t.Run("ParallelSiblingsSharedCapture", func(t *testing.T) {
+			builder := b.Builder("test_while_parallel_siblings_shared_capture")
+			mainFn := builder.Main()
+			initCounter, _ := mainFn.Parameter("counter", shapes.Make(dtypes.Float32), nil)
+			negStep, _ := mainFn.Parameter("neg_step", shapes.Make(dtypes.Float32), nil)
+			step, _ := mainFn.Neg(negStep)
+			limit, _ := mainFn.Constant([]float32{4})
+
+			makeWhile := func() compute.Value {
+				cond, err := mainFn.Closure()
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Closure not implemented: %v", err)
+					}
+					t.Fatalf("Closure failed: %+v", err)
+				}
+				cParam, _ := cond.Parameter("c", shapes.Make(dtypes.Float32), nil)
+				lt, _ := cond.LessThan(cParam, limit)
+				if err := cond.Return([]compute.Value{lt}, nil); err != nil {
+					t.Fatalf("cond.Return failed: %+v", err)
+				}
+
+				body, err := mainFn.Closure()
+				if err != nil {
+					t.Fatalf("Closure failed: %+v", err)
+				}
+				bParam, _ := body.Parameter("c", shapes.Make(dtypes.Float32), nil)
+				next, _ := body.Add(bParam, step)
+				if err := body.Return([]compute.Value{next}, nil); err != nil {
+					t.Fatalf("body.Return failed: %+v", err)
+				}
+
+				outs, err := mainFn.While(cond, body, initCounter)
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("While not implemented: %v", err)
+					}
+					t.Fatalf("While failed: %+v", err)
+				}
+				return outs[0]
+			}
+
+			sum, _ := mainFn.Add(makeWhile(), makeWhile())
+			if err := mainFn.Return([]compute.Value{sum}, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile with While not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			bCounter, _ := testutil.ToBuffer(b, float32(0))
+			bNegStep, _ := testutil.ToBuffer(b, float32(-1))
+			defer bCounter.Finalize()
+			defer bNegStep.Finalize()
+
+			for iter := range 50 {
+				outs, err := exec.Execute([]compute.Buffer{bCounter, bNegStep}, nil, 0)
+				if err != nil {
+					t.Fatalf("iter %d Execute failed: %+v", iter, err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("iter %d FromBuffer failed: %+v", iter, err)
+				}
+				if ok, diff := testutil.IsEqual(float32(8), got); !ok {
+					t.Fatalf("iter %d mismatch:\n%s", iter, diff)
+				}
+			}
+		})
+	})
 }
