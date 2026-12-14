@@ -129,6 +129,12 @@ func execIf(
 
 	// Execute the branch with proper donation of captured values
 	outputs, err := branchFn.Compiled.Execute(backend, nil, nil, capturedInputs, donateCaptures, nil)
+	// Donated captured buffers are now owned by the branch: mark them as consumed so the caller doesn't free them again.
+	for i, donated := range donateCaptures {
+		if donated {
+			capturedInputs[i] = nil
+		}
+	}
 	if err != nil {
 		return nil, errors.WithMessagef(err, "If: executing branch")
 	}
