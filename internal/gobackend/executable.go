@@ -1818,11 +1818,15 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		for _, capturedInput := range closureCaptures {
 			capturedIdx := capturedInput.Index
 			newCount := execBuf.numUsed[capturedIdx].Add(1)
+			if int(newCount) != fe.NumUses[capturedIdx] {
+				// Not the last use: the last user may be concurrently releasing execBuf.results[capturedIdx].
+				continue
+			}
 			capturedBuf := execBuf.results[capturedIdx]
 			if capturedBuf == nil {
 				continue
 			}
-			if int(newCount) == fe.NumUses[capturedIdx] && execBuf.owned[capturedIdx] {
+			if execBuf.owned[capturedIdx] {
 				// Release the captured buffer - all uses have finished.
 				backend.PutBuffer(capturedBuf)
 				execBuf.results[capturedIdx] = nil

@@ -10,6 +10,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
+	"github.com/gomlx/compute/internal/must"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/testutil"
 )
@@ -1644,6 +1645,34 @@ func TestClosureCaptureExecutionWithIf(t *testing.T) {
 	resultFlat = outputs[0].(*gobackend.Buffer).Flat.([]float32)
 	if ok, diff := testutil.IsEqual([]float32{5.0, 10.0}, resultFlat); !ok {
 		t.Errorf("False branch output mismatch:\n%s", diff)
+	}
+}
+
+// TestParallelIfsSharingCapturedValue checks that sibling If ops capturing the same buffer don't race
+// releasing it when executed in parallel. The race is only detected with -race.
+func TestParallelIfsSharingCapturedValue(t *testing.T) {
+	parallelBackend := must.M1(gobackend.New("ops_parallel"))
+	defer parallelBackend.Finalize()
+	builder := parallelBackend.Builder(t.Name())
+	mainFn := builder.Main()
+	x := must.M1(mainFn.Parameter("x", shapes.Make(dtypes.Float32), nil))
+	negX := must.M1(mainFn.Neg(x))
+	pred := must.M1(mainFn.Constant([]bool{true}))
+	newIf := func() compute.Value {
+		branch := must.M1(mainFn.Closure())
+		must.M(branch.Return([]compute.Value{negX}, nil))
+		return must.M1(mainFn.If(pred, branch, branch))[0]
+	}
+	must.M(mainFn.Return([]compute.Value{must.M1(mainFn.Add(newIf(), newIf()))}, nil))
+	exec := must.M1(builder.Compile())
+	defer exec.Finalize()
+
+	xBuf := must.M1(parallelBackend.BufferFromFlatData(0, []float32{1}, shapes.Make(dtypes.Float32)))
+	for range 100 {
+		outputs := must.M1(exec.Execute([]compute.Buffer{xBuf}, nil, 0))
+		if got := outputs[0].(*gobackend.Buffer).Flat.([]float32)[0]; got != -2 {
+			t.Fatalf("got %v, want -2", got)
+		}
 	}
 }
 
