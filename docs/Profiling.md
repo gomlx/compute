@@ -66,14 +66,31 @@ An annotation type (such as GoMLX's future growing context struct) can implement
 
 ---
 
-## 2. Package Boundary & Architectural Rules
+## 2. Roles Across the Stack & Architectural Rules
+
+### 2.1 Four Distinct Programmer Contexts (Who Sees What)
+
+A key reason the opaque `any` stack works cleanly is that responsibilities separate across four distinct coding contexts—and **end-users never touch `any`**:
+
+| Role / Layer | What They Interact With | Needs to Know Concrete Annotation Types? |
+| :--- | :--- | :--- |
+| **1. Backend Implementer**<br>*(`gobackend`, `compute-cuda`, `go-xla`, `compute-onnx`, `go-darwinml`)* | Implements `Builder.{PushAnnotation,PopAnnotation,CurrentAnnotation}` (`any`), stores `[]NodeAnnotation` across CSE/fusion, and records raw timings/IDs for `compute/profile`. | **No.** Treats annotations as opaque `any`. *(If an IR-lowering backend like `go-xla` or `compute-onnx` wants strings for StableHLO `loc(...)` or ONNX node names at compile time, it can call a 1-line `profile.Inspect(ann)` helper.)* |
+| **2. `compute/profile` Package** | Defines the optional capability interfaces (`ScopedAnnotation`, `SourceAnnotation`, `LabeledAnnotation`), inspects `any` values at report time, resolves `"gomlx_id"` worker pointers, and renders `pprof` / Chrome Trace / Summary reports. | **Only via its 4 interfaces** (`fmt.Stringer` + the 3 `profile.*Annotation` interfaces). Zero knowledge of `gomlx`. |
+| **3. GoMLX Framework & Importers**<br>*(`gomlx`, `onnx-gomlx`, `go-huggingface`)* | Maintains one growing context struct implementing all 4 annotation interfaces (scopes, lazy `runtime.Callers` PCs, VJP/custom labels), pushes/pops it on `compute.Builder` during graph construction, and exposes ergonomic typed scope/label APIs to users. | **Yes** (owns the concrete context struct and bridges `gomlx` $\to$ `compute.Builder`). |
+| **4. End-User Application Code** | • Optionally adds domain scopes or labels via **typed GoMLX APIs** (much of it already automatic via `model.Scope`).<br>• Configures & exports profiles at runtime via **`compute/profile` fluent Builders**. | **Never sees `any` or `Builder.PushAnnotation`.** Only uses typed GoMLX and `compute/profile` APIs. |
+
+### 2.2 Core Architectural Rules
 
 1. **Strict Separation (`compute` vs. `compute/profile`)**:
    - **`github.com/gomlx/compute`**: Only adds the annotation stack methods on `Builder` (`PushAnnotation`, `PopAnnotation`, `CurrentAnnotation`) and a `Capabilities.Profiling` capability struct.
-   - **`github.com/gomlx/compute/profile`**: Holds all profiling configuration builders, annotation inspection interfaces, lock-free recording helpers, Go CPU profile string-pointer rewriting, `profile.proto` wire encoding/decoding, Chrome Trace JSON serialization, and Markdown summary formatting.
-2. **Fluent Builder Pattern Everywhere**:
+   - **`github.com/gomlx/compute/profile`**: Holds all profiling configuration builders, annotation inspection interfaces (`Inspect(any)`), lock-free recording helpers, Go CPU profile string-pointer rewriting, `profile.proto` wire encoding/decoding, Chrome Trace JSON serialization, and Markdown summary formatting.
+2. **Annotations Disabled by Default (Explicit Opt-In Before Warmup + Helpful Error on `Start()`)**:
+   - Even with shared context links, annotations retain scope/PC metadata in memory for the lifetime of every compiled `Executable`. Therefore, **annotations are disabled by default** in GoMLX so normal production builds pay zero memory or compile-time overhead.
+   - Because graph building and `Builder.Compile()` typically run during **Warmup Run #1** (*before* `profile.New(backend).Start()`), users enable annotation generation **before** warmup (e.g., via GoMLX's `Exec.WithAnnotations(true)` / `GOMLX_ANNOTATIONS=1`, or by calling `prof.StartPaused()` before warmup).
+   - By default (`RequireAnnotations(true)`), `profile.New(backend).Start()` checks whether executables compiled on `backend` (and any executables subsequently run during the session) carry annotations—and if none were generated, **returns an actionable error explaining how to enable annotations before warmup** (or how to opt out via `.RequireAnnotations(false)` when profiling raw unannotated backend ops).
+3. **Fluent Builder Pattern Everywhere**:
    - All optional configurations on `profile.Profiler` and on `*Report` exporters (`OpsPProf()`, `GoCPUPProf()`, `ChromeTrace()`, `Summary()`) use chained Builder methods—never variadic `...Option` functional arguments.
-3. **Zero Observer Effect**:
+4. **Zero Observer Effect**:
    - Annotations never affect node deduplication (CSE), constant folding, or fusion passes.
    - Disabled/paused profiling adds **$< 0.1\ \mu\text{s}$ per 500-node `Execute()`** (1 atomic pointer load at `Execute` entry) and **$0$ heap allocations**.
 
@@ -223,11 +240,19 @@ func (p *Profiler) SkipWarmup(n int) *Profiler
 // have been recorded (e.g., MaxExecutions(1) to profile a single execution).
 func (p *Profiler) MaxExecutions(n int) *Profiler
 
+// RequireAnnotations controls whether Start() / Stop() fail with an actionable error when
+// compiled executables on backend lack annotations (default: true). Set to false when
+// profiling raw backend operations without GoMLX/caller annotations.
+func (p *Profiler) RequireAnnotations(required bool) *Profiler
+
 // --- Runtime Lifecycle Controls (goroutine-safe) ---
 
 // Start attaches the profiler to the backend and begins active recording (subject to SkipWarmup).
-// Returns an error wrapping compute.ErrNotImplemented if the backend does not support the
-// requested collection mode(s), or if another Go CPU profile is already active when CollectGoCPU(true).
+// Returns an error if:
+//   - RequireAnnotations is true (default) and existing compiled executables on backend were
+//     built without annotations (including instructions on how to enable annotations before warmup),
+//   - the backend does not support the requested collection mode(s) (wrapping compute.ErrNotImplemented), or
+//   - another Go CPU profile is already active when CollectGoCPU(true).
 func (p *Profiler) Start() error
 
 // StartPaused attaches the profiler to the backend in the paused state so callers can
@@ -337,15 +362,18 @@ func (e *SummaryExporter) String() string
 
 #### 1. Warmup + Single Execution Timeline & Op `pprof`
 ```go
+// Enable compile-time annotations in GoMLX BEFORE warmup compiles the graph
+// (e.g., exec.WithAnnotations(true) or GOMLX_ANNOTATIONS=1):
+exec.WithAnnotations(true)
 for range 3 {
-    _ = exec.MustExec(input) // Warmup
+    _ = exec.MustExec(input) // Warmup (compiles annotated graph on Run #1; 0 runtime timer overhead)
 }
 
 prof := profile.New(backend).
     CollectTimeline(profile.TimelineOps).
     MaxExecutions(1)
 if err := prof.Start(); err != nil {
-    panic(err)
+    panic(err) // Fails immediately with instructions if WithAnnotations(true) was forgotten!
 }
 
 _ = exec.MustExec(input) // Single profiled run
@@ -360,6 +388,7 @@ _ = report.OpsPProf().Hierarchy(profile.ScopesThenSource).Save("/tmp/step_ops.pb
 
 #### 2. Multi-Second CPU Sampling Run Re-Accumulated by Scope AND by `file:line`
 ```go
+exec.WithAnnotations(true)
 for range 5 {
     _ = exec.MustExec(input) // Warmup
 }
@@ -457,8 +486,9 @@ Auditing `compute/internal/gobackend` identifies **9 graph and execution paths**
 | **`mps` / `mlx`** (`go-darwinml`) | `annotationStack []any` on `Builder`. | Execution spans + Metal `MTLCommandBuffer` GPU timestamps. |
 
 ### 8.2 Future GoMLX Growing Context Sketch (`gomlx`)
-Because `Builder.PushAnnotation` / `PopAnnotation` simply assigns the top of stack to each created `Value`, GoMLX controls how contexts grow:
-- GoMLX maintains an immutable growing context node on `Graph` (e.g. `type OpContext struct { parent *OpContext; scope string; pcs [4]uintptr; isVJP bool }` implementing `fmt.Stringer`, `profile.ScopedAnnotation`, `profile.SourceAnnotation`, and `profile.LabeledAnnotation`).
+Because `Builder.PushAnnotation` / `PopAnnotation` simply assigns the top of stack to each created `Value`, GoMLX controls when annotations are generated and how contexts grow:
+- **Disabled by default**: GoMLX only generates and pushes annotations when explicitly enabled before graph compilation (e.g., `Exec.WithAnnotations(true)`, `Graph.WithAnnotations(true)`, or `GOMLX_ANNOTATIONS=1`), paying zero memory or build-time cost in normal runs.
+- **Single growing context object**: When enabled, GoMLX maintains an immutable growing context node on `Graph` (e.g. `type OpContext struct { parent *OpContext; scope string; pcs [4]uintptr; isVJP bool }` implementing `fmt.Stringer`, `profile.ScopedAnnotation`, `profile.SourceAnnotation`, and `profile.LabeledAnnotation`).
 - Whenever GoMLX enters a layer/activation scope (e.g. `Graph.PushScope("gelu")` or `model.Scope.In("layer_0")`) or builds a high-level op / `autodiff` VJP, it pushes a child `*OpContext` via `builder.PushAnnotation(childCtx)` and pops it on exit via `builder.PopAnnotation()`, restoring the parent `*OpContext` on top of `Builder`!
 
 ---
@@ -506,3 +536,15 @@ Because `Builder.PushAnnotation` / `PopAnnotation` simply assigns the top of sta
 ### A.10 Per-Node OS `support.CPUTime()` Syscalls by Default
 - **Choice not taken**: Calling `CLOCK_PROCESS_CPUTIME_ID` / `getrusage(RUSAGE_SELF)` around every op by default.
 - **Reason**: Kernel syscalls add **1.2–4 µs per node** (vs. ~18 ns for user-space `time.Now()`) and measure *process-wide* CPU time, which breaks under `OpsExecutionParallel` and concurrent `Execute()` calls. Summing user-space `time.Now()` deltas across participating `scheduler.Scheduler` workers costs ~35 ns/wave with zero syscalls and stays accurate under concurrency.
+
+### A.11 Typed `Annotator[T]` Sub-Interfaces on `Builder` (e.g., `SourceCodeAnnotator() Annotator[SourceCode]`)
+- **Choice not taken**: Replacing `Builder.{PushAnnotation,PopAnnotation,CurrentAnnotation}` (`any`) with a generic `Annotator[T]` interface exposed via typed accessors on `Builder` (such as `SourceCodeAnnotator() Annotator[SourceCode]`, `ScopeAnnotator() Annotator[Scope]`, etc.).
+- **Reason**:
+  1. **Go 1.27 generic methods do not apply to `interface` types**: While Go 1.27 allows type parameters on concrete struct methods, interface method declarations (`compute.Builder`) still cannot declare their own type parameters (`Annotator[T]() Annotator[T]` is illegal on an interface), so `Builder` would have to hardcode a fixed list of concrete `...Annotator()` methods.
+  2. **Combinatorial / Multi-Stack Bloat ($2^K$ variations or $K$ lockstep stacks)**: We already recognize multiple orthogonal annotation facets (`fmt.Stringer`, `ScopedAnnotation`, `SourceAnnotation`, `LabeledAnnotation`), and a single caller context object may implement any subset of them (or none). Typing them at the `Builder` boundary either creates $2^K$ combined interface permutations or forces callers to push/pop $K$ separate stacks in lockstep on every scope transition.
+  3. **Zero-Friction Extensibility**: With a single `any` stack and optional Go capability interfaces in `compute/profile`, one pushed context object can implement any combination of facets in a single `PushAnnotation` / `PopAnnotation` pair, and adding a $(K+1)$-th annotation facet later (e.g., `autodiff` VJP provenance or memory-checkpoint groups) requires **zero** changes to `compute.Builder` or across the 5 backend repositories.
+
+### A.12 Generating Compile-Time Annotations by Default in GoMLX
+- **Choice not taken**: Having GoMLX unconditionally push scope and `file:line` annotations onto `compute.Builder` on every compilation by default.
+- **Reason**: Annotations remain attached to compiled `Executable` nodes for their lifetime, consuming extra memory and compile-time `runtime.Callers` work on production workloads that never profile. Keeping annotations disabled by default and having `profile.New(backend).Start()` fail fast (`RequireAnnotations(true)` by default) with a clear error message instructing the user how to enable annotations before warmup gives zero overhead in production and self-guiding UX when profiling.
+
