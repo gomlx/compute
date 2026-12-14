@@ -151,3 +151,24 @@ func (b Builder) Compile() (compute.Executable, error) {
 func (b Builder) OpShape(op compute.Value) (shapes.Shape, error) {
 	return shapes.Invalid(), errors.Wrapf(NotImplementedError, "in OpShape()")
 }
+
+// PushAnnotation is a no-op default implementation returning nil.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (b Builder) PushAnnotation(annotation any) error {
+	return nil
+}
+
+// PopAnnotation is a no-op default implementation returning nil.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (b Builder) PopAnnotation() error {
+	return nil
+}
+
+// CurrentAnnotation is a no-op default implementation returning nil.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (b Builder) CurrentAnnotation() any {
+	return nil
+}

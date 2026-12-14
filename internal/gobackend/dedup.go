@@ -110,6 +110,9 @@ func (f *Function) GetOrCreateNode(
 		if !DataEqual(candidate.Data, data) {
 			continue
 		}
+		if ann := f.RawBuilder.CurrentAnnotation(); ann != nil {
+			candidate.AddAnnotation(ann, compute.OpTypeInvalid)
+		}
 		return candidate, true
 	}
 

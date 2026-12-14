@@ -79,6 +79,37 @@ type Builder interface {
 	//
 	// The Main function must have had Return() called before compilation.
 	Compile() (Executable, error)
+
+	// PushAnnotation pushes an opaque caller-defined annotation onto this Builder's
+	// annotation stack. Every new operation (Value) created in any Function or closure
+	// belonging to this Builder receives the annotation currently at the top of the stack.
+	//
+	// Passing nil is valid and pushes a nil entry onto the stack: operations created while
+	// nil is on top receive no annotation, while the matching PopAnnotation() call still
+	// pops in strict 1-to-1 correspondence.
+	//
+	// Annotations are purely advisory and must never alter compilation semantics, CSE,
+	// or numerical results. Backends that do not support annotations treat PushAnnotation
+	// and PopAnnotation as no-ops returning nil.
+	//
+	// EXPERIMENTAL: This API is experimental and may change in future releases.
+	PushAnnotation(annotation any) error
+
+	// PopAnnotation removes the most recently pushed annotation from this Builder's
+	// annotation stack, restoring the previous entry (if any) to the top of the stack.
+	// Returns an error if the annotation stack is empty (on backends that track annotations)
+	// or if the backend is finalized.
+	//
+	// EXPERIMENTAL: This API is experimental and may change in future releases.
+	PopAnnotation() error
+
+	// CurrentAnnotation returns the annotation currently at the top of this Builder's
+	// annotation stack, or nil if the stack is empty (or if the backend does not track
+	// annotations). This allows standalone helper functions that only receive a Builder
+	// or Function to inspect and wrap the caller's active annotation before pushing.
+	//
+	// EXPERIMENTAL: This API is experimental and may change in future releases.
+	CurrentAnnotation() any
 }
 
 // Mesh represents a mesh of devices, passed to the Builder.DistributedAutoSharding method.

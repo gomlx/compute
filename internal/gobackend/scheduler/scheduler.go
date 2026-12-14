@@ -17,13 +17,28 @@
 package scheduler
 
 import (
+	"context"
 	"runtime"
+	"runtime/pprof"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gomlx/compute/support/envutil"
 	"github.com/gomlx/compute/support/xsync"
 )
+
+// WaveProfileHook optionally instruments intra-op worker waves during profiling.
+// When nil on Scheduler (the default), fanOut incurs only a single atomic pointer load.
+type WaveProfileHook struct {
+	LabelCtx      context.Context
+	WorkerCPUNs   *atomic.Int64
+	NowNs         func() int64
+	OnHelperSpan  func(workerID int32, startNs, durNs int64)
+	OnConcurrency func(tsNs int64, activeWorkers int32)
+}
+
+var emptyLabelCtx = context.Background()
 
 const defaultQueueSize = 1024
 
@@ -98,6 +113,17 @@ type Scheduler struct {
 	intraOpQueue  *xsync.SpinChan[func() bool]
 	interOpQueue  chan func()
 	wholeChipGate chan struct{}
+
+	// waveHook holds an optional profiling hook for intra-op fan-out waves (nil when inactive).
+	waveHook atomic.Pointer[WaveProfileHook]
+}
+
+// SetWaveProfileHook swaps the active intra-op profiling hook and returns the previous hook.
+func (s *Scheduler) SetWaveProfileHook(hook *WaveProfileHook) *WaveProfileHook {
+	if s == nil {
+		return nil
+	}
+	return s.waveHook.Swap(hook)
 }
 
 // New returns a new Scheduler with the default parallelism set to runtime.GOMAXPROCS(0).
@@ -549,6 +575,45 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 	s.activeIntraOp.Add(1)
 	defer s.activeIntraOp.Add(-1)
 
+	hook := s.waveHook.Load()
+	var (
+		helperWorkerFn = workerFn
+		helperIDGen    atomic.Int32
+		liveWorkers    atomic.Int32
+	)
+	if hook != nil {
+		liveWorkers.Store(1) // coordinator goroutine
+		if hook.OnConcurrency != nil && hook.NowNs != nil {
+			hook.OnConcurrency(hook.NowNs(), 1)
+		}
+		helperWorkerFn = func() {
+			if hook.LabelCtx != nil {
+				pprof.SetGoroutineLabels(hook.LabelCtx)
+				defer pprof.SetGoroutineLabels(emptyLabelCtx)
+			}
+			wID := helperIDGen.Add(1)
+			if hook.OnConcurrency != nil && hook.NowNs != nil {
+				hook.OnConcurrency(hook.NowNs(), liveWorkers.Add(1))
+			}
+			var startNs int64
+			if hook.OnHelperSpan != nil && hook.NowNs != nil {
+				startNs = hook.NowNs()
+			}
+			t0 := time.Now()
+			workerFn()
+			durNs := time.Since(t0).Nanoseconds()
+			if hook.WorkerCPUNs != nil {
+				hook.WorkerCPUNs.Add(durNs)
+			}
+			if hook.OnHelperSpan != nil {
+				hook.OnHelperSpan(wID, startNs, durNs)
+			}
+			if hook.OnConcurrency != nil && hook.NowNs != nil {
+				hook.OnConcurrency(hook.NowNs(), liveWorkers.Add(-1))
+			}
+		}
+	}
+
 	if s.spinPoolEnabled && s.numActiveCalls.Load() <= 1 {
 		// Dekker-ordered active/cancelled barrier:
 		//   Helper:      active.Add(1) -> cancelled.Load()
@@ -564,7 +629,7 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 				return false
 			}
 			defer active.Add(-1)
-			workerFn()
+			helperWorkerFn()
 			return true
 		}
 		s.intraOpQueue.TrySendMany(helperFn, numHelpers)
@@ -618,7 +683,7 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 			return false
 		}
 		defer wg.Done()
-		workerFn()
+		helperWorkerFn()
 		return true
 	}
 	sent := s.intraOpQueue.TrySendMany(helperFn, numHelpers)

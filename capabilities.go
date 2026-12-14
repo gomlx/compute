@@ -85,6 +85,33 @@ type Capabilities struct {
 	// DefaultRNGAlgorithm == RNGDefault (a backend-private native PRNG).
 	// When DefaultRNGAlgorithm != RNGDefault, DefaultRNGAlgorithm.StateShape() is used.
 	DefaultRNGStateShape shapes.Shape
+
+	// Profiling describes which experimental profiling features this backend supports.
+	//
+	// EXPERIMENTAL: This field is experimental and may change in future releases.
+	Profiling ProfilingCapabilities
+}
+
+// ProfilingCapabilities describes which experimental profiling features a Backend supports.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+type ProfilingCapabilities struct {
+	// Annotations indicates that Builder.PushAnnotation metadata is retained on compiled ops.
+	Annotations bool
+
+	// RuntimeToggle indicates that profiling can be started, paused, resumed, and stopped
+	// dynamically on already-compiled Executables without recompiling.
+	RuntimeToggle bool
+
+	// OpTimers indicates support for Type 1 deterministic per-operation timing (OpsPProf & Summary).
+	OpTimers bool
+
+	// Timeline indicates support for Type 1 chronological event traces (ChromeTrace / Perfetto).
+	Timeline bool
+
+	// GoCPUProfileAnnotationRewrite indicates that the backend propagates node ID labels across
+	// its worker goroutines to support Type 2 rewritten Go CPU profiles (GoCPUPProf).
+	GoCPUProfileAnnotationRewrite bool
 }
 
 // Clone makes a deep copy of the Capabilities.

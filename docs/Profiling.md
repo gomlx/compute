@@ -5,7 +5,7 @@ This document captures our current best design for a generic, low-overhead profi
 > [!IMPORTANT]
 > **EXPERIMENTAL API Policy:** All new APIs introduced by this design—both the annotation methods on `compute.Builder` / `compute.Capabilities` and the entire `github.com/gomlx/compute/profile` package—must be explicitly documented as **`EXPERIMENTAL`** in their Go docstrings, as we expect to iterate on them based on real-world profiling usage.
 
-> **Status:** Living design document — updated iteratively as design choices are refined. Appendices at the end record choices not taken and the engineering rationale behind each decision.
+> **Status:** Implemented (`EXPERIMENTAL`) across `compute`, `compute-cuda`, `compute-onnx`, `go-xla`, `go-darwinml`, `gomlx`, `onnx-gomlx`, and `go-huggingface`. Appendices at the end record choices not taken and the engineering rationale behind each decision.
 
 ---
 
@@ -473,23 +473,45 @@ Auditing `compute/internal/gobackend` identifies **9 graph and execution paths**
 
 ---
 
-## 8. Cross-Backend Mapping & Future GoMLX Integration
+## 8. Cross-Backend Mapping, GoMLX Integration & Standard CLI Flags
 
-### 8.1 Cross-Backend Strategy
+### 8.1 Cross-Backend Implementation Status (`profile.BackendProfiler`)
+
+All backends plug into `compute/profile` via the optional `profile.BackendProfiler` interface (`AttachProfiler(*Session)`, `DetachProfiler(*Session)`, `HasAnnotatedExecutables() (hasCompiled, hasAnnotations bool)`):
 
 | Backend | `Builder.PushAnnotation` / `PopAnnotation` | Runtime Profiling Collection |
 | :--- | :--- | :--- |
-| **`go`** (`compute/gobackend`) | `annotationStack []any` on `gobackend.Builder`; survives CSE, closures, specializations, and all fusion passes. | **Type 1** (`CollectOps` + `CollectTimeline` $\to$ `OpsPProf`, `ChromeTrace`, `Summary`) and **Type 2** (`CollectGoCPU` $\to$ `GoCPUPProf`). Full runtime toggle. |
-| **`cuda`** (`compute-cuda`) | `annotationStack []any` on `cudabackend.Builder`; merged across `compiledFunc` fusion tables. | **Type 1** with full runtime toggle: while active, dynamically bypasses CUDA Graph replay to record per-op GPU stream `cuEventRecord` / `cuEventElapsedTime` into `compute/profile`, resuming CUDA Graph replay on `Pause()`/`Stop()`. |
-| **`xla`** (`go-xla`) | Attaches top-of-stack annotation as MLIR `loc(...)` on emitted `stablehlo.Statement`s; XLA natively preserves `loc(fused[...])` across HLO fusions. | Hooks PJRT `PJRT_Profiler_Extension` (XSpace, matching `jax.profiler.start_trace`) when exposed by the PJRT plugin to populate `profile.Report`. |
-| **`onnx`** (`compute-onnx`) | Tags emitted `onnx.NodeProto.Name` (covering multi-node ONNX decompositions automatically) and records `Name -> []NodeAnnotation` side-table on `Executable`. | Maps ONNX Runtime's JSON session profiler back through the side-table into `profile.Report`. |
-| **`mps` / `mlx`** (`go-darwinml`) | `annotationStack []any` on `Builder`. | Execution spans + Metal `MTLCommandBuffer` GPU timestamps. |
+| **`go`** (`compute/gobackend`) | `annotationStack []any` on `gobackend.Builder`; survives CSE, closures, dynamic specializations, and all 4 fusion passes. | **Type 1** (`CollectOps` + `CollectTimeline` (`Executions`, `Ops`, `IntraOp`) + user-space worker CPU sum + live temp memory & concurrency counters) and **Type 2** (`CollectGoCPU` with `scheduler.Scheduler` worker label propagation $\to$ `GoCPUPProf`). Full runtime toggle. |
+| **`cuda`** (`compute-cuda`) | `annotationStack []any` on `cudabackend.Builder`; merged across `compiledFunc` fusion maps (`FusedElemVM`, `FusedMultiDense`, `FusedGatedDense`, etc.). | **Type 1** with full runtime toggle: while active, dynamically bypasses CUDA Graph replay to record per-op GPU stream `cuEventRecord` / `cuEventElapsedTime` + relative timeline offsets into `compute/profile`, resuming CUDA Graph replay on `Pause()`/`Stop()`. |
+| **`xla`** (`go-xla`) | `annotationStack []any` on `xla.Builder`; emits MLIR `loc("...")` on `stablehlo.Statement`s (preserved across XLA HLO fusions). | Execution-level spans, compiled temporary device memory counter (`OnDeviceMemoryUsageStats.Temporary`), and Builder annotations into `profile.Report`. |
+| **`onnx`** (`compute-onnx`) | `annotationStack []any` on `graph.Builder`; tags emitted `onnx.NodeProto.Name` with `<annotation>#<node>` and retains annotation side-table. | Execution-level spans and Builder annotations into `profile.Report` (works on both native and WASM/WebGPU). |
+| **`mps` / `mlx`** (`go-darwinml`) | `annotationStack []any` on `mps.Builder` and `mlx.Builder`. | Execution-level spans and Builder annotations into `profile.Report`. |
 
-### 8.2 Future GoMLX Growing Context Sketch (`gomlx`)
-Because `Builder.PushAnnotation` / `PopAnnotation` simply assigns the top of stack to each created `Value`, GoMLX controls when annotations are generated and how contexts grow:
-- **Disabled by default**: GoMLX only generates and pushes annotations when explicitly enabled before graph compilation (e.g., `Exec.WithAnnotations(true)`, `Graph.WithAnnotations(true)`, or `GOMLX_ANNOTATIONS=1`), paying zero memory or build-time cost in normal runs.
-- **Single growing context object**: When enabled, GoMLX maintains an immutable growing context node on `Graph` (e.g. `type OpContext struct { parent *OpContext; scope string; pcs [4]uintptr; isVJP bool }` implementing `fmt.Stringer`, `profile.ScopedAnnotation`, `profile.SourceAnnotation`, and `profile.LabeledAnnotation`).
-- Whenever GoMLX enters a layer/activation scope (e.g. `Graph.PushScope("gelu")` or `model.Scope.In("layer_0")`) or builds a high-level op / `autodiff` VJP, it pushes a child `*OpContext` via `builder.PushAnnotation(childCtx)` and pops it on exit via `builder.PopAnnotation()`, restoring the parent `*OpContext` on top of `Builder`!
+### 8.2 GoMLX Annotation Engine & Ecosystem Instrumentation (`gomlx`, `onnx-gomlx`, `go-huggingface`)
+- **Disabled by default**: Enabled explicitly before compilation via `exec.WithAnnotations(true)` (`graph.Exec` / `model.Exec`), `g.WithAnnotations(true)`, `graph.SetDefaultAnnotations(true)`, or `GOMLX_ANNOTATIONS=1`.
+- **Growing immutable `*OpContext`** (`gomlx/internal/graphimpl/annotations.go`): implements `fmt.Stringer`, `profile.ScopedAnnotation`, `profile.SourceAnnotation` (lazily symbolizing up to 4 user/layer caller PCs via `runtime.CallersFrames` only at export time), and `profile.LabeledAnnotation`.
+- **Automatic source-line capture**: Every generated backend op (`gen_compute_ops.go`) and hand-written fused op (`fused_ops.go`) captures caller `file:line` when `g.AnnotationsEnabled()` is true, with a single `bool` branch (0 allocs) when disabled.
+- **Automatic hierarchical scopes**:
+  - `core/autodiff`: wraps reverse-mode sweep in `"vjp"` (`phase=vjp`) and nests each node's VJP under its forward scope (`vjp/<forward_scope>`).
+  - `ml/train.Trainer`: tags `train_step/{forward,loss,optimizer,metrics}` and `eval_step/{forward,loss,metrics}`.
+  - `ml/layers` & `ml/zoo/transformer`: `Dense`, `Embedding`, `Convolution`, `LayerNorm`, `RMSNorm`, `BatchNorm`, `MultiHeadAttention`, and transformer `embeddings` / `layer_*` / `lm_head` push their `model.Scope` path via `scope.PushProfileScope(g)`.
+  - `onnx-gomlx`: tags converted ONNX nodes and fusion candidates with their ONNX node names and `onnx_op` / `onnx_fusion` labels when `g.AnnotationsEnabled()`.
+  - `go-huggingface/models`: `transformer` (via `ml/zoo/transformer` + sentence pooling/normalize), `sam2`, `timestral`, and `tts/vits` push layer scopes when `g.AnnotationsEnabled()`.
+
+### 8.3 Standard CLI Profiling Flags (`github.com/gomlx/gomlx/ui/commandline`)
+Programs expose profiling uniformly via `commandline.CreateProfileFlags()`:
+
+| Flag | Default | Values / Description |
+| :--- | :--- | :--- |
+| `-profile` | `""` | Collection mode: `""` (off), `"ops"` (Type A: deterministic per-op + timeline for 1 step after warm-up; forces `train_steps = global_step + warmup + steps`), `"intra_op"` (Type A + intra-op worker spans), `"cpu"` (Type B: Go 100 Hz CPU sampling with annotation stack rewriting during normal training), `"all"` (both). |
+| `-profile_output` | `""` | Output file path or base prefix (defaults to `"gomlx_profile"` when `-profile` is set; writes `<prefix>_ops.pb.gz`, `<prefix>_cpu.pb.gz`, `<prefix>_trace.json.gz`). |
+| `-profile_format` | `"auto"` | Comma-separated formats: `"auto"`, `"summary"`, `"pprof"`, `"trace"` (aliases: `"perfetto"`, `"chrome"`, `"markdown"`). |
+| `-profile_view` | `"scopes_source"` | Report organization: `"scopes_source"` (scopes $\to$ `file:line`), `"source_scopes"` (`file:line` $\to$ scopes), `"scopes"` (scopes only), `"source"` (source lines only), `"ops"` (flat by `OpType`). |
+| `-profile_warmup` | `1` | Warm-up steps/executions skipped before recording begins. |
+| `-profile_steps` | `0` | Steps/executions to record (`0` = mode default: `1` for `"ops"`/`"intra_op"`, full run for `"cpu"`/`"all"`). |
+| `-profile_serve` | `false` | Serves a local launcher page over stdlib `net/http` (`http://127.0.0.1:9001/`, zero external dependencies) that opens `https://ui.perfetto.dev/` and transfers the generated trace via Perfetto's `postMessage` API (avoiding CORS and Private Network Access blocks). |
+
+Wired into `gomlx/examples/{adult,mnist,FlowMatching}/demo` and `go-huggingface/benchmarks/{embed,generate,tts}` via `ApplyToStore(store)` + `AttachToLoop(loop, backend)` (or `AttachDefaultProfiler`) for training loops, and `Setup()` + `Start(backend)` + `defer session.Finish()` for inference benchmarks.
 
 ---
 
@@ -547,4 +569,3 @@ Because `Builder.PushAnnotation` / `PopAnnotation` simply assigns the top of sta
 ### A.12 Generating Compile-Time Annotations by Default in GoMLX
 - **Choice not taken**: Having GoMLX unconditionally push scope and `file:line` annotations onto `compute.Builder` on every compilation by default.
 - **Reason**: Annotations remain attached to compiled `Executable` nodes for their lifetime, consuming extra memory and compile-time `runtime.Callers` work on production workloads that never profile. Keeping annotations disabled by default and having `profile.New(backend).Start()` fail fast (`RequireAnnotations(true)` by default) with a clear error message instructing the user how to enable annotations before warmup gives zero overhead in production and self-guiding UX when profiling.
-

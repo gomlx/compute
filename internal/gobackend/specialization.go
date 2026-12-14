@@ -102,6 +102,7 @@ func specializeFunction(backend *Backend, origNodes []*Node, bindings shapes.Axi
 			IsZeroSizeShapeOnly: orig.IsZeroSizeShapeOnly,
 			IsNodeSelectOutput:  orig.IsNodeSelectOutput,
 			SelectOutputIdx:     orig.SelectOutputIdx,
+			Annotations:         orig.Annotations,
 		}
 
 		// Resolve multi-output shapes if present.
@@ -258,6 +259,7 @@ func specializeNode(backend *Backend, node *Node, inputs []*Buffer, spec *ShapeS
 		Data: node.Data, IsZeroSizeShapeOnly: node.IsZeroSizeShapeOnly,
 		IsNodeSelectOutput: node.IsNodeSelectOutput, SelectOutputIdx: node.SelectOutputIdx,
 		MultiOutputsShapes: multiOutputsShapes, MultiOutputsNodes: node.MultiOutputsNodes,
+		Annotations: node.Annotations,
 	}
 	if recomputable, ok := node.Data.(RecomputableNodeData); ok {
 		nodes := make([]*Node, maxIndex+1)

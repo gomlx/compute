@@ -47,6 +47,7 @@ import (
 	"github.com/gomlx/compute/internal/gobackend/scheduler"
 	"github.com/gomlx/compute/internal/gobackend/simdarch"
 	"github.com/gomlx/compute/notimplemented"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/support/envutil"
 	"github.com/gomlx/compute/support/xslices"
 	"github.com/gomlx/compute/support/xsync"
@@ -359,6 +360,14 @@ type Backend struct {
 
 	// constantArena manages off-heap mmap chunks when UseConstantArena is enabled.
 	constantArena *constantArena
+
+	// Profiling runtime state (zero overhead when profileSession == nil).
+	profileSession     atomic.Pointer[profile.Session]
+	compiledExecCount  atomic.Int64
+	annotatedExecCount atomic.Int64
+	activeProfileExecs atomic.Int32
+	closureWallAccum   atomic.Int64
+	closureCPUAccum    atomic.Int64
 }
 
 // Compile-time check that the gobackend.Backend implements compute.Backend.

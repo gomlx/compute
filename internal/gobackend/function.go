@@ -229,6 +229,9 @@ func (f *Function) NewNode(opType compute.OpType, shape shapes.Shape, inputs ...
 		Inputs:   slices.Clone(inputs),
 		Function: f,
 	}
+	if ann := f.RawBuilder.CurrentAnnotation(); ann != nil {
+		n.AddAnnotation(ann, compute.OpTypeInvalid)
+	}
 	f.Nodes = append(f.Nodes, n)
 	f.registerDynamicAxes(n)
 	return n
@@ -258,6 +261,9 @@ func (f *Function) NewMultiOutputsNode(
 			IsNodeSelectOutput: true,
 			SelectOutputIdx:    i,
 			Function:           f,
+		}
+		if ann := f.RawBuilder.CurrentAnnotation(); ann != nil {
+			outNode.AddAnnotation(ann, compute.OpTypeInvalid)
 		}
 		node.MultiOutputsNodes[i] = outNode
 		f.Nodes = append(f.Nodes, outNode)

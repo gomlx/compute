@@ -34,4 +34,5 @@ func RunAll(t *testing.T, b compute.Backend, opts *AllTestsConfiguration) {
 	t.Run("DynamicOps", func(t *testing.T) { TestDynamicOps(t, b) })
 	t.Run("DotGeneral", func(t *testing.T) { TestDotGeneral(t, b) })
 	t.Run("Barriers", func(t *testing.T) { TestBarriers(t, b) })
+	t.Run("Profiling", func(t *testing.T) { TestProfiling(t, b) })
 }
