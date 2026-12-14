@@ -216,4 +216,12 @@ var Capabilities = compute.Capabilities{
 		compute.RNGChaCha8:    true,
 	},
 	DefaultRNGAlgorithm: compute.RNGPhilox,
+
+	Profiling: compute.ProfilingCapabilities{
+		Annotations:                   true,
+		RuntimeToggle:                 true,
+		OpTimers:                      true,
+		Timeline:                      true,
+		GoCPUProfileAnnotationRewrite: true,
+	},
 }

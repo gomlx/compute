@@ -5,9 +5,12 @@ package gobackend
 import (
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support"
 	"github.com/gomlx/compute/support/xsync"
 	"github.com/pkg/errors"
 )
@@ -115,6 +118,12 @@ func (e *Executable) EstimatedTemporaryMemory() int64 {
 // The main function must have been compiled (via Return() and then any
 // duplicate output handling in Builder.Compile()).
 func newExecutable(builder *Builder, mainFn *FunctionExecutable) *Executable {
+	if builder != nil && builder.Backend != nil {
+		builder.Backend.compiledExecCount.Add(1)
+		if builder.hasAnyAnnotations() {
+			builder.Backend.annotatedExecCount.Add(1)
+		}
+	}
 	return &Executable{
 		backend: builder.Backend,
 		builder: builder,
@@ -384,9 +393,45 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, _ compute.D
 	}
 	donatedHandled = true
 
-	// Delegate to FunctionExecutable
+	// Delegate to FunctionExecutable.
+	// Single atomic load checks whether profiling is attached (0 allocs when inactive).
+	var (
+		profSess      = e.backend.ActiveProfileSession()
+		profTok       profile.ExecToken
+		profRecording bool
+		execStartWall time.Time
+		execStartCPU  time.Duration
+	)
+	if profSess != nil {
+		// Pre-register executable metadata before BeginExecution starts the execution timer
+		// (and during warm-up while paused) so one-time metadata cloning/registration does not
+		// appear as an uninstrumented gap at the start of the profiled execution span.
+		_ = e.mainFn.getOrRegisterProfileHandle(profSess)
+		profTok, profRecording = profSess.BeginExecution(e.builder.name)
+		if profRecording {
+			e.backend.activeProfileExecs.Add(1)
+			execStartWall = time.Now()
+			if profSess.Config().WithOSCPUTime {
+				execStartCPU = support.CPUTime()
+			}
+		}
+	}
+
 	// Main function doesn't have captured values, so pass nil for both
-	outputs, err := e.mainFn.Execute(e.backend, bufInputs, donate, nil, nil, spec)
+	var outputs []*Buffer
+	var err error
+	if profRecording {
+		outputs, err = e.mainFn.executeWithProfile(e.backend, bufInputs, donate, nil, nil, spec, profSess, false)
+		execDurNs := time.Since(execStartWall).Nanoseconds()
+		var execCPUNs int64
+		if profSess.Config().WithOSCPUTime {
+			execCPUNs = (support.CPUTime() - execStartCPU).Nanoseconds()
+		}
+		e.backend.activeProfileExecs.Add(-1)
+		profSess.EndExecution(profTok, execDurNs, execCPUNs)
+	} else {
+		outputs, err = e.mainFn.Execute(e.backend, bufInputs, donate, nil, nil, spec)
+	}
 	if err != nil {
 		return nil, err
 	}

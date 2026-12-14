@@ -1,3 +1,13 @@
+## Unreleased
+
+- 2026-12-14:
+  - `compute`, `notimplemented`, `profile`, `internal/gobackend`, `support/backendtest`:
+    - Implemented experimental profiling & Builder annotation architecture designed in `docs/Profiling.md`:
+      - Added `Builder.{PushAnnotation,PopAnnotation,CurrentAnnotation}` (`notimplemented.Builder` no-op defaults) and `Capabilities.Profiling` (`ProfilingCapabilities`).
+      - Added zero-external-dependency `github.com/gomlx/compute/profile` package (`Profiler`, `Session`, `ExecHandle`, `BackendProfiler`, `ScopedAnnotation`/`SourceAnnotation`/`LabeledAnnotation`/`Inspect`, pure-Go `profile.proto` encoder/decoder/rewriter, `OpsPProf`, `GoCPUPProf`, `ChromeTrace` for Perfetto, and Markdown `Summary`).
+      - Implemented full Type 1 (`CollectOps` + `CollectTimeline` up to `TimelineIntraOp` + user-space worker CPU sums + live memory/concurrency counters + closure self-time subtraction) and Type 2 (`CollectGoCPU` `"gomlx_id"` goroutine label propagation across `scheduler.Scheduler`) profiling in `gobackend`, with annotation survival across CSE, dynamic specialization, and all graph fusion passes.
+      - Added backend profiling compliance suite in `support/backendtest/profiling.go` (`TestProfiling`) and `gobackend/profiling_test.go`.
+
 ## v0.1.42 - 2026-12-13
 
 ## v0.1.41 - 2026-12-07

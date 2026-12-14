@@ -10,6 +10,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/notimplemented"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/sets"
 	"github.com/pkg/errors"
@@ -39,6 +40,48 @@ type Builder struct {
 	// arenaChunks lists off-heap constantArenaChunks retained by this builder (guarded by
 	// Backend.constantArena.mu).
 	arenaChunks []*constantArenaChunk
+
+	// annotationStack holds caller-pushed annotations (PushAnnotation/PopAnnotation).
+	annotationStack []any
+}
+
+// PushAnnotation implements compute.Builder.
+func (b *Builder) PushAnnotation(annotation any) error {
+	if b == nil {
+		return errors.Errorf("Builder is nil")
+	}
+	if b.Backend != nil && b.Backend.IsFinalized() {
+		return errors.Wrapf(compute.ErrBackendFinalized, "Builder.PushAnnotation(%q)", b.name)
+	}
+	if b.IsCompiled {
+		return errors.Errorf("cannot push annotation: builder %q has already been compiled", b.name)
+	}
+	b.annotationStack = append(b.annotationStack, annotation)
+	return nil
+}
+
+// PopAnnotation implements compute.Builder.
+func (b *Builder) PopAnnotation() error {
+	if b == nil {
+		return errors.Errorf("Builder is nil")
+	}
+	if b.Backend != nil && b.Backend.IsFinalized() {
+		return errors.Wrapf(compute.ErrBackendFinalized, "Builder.PopAnnotation(%q)", b.name)
+	}
+	if len(b.annotationStack) == 0 {
+		return errors.Errorf("Builder.PopAnnotation(%q): annotation stack is empty", b.name)
+	}
+	b.annotationStack[len(b.annotationStack)-1] = nil
+	b.annotationStack = b.annotationStack[:len(b.annotationStack)-1]
+	return nil
+}
+
+// CurrentAnnotation implements compute.Builder.
+func (b *Builder) CurrentAnnotation() any {
+	if b == nil || len(b.annotationStack) == 0 {
+		return nil
+	}
+	return b.annotationStack[len(b.annotationStack)-1]
 }
 
 // Compile-time check.
@@ -273,6 +316,27 @@ type Node struct {
 	// isConstant caches whether this node is constant (depends only on constants and deterministic ops).
 	// 0 = uninitialized, 1 = false, 2 = true.
 	isConstant atomic.Int32
+
+	// Annotations holds caller-provided profiling annotations attached during graph building
+	// and preserved across CSE, specialization, and fusion passes.
+	Annotations []profile.NodeAnnotation
+}
+
+// AddAnnotation attaches an opaque annotation to this node (deduplicating identical entries).
+func (node *Node) AddAnnotation(ann any, fromFused compute.OpType) {
+	if node == nil || ann == nil {
+		return
+	}
+	node.Annotations = profile.AppendAnnotation(node.Annotations, ann, fromFused)
+}
+
+// MergeAnnotationsFrom merges annotations from src into node, tagging direct entries on src
+// with absorbedOp as their fusion provenance.
+func (node *Node) MergeAnnotationsFrom(src *Node, absorbedOp compute.OpType) {
+	if node == nil || src == nil || len(src.Annotations) == 0 {
+		return
+	}
+	node.Annotations = profile.MergeAnnotations(node.Annotations, src.Annotations, absorbedOp)
 }
 
 // ClearCachedExecutor clears any cached executor on the node, forcing rediscovery on next run.

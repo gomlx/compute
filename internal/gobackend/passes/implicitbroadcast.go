@@ -54,7 +54,8 @@ func (p *ImplicitBroadcastFusion) Apply(b *gobackend.Builder) (bool, error) {
 				// Only fuse if rank doesn't change or if the broadcast input is scalar:
 				// implicit broadcasting supports equal ranks and scalar operands.
 				if input.Inputs[0].Shape.Rank() == node.Shape.Rank() || input.Inputs[0].Shape.IsScalar() {
-					// Fuse: use the input of the broadcast directly.
+					// Fuse: use the input of the broadcast directly, preserving absorbed annotations.
+					node.MergeAnnotationsFrom(input, compute.OpTypeBroadcastInDim)
 					node.Inputs[i] = input.Inputs[0]
 					changed = true
 				}

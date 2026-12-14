@@ -3,13 +3,19 @@
 package gobackend
 
 import (
+	"context"
+	"runtime/pprof"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/internal/gobackend/scheduler"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support"
 	"github.com/gomlx/compute/support/humanize"
 	"github.com/pkg/errors"
 	"k8s.io/klog/v2"
@@ -71,6 +77,10 @@ type FunctionExecutable struct {
 
 	// profileRuns counts top-level executions of this FunctionExecutable when GOMLX_OP_PROFILE is enabled.
 	profileRuns atomic.Int64
+
+	// profCache caches the profile.ExecHandle for the active profile.Session.
+	profCache   atomic.Pointer[feProfileCache]
+	profCacheMu sync.Mutex
 
 	// hasLargeStreamingOp is true if any live node in this function streams >= DefaultDRAMProbeMinOpBytes
 	// of weights (FusedQuantizedDense / FusedDense), so top-level Execute warms the cached DRAM probe
@@ -323,6 +333,7 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 			}
 			if denseTarget.TryFuseActivation(cfg) {
 				actSource.MarkFusedIntoInput()
+				denseNode.MergeAnnotationsFrom(node, compute.OpTypeFusedActivation)
 			}
 			continue
 		}
@@ -407,6 +418,8 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 		if !denseTarget.TryFuseActivation(compute.ActivationConfig{Type: compute.ActivationSilu}) {
 			continue
 		}
+		denseNode.MergeAnnotationsFrom(sigNode, sigNode.OpType)
+		denseNode.MergeAnnotationsFrom(node, compute.OpTypeMul)
 
 		// Rewire all consumers and function outputs of mulNode directly to xNode.
 		for _, depIdx := range fe.Dependents[nodeIdx] {
@@ -568,6 +581,9 @@ func (fe *FunctionExecutable) fuseSiblingFusedDenseNodes() bool {
 				MultiOutputsShapes: multiShapes,
 				MultiOutputsNodes:  slices.Clone(group),
 			}
+			for _, sib := range group {
+				leaderNode.MergeAnnotationsFrom(sib, compute.OpTypeInvalid)
+			}
 			f.Nodes = append(f.Nodes, leaderNode)
 
 			for i, sib := range group {
@@ -712,6 +728,9 @@ func (fe *FunctionExecutable) fuseSiblingFusedQuantizedDenseNodes() bool {
 				Data:               multiData,
 				MultiOutputsShapes: multiShapes,
 				MultiOutputsNodes:  slices.Clone(group),
+			}
+			for _, sib := range group {
+				leaderNode.MergeAnnotationsFrom(sib, compute.OpTypeInvalid)
 			}
 			f.Nodes = append(f.Nodes, leaderNode)
 
@@ -879,6 +898,7 @@ func (fe *FunctionExecutable) fuseSingleConsumerResidualAddIntoLayerNorm() bool 
 				fe.NumUses[convIn.Index] == 1 && len(fe.Dependents[convIn.Index]) == 1 && fe.Dependents[convIn.Index][0] == nodeIdx {
 				srcNode := convIn.Inputs[0]
 				if srcNode.Shape.DType == dtypes.Float16 || srcNode.Shape.DType == dtypes.BFloat16 {
+					lnNode.MergeAnnotationsFrom(convIn, compute.OpTypeConvertDType)
 					lnNode.Inputs[0] = srcNode
 					bypassedConvIdx = convIn.Index
 					rewired = true
@@ -895,6 +915,7 @@ func (fe *FunctionExecutable) fuseSingleConsumerResidualAddIntoLayerNorm() bool 
 			in0, in1 := addNode.Inputs[0], addNode.Inputs[1]
 			if in0 != in1 && in0.Shape.DType == in1.Shape.DType && in0.Shape.EqualDimensions(in1.Shape) {
 				if lnTarget, ok := lnNode.Data.(FusedLayerNormResidualTarget); ok && lnTarget.TryFuseResidualInput() {
+					lnNode.MergeAnnotationsFrom(addNode, compute.OpTypeAdd)
 					newInputs := make([]*Node, len(lnNode.Inputs)+1)
 					newInputs[0] = in0
 					copy(newInputs[1:len(lnNode.Inputs)], lnNode.Inputs[1:])
@@ -924,9 +945,12 @@ func (fe *FunctionExecutable) fuseSingleConsumerResidualAddIntoLayerNorm() bool 
 				depNode := fe.Function.Nodes[depIdx]
 				if depNode.OpType == compute.OpTypeConvertDType && len(depNode.Inputs) == 1 &&
 					depNode.Inputs[0] == lnNode && depNode.Shape.DType == inDType {
+					origDepAnns := depNode.Annotations
 					depNode.OpType = compute.OpTypeFusedLayerNorm
 					depNode.Inputs = lnNode.Inputs
 					depNode.Data = lnNode.Data
+					depNode.Annotations = slices.Clone(lnNode.Annotations)
+					depNode.Annotations = profile.MergeAnnotations(depNode.Annotations, origDepAnns, compute.OpTypeConvertDType)
 					totalCaptured := 0
 					for _, closureCaptures := range depNode.CapturedInputs {
 						totalCaptured += len(closureCaptures)
@@ -986,6 +1010,13 @@ type funcExecBuffers struct {
 	readyQueue  chan int
 	readyMu     sync.RWMutex
 	readyClosed bool
+
+	// Runtime profiling state for this execution (nil when profiling is disabled/paused).
+	profSession   *profile.Session
+	profHandle    *profile.ExecHandle
+	profIsNested  bool
+	profLiveBytes atomic.Int64
+	profTrackGen  atomic.Int32
 }
 
 // Execute runs the compiled function with the given inputs.
@@ -996,6 +1027,27 @@ type funcExecBuffers struct {
 // spec is the shape specialization for the current execution, or nil for static graphs.
 func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate []bool, capturedInputs []*Buffer,
 	donateCaptures []bool, spec *ShapeSpecialization) ([]*Buffer, error) {
+	// If called as a nested closure/sub-function while a top-level profiled execution is active,
+	// inherit the backend's active profile session.
+	var profSess *profile.Session
+	isNested := false
+	if backend != nil && backend.activeProfileExecs.Load() > 0 {
+		if s := backend.ActiveProfileSession(); s != nil {
+			profSess = s
+			isNested = true
+		}
+	}
+	return fe.executeWithProfile(backend, inputs, donate, capturedInputs, donateCaptures, spec, profSess, isNested)
+}
+
+func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buffer, donate []bool, capturedInputs []*Buffer,
+	donateCaptures []bool, spec *ShapeSpecialization, profSess *profile.Session, profIsNested bool) ([]*Buffer, error) {
+	var profSetupStartNs int64
+	profTimeline := profSess != nil && profSess.Config().TimelineLevel >= profile.TimelineOps
+	if profTimeline {
+		profSetupStartNs = profSess.NowNs()
+	}
+
 	// Use function's parameters (not builder.inputs) for proper function/closure support
 	funcParams := fe.Function.Parameters
 	if len(inputs) != len(funcParams) {
@@ -1037,6 +1089,15 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 	// Get execution buffers from pool and reset
 	execBuf := fe.ExecutionBuffersPool.Get().(*funcExecBuffers)
 	execBuf.readyClosed = false
+	execBuf.profSession = profSess
+	execBuf.profIsNested = profIsNested
+	execBuf.profLiveBytes.Store(0)
+	execBuf.profTrackGen.Store(1)
+	if profSess != nil {
+		execBuf.profHandle = fe.getOrRegisterProfileHandle(profSess)
+	} else {
+		execBuf.profHandle = nil
+	}
 	clear(execBuf.owned)
 	clear(execBuf.results)
 	for i := range fe.NumNodesToProcess {
@@ -1098,17 +1159,27 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 	// Execute
 	var err error
 	if executionMode == OpsExecutionSequential {
+		if profTimeline {
+			profSess.RecordHostSpan(1, "gobackend.Setup", "runtime", profSetupStartNs, profSess.NowNs()-profSetupStartNs)
+		}
 		err = fe.executeSequentially(backend, execBuf, spec)
 	} else {
-		err = fe.executeParallel(backend, execBuf, spec)
+		err = fe.executeParallel(backend, execBuf, spec, profSetupStartNs)
 	}
 	if err != nil {
 		releaseRemainingOwned()
+		execBuf.profSession = nil
+		execBuf.profHandle = nil
 		fe.ExecutionBuffersPool.Put(execBuf)
 		return nil, err
 	}
 	if isOpProfileEnabled {
 		fe.recordOpProfileRun(executionMode)
+	}
+
+	var profCollectStartNs int64
+	if profTimeline {
+		profCollectStartNs = profSess.NowNs()
 	}
 
 	// Collect outputs
@@ -1149,8 +1220,13 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 
 	// Free any remaining owned buffers that weren't outputs
 	releaseRemainingOwned()
+	execBuf.profSession = nil
+	execBuf.profHandle = nil
 
 	fe.ExecutionBuffersPool.Put(execBuf)
+	if profTimeline {
+		profSess.RecordHostSpan(1, "gobackend.CollectOutputs", "runtime", profCollectStartNs, profSess.NowNs()-profCollectStartNs)
+	}
 	return outputs, nil
 }
 
@@ -1173,7 +1249,7 @@ func (fe *FunctionExecutable) executeSequentially(backend *Backend, execBuf *fun
 		if spec != nil {
 			node = spec.resolvedNodes[nodeIdx]
 		}
-		if err := fe.executeNode(backend, node, execBuf, spec, opInputBuffers, opInputsOwned); err != nil {
+		if err := fe.executeNode(backend, node, execBuf, spec, opInputBuffers, opInputsOwned, 1); err != nil {
 			return err
 		}
 	}
@@ -1340,6 +1416,10 @@ func (fe *FunctionExecutable) runExecutor(backend *Backend, execBuf *funcExecBuf
 		opInputsOwned = make([]bool, fe.MaxInputs)
 	}
 	currNode := -1
+	var trackID int32 = 1
+	if isBranchWorker && execBuf.profSession != nil {
+		trackID = execBuf.profTrackGen.Add(1)
+	}
 
 	for {
 		if currNode == -1 {
@@ -1372,7 +1452,7 @@ func (fe *FunctionExecutable) runExecutor(backend *Backend, execBuf *funcExecBuf
 
 		var execErr error
 		if execBuf.results[nodeIdx] == nil && fe.NumUses[nodeIdx] > 0 {
-			execErr = fe.executeNode(backend, node, execBuf, spec, opInputBuffers, opInputsOwned)
+			execErr = fe.executeNode(backend, node, execBuf, spec, opInputBuffers, opInputsOwned, trackID)
 		}
 
 		if execErr != nil {
@@ -1389,7 +1469,7 @@ func (fe *FunctionExecutable) runExecutor(backend *Backend, execBuf *funcExecBuf
 // When an executor finishes a node and only one dependent becomes ready, it continues executing it
 // directly on the same goroutine (preserving CPU cache locality), only pushing to the ready channel
 // and submitting an on-demand inter-op task when branching causes multiple nodes to become ready simultaneously.
-func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExecBuffers, spec *ShapeSpecialization) error {
+func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExecBuffers, spec *ShapeSpecialization, profSetupStartNs int64) error {
 	// Pre-populate all live constant nodes inline (parameters and captured values are already
 	// populated in Execute) so leaf data nodes never traverse readyQueue or wake branch workers.
 	for _, constIdx := range fe.parallelConstantNodes {
@@ -1482,6 +1562,10 @@ func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExe
 		}
 	}
 
+	if execBuf.profSession != nil && execBuf.profSession.Config().TimelineLevel >= profile.TimelineOps {
+		execBuf.profSession.RecordHostSpan(1, "gobackend.Setup", "runtime", profSetupStartNs, execBuf.profSession.NowNs()-profSetupStartNs)
+	}
+
 	// Run the current caller goroutine as the primary executor.
 	fe.runExecutor(backend, execBuf, spec, &completed, expected, stopExecutionFn, spawnBranchExecutorFn, appendErrorFn, false)
 
@@ -1497,7 +1581,7 @@ func (fe *FunctionExecutable) executeParallel(backend *Backend, execBuf *funcExe
 
 // executeNode executes a single node and stores its result.
 func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf *funcExecBuffers, spec *ShapeSpecialization,
-	opInputBuffers []*Buffer, opInputsOwned []bool) error {
+	opInputBuffers []*Buffer, opInputsOwned []bool, trackID int32) error {
 	nodeIdx := node.Index
 
 	// Handle constants specially
@@ -1543,6 +1627,70 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 	var profTimer opProfileTimer
 	if isOpProfileEnabled {
 		profTimer = startOpProfile(execBuf.opsExecutionType)
+	}
+
+	// Optional compute/profile instrumentation (single nil check on hot path when inactive).
+	profSess := execBuf.profSession
+	var (
+		profHandle          *profile.ExecHandle
+		profStartWall       time.Time
+		profStartNs         int64
+		profStartOSCPU      time.Duration
+		profHelperCPUNs     atomic.Int64
+		profPrevWaveHook    *scheduler.WaveProfileHook
+		profWaveHookActive  bool
+		profLabelsActive    bool
+		profClosureWallBase int64
+		profClosureCPUBase  int64
+		profHasClosure      bool
+	)
+	if profSess != nil {
+		profHandle = execBuf.profHandle
+		profCfg := profSess.Config()
+		profStartWall = time.Now()
+		if profCfg.TimelineLevel >= profile.TimelineOps {
+			profStartNs = profSess.NowNs()
+		}
+		if profCfg.WithOSCPUTime && execBuf.opsExecutionType == OpsExecutionSequential {
+			profStartOSCPU = support.CPUTime()
+		}
+		var labelCtx context.Context
+		if profCfg.CollectGoCPU && profHandle != nil {
+			labelCtx = profHandle.LabelContext(nodeIdx)
+			if labelCtx != nil {
+				pprof.SetGoroutineLabels(labelCtx)
+				profLabelsActive = true
+				defer pprof.SetGoroutineLabels(context.Background())
+			}
+		}
+		if backend.Scheduler != nil && (profCfg.CollectOps || profCfg.CollectGoCPU || profCfg.TimelineLevel >= profile.TimelineIntraOp) {
+			hook := &scheduler.WaveProfileHook{
+				LabelCtx:    labelCtx,
+				WorkerCPUNs: &profHelperCPUNs,
+			}
+			if profCfg.TimelineLevel >= profile.TimelineOps {
+				hook.NowNs = profSess.NowNs
+				hook.OnConcurrency = profSess.RecordConcurrencyCounter
+			}
+			if profCfg.TimelineLevel >= profile.TimelineIntraOp && profHandle != nil {
+				localIdx := nodeIdx
+				hook.OnHelperSpan = func(workerID int32, startNs, durNs int64) {
+					profHandle.RecordTimelineIntraOp(localIdx, workerID, startNs, durNs)
+				}
+			}
+			profPrevWaveHook = backend.Scheduler.SetWaveProfileHook(hook)
+			profWaveHookActive = true
+			defer func() {
+				if profWaveHookActive {
+					backend.Scheduler.SetWaveProfileHook(profPrevWaveHook)
+				}
+			}()
+		}
+		if NodeClosureExecutors[node.OpType] != nil {
+			profHasClosure = true
+			profClosureWallBase = backend.closureWallAccum.Load()
+			profClosureCPUBase = backend.closureCPUAccum.Load()
+		}
 	}
 
 	// Prepare inputs
@@ -1807,6 +1955,9 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 				}
 
 				// Release the input buffer - all users have finished.
+				if profSess != nil && profSess.Config().TimelineLevel >= profile.TimelineOps {
+					execBuf.profLiveBytes.Add(-inputBuffers[i].RawShape.ByteSize())
+				}
 				backend.PutBuffer(inputBuffers[i])
 			}
 			execBuf.results[inputIdx] = nil
@@ -1845,6 +1996,61 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 	}
 	if isOpProfileEnabled {
 		fe.recordOpProfileNode(node, execBuf.opsExecutionType, profTimer)
+	}
+	if profSess != nil && profHandle != nil {
+		if profWaveHookActive {
+			backend.Scheduler.SetWaveProfileHook(profPrevWaveHook)
+			profWaveHookActive = false
+		}
+		_ = profLabelsActive
+		wallNs := time.Since(profStartWall).Nanoseconds()
+		workerCPUNs := wallNs + profHelperCPUNs.Load()
+		var osCPUNs int64
+		if profSess.Config().WithOSCPUTime && execBuf.opsExecutionType == OpsExecutionSequential {
+			osCPUNs = (support.CPUTime() - profStartOSCPU).Nanoseconds()
+		}
+
+		// Compute output bytes from produced result buffer(s).
+		var outBytes int64
+		if node.IsMultiOutputs() {
+			for _, outNode := range node.MultiOutputsNodes {
+				if outBuf := execBuf.results[outNode.Index]; outBuf != nil {
+					outBytes += outBuf.RawShape.ByteSize()
+				}
+			}
+		} else if outBuf := execBuf.results[nodeIdx]; outBuf != nil {
+			outBytes = outBuf.RawShape.ByteSize()
+		}
+
+		if profHasClosure {
+			childWall := backend.closureWallAccum.Load() - profClosureWallBase
+			childCPU := backend.closureCPUAccum.Load() - profClosureCPUBase
+			if childWall > 0 || childCPU > 0 {
+				profHandle.RecordClosureChildTime(nodeIdx, childWall, childCPU)
+			}
+			// Add this closure-calling node's own self-time if we ourselves are nested.
+			if execBuf.profIsNested {
+				selfW := max(wallNs-childWall, 0)
+				selfC := max(workerCPUNs-childCPU, 0)
+				backend.closureWallAccum.Add(selfW)
+				backend.closureCPUAccum.Add(selfC)
+			}
+		} else if execBuf.profIsNested {
+			backend.closureWallAccum.Add(wallNs)
+			backend.closureCPUAccum.Add(workerCPUNs)
+		}
+
+		profHandle.RecordOp(nodeIdx, wallNs, workerCPUNs, osCPUNs, outBytes)
+		if profSess.Config().TimelineLevel >= profile.TimelineOps {
+			profHandle.RecordTimelineOp(nodeIdx, trackID, profStartNs, wallNs, outBytes)
+			if outBytes > 0 {
+				live := execBuf.profLiveBytes.Add(outBytes)
+				if live < 0 {
+					live = 0
+				}
+				profSess.RecordMemoryCounter(profSess.NowNs(), live)
+			}
+		}
 	}
 	return nil
 }

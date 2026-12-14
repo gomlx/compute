@@ -28,7 +28,8 @@ var (
 	methodsExcluded = sets.MakeWith(
 		"Name", "Compile", "OpShape", "Main", "NewFunction",
 		"Return", "Closure", "Name",
-		"DistributedSPMD", "DistributedAutoSharding", "DeviceAssignment")
+		"DistributedSPMD", "DistributedAutoSharding", "DeviceAssignment",
+		"PushAnnotation", "PopAnnotation", "CurrentAnnotation")
 
 	// All methods in these interfaces will be included, except if in methodsExcluded.
 	includeInterfaces = sets.MakeWith("StandardOps", "DynamicOps", "FusedOps")
