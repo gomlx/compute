@@ -439,6 +439,34 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 			paddings:          [][2]int{{2, 2}, {2, 2}},
 			channelGroupCount: 512,
 		},
+
+		{
+			model: "Standard2D_NCHW",
+		},
+		{
+			name:        "Pointwise1x1:16x144x56x56_k24x144",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 144, 56, 56),
+			kernelShape: shapes.Make(dtypes.Float32, 24, 144, 1, 1),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{1, 1},
+			paddings:    [][2]int{{0, 0}, {0, 0}},
+		},
+		{
+			name:        "Conv3x3:16x128x72x72_k128x128",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 128, 72, 72),
+			kernelShape: shapes.Make(dtypes.Float32, 128, 128, 3, 3),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{1, 1},
+			paddings:    [][2]int{{1, 1}, {1, 1}},
+		},
+		{
+			name:        "Stem4x4_S4:16x3x224x224_k96x3",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 3, 224, 224),
+			kernelShape: shapes.Make(dtypes.Float32, 96, 3, 4, 4),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{4, 4},
+			paddings:    [][2]int{{0, 0}, {0, 0}},
+		},
 	}
 
 	var benchIdx int

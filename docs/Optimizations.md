@@ -350,3 +350,29 @@ End-to-end Hugging Face ONNX 2D depthwise image classification models (`-limit=5
 - `PaddlePaddle/PP-OCRv6_small_det_onnx` (`3×3`/`5×5` depthwise, `NCHW`): `14.704s (34.8 img/s)` → **`12.032s (42.6 img/s)`** (**`1.22×`**)
 - `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` (`3×3`/`5×5` depthwise, `NCHW`): `4.966s (103.1 img/s)` → **`4.328s (118.3 img/s)`** (**`1.15×`**)
 - `bwbrook/tasmania-mewc-hgnetv2-b4` (PPHGNetV2-B4, `5×5` depthwise, `NCHW`, `288×288`): `2m12.531s (3.9 img/s)` → **`2m8.461s (4.0 img/s)`** (**`+3.2%`**, remaining ~95% is standard `NCHW` conv)
+
+
+### Standard & Grouped `NCHW` (`ChannelsFirst`) `ConvGeneral` Fast Path (`im2col` + SIMD/SME GEMM)
+
+Implemented `execConvNCHW` (`internal/gobackend/ops/convgeneral_nchw.go`) supporting `Float32` 1D (`NCW`) and 2D (`NCHW`) standard and grouped convolutions (`batchGroupCount == 1`, `!hasInputDilations`, non-negative padding, arbitrary strides and kernel dilations; declines 2D depthwise so `execConv2DDepthwise` handles it directly):
+- **Zero-copy `1×1` pointwise fast path**: directly invokes `matmul.ExecuteWithEpilogue` (`LayoutNonTransposed`: `[outCPerGroup, inCPerGroup] @ [inCPerGroup, outHW] → [outCPerGroup, outHW]`) per `(batch, group)` with zero scratch allocation or transposition.
+- **General `kH×kW` fast path**: parallel `im2colNCHWFloat32` (contiguous `copy` per row when `strideW == 1`, strided gather otherwise) followed by `matmul.ExecuteWithEpilogue`, automatically leveraging AVX-512, AVX2, ARM64 NEON, and Apple Silicon SME matmul kernels.
+
+Micro-benchmarks (`BenchmarkCompliance/ConvGeneral/Standard2D_NCHW`, median of 3 runs, `GOEXPERIMENT=simd`):
+
+| Case | AMD Ryzen 9 9950X3D (AVX-512, 16p) | Intel i9-12900K (AVX2, 24p) | Apple M6 (NEON/SME, 12p) |
+| :--- | :--- | :--- | :--- |
+| `Pointwise1x1:16x144x56x56_k24x144` | `1.85 ms` (`187.6 GFlops/s`) | `1.85 ms` (`187.6 GFlops/s`) | `2.15 ms` (`161.6 GFlops/s`) |
+| `Conv3x3:16x128x72x72_k128x128` | `37.80 ms` (`647.2 GFlops/s`) | `76.20 ms` (`321.0 GFlops/s`) | `39.60 ms` (`617.8 GFlops/s`; `24.9 ms` / `984 GFlops/s` peak) |
+| `Stem4x4_S4:16x3x224x224_k96x3` | `2.60 ms` (`177.7 GFlops/s`) | `3.80 ms` (`121.6 GFlops/s`) | `1.59 ms` (`290.1 GFlops/s`) |
+
+End-to-end Hugging Face ONNX vision models (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd GOMLX_BACKEND=go`, Baseline → +2D Depthwise → +`NCHW` Standard Conv):
+
+| Model | Baseline | +2D Depthwise | +`NCHW` Standard Conv | Total Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `2m12.5s` (`3.9 img/s`) | `2m8.5s` (`4.0 img/s`) | **`9.53s` (`53.7 img/s`)** | **13.9×** |
+| `onnx-community/mobilenet_v2_1.0_224` (`224×224`) | `9.28s` (`55.2 img/s`) | `6.84s` (`74.8 img/s`) | **`1.85s` (`276.8 img/s`)** | **5.01×** |
+| `Xenova/convnext-tiny-224` (`224×224`) | `18.02s` (`28.4 img/s`) | `8.52s` (`60.1 img/s`) | **`3.79s` (`135.2 img/s`)** | **4.76×** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` (`224×224`) | `14.70s` (`34.8 img/s`) | `12.03s` (`42.6 img/s`) | **`3.39s` (`151.2 img/s`)** | **4.34×** |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `4.97s` (`103.1 img/s`) | `4.33s` (`118.3 img/s`) | **`1.26s` (`407.2 img/s`)** | **3.95×** |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `2.46s` (`208.4 img/s`) | `1.70s` (`301.7 img/s`) | **`0.75s` (`682.1 img/s`)** | **3.27×** |
