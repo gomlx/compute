@@ -282,3 +282,97 @@ Final full-run CPU profile breakdown (`794.09s` total samples):
 
 - Tested replacing `sdpaMultiHeadHalf` on single-token unmasked decode when `numKVHeads >= DRAMWorkers` with a `DRAMWorkers`-capped, `tileLen=64` L1d-chunked online-softmax loop calling portable-SIMD `sdpaDecodeSplitBlockSIMD`.
 - Although it cut `float16ToFloat32AVX512Asm` from `2.31% → 0.96%` and `xsync.CPUPause` from `4.43% → 3.79%`, full `-n=11` decode slowed from **`23.62 → 22.97 tok/s`** (`2m48s → 2m53s`, `CPUTime/tok 174.7 → 177.2ms`) because on `kvLen = 500..1536` the KV cache is L3-resident on Ryzen 9 9950X3D (128 MiB L3), so `sdpaMultiHeadHalf`'s 8-head parallel hand-tuned AVX-512 assembly (`sdpaAVX512BlockFloat32`) outperformed 4-worker portable SIMD + online-softmax tile merges. Reverted to keep the faster path.
+
+
+## 2026-12-15: 1D Depthwise `ConvGeneral` Parallelization Threshold & Chunk Sizing (PR #113 Investigation)
+
+### Problem & Analysis
+
+- In `internal/gobackend/ops/convgeneral_depthwise.go`, `execConv1DDepthwise` previously used a single constant `minParallelElems = 32768` for both the parallelization gate (`totalRows * C >= 32768`, where `totalRows = B * outS`) and the scheduler's minimum chunk size (`minRows = max(1, 32768 / C)`).
+- Two issues with that heuristic:
+  1. Reusing the gate as `minChunkSize` caused `ParallelizeChunks` to stay single-threaded at `totalRows * C == 32768` and severely under-parallelize medium/batched workloads (e.g., `8×1×6144` only spawned 2 workers; `16×192×48` capped at 5 chunks).
+  2. Kernel size `K` was ignored even though compute scales linearly with `totalMACs = B * outS * C * K`.
+- PR #113 proposed lowering `minParallelElems` to `512`, which caused **15–60% regressions** on small 1D depthwise shapes across AMD AVX-512, Intel AVX2, and Apple M6 NEON, and over-subscribed medium shapes in end-to-end `exec.Execute` benchmarks (e.g., `1×16×2048, K=4` regressed 43–46% on x86 when chunked down to `8192` MACs / 1 row per worker).
+- Note: standard 2D depthwise convolutions (rank 4) do not hit `execConv1DDepthwise` (which requires rank 3); they currently fall through to scalar `execConvGeneric` (already parallelized at `>= 512` elements).
+
+### Change
+
+- Switched `execConv1DDepthwise` to Multiply-Accumulate (MAC) accounting (`rowMACs = C * K`, `totalMACs = totalRows * rowMACs`) with decoupled constants:
+  - `minParallelMACs = 163840` (gate)
+  - `minChunkMACs = 49152` (`minRows = max(1, minChunkMACs / max(1, rowMACs))`)
+- Added `Depthwise1D` and `Depthwise2D` benchmark groups in `support/backendtest/bench_convgeneral.go`, a `1D ChannelsLast depthwise` compliance test in `support/backendtest/convgeneral.go`, and unit tests in `internal/gobackend/ops/convgeneral_depthwise_test.go`.
+
+### Benchmark Results (`GOEXPERIMENT=simd`, `go1.27.4`)
+
+Median of 3 runs (`BenchmarkCompliance/ConvGeneral/Depthwise1D`, `-benchtime=250ms -count=3`):
+
+| Case (`B×S×C, K`) | MACs | Ryzen 9 9950X3D (AVX-512, 16p) | Intel i9-12900K (AVX2, 24p) | Apple M6 (NEON, 12p) |
+| :--- | ---: | :--- | :--- | :--- |
+| `Small:1x32x64_k4` | 8.2k | `2.22 → 2.06 µs` | `3.71 → 3.65 µs` | `1.87 → 1.90 µs` |
+| `Small:1x24x96_k7` | 16.1k | `2.50 → 2.50 µs` | `5.93 → 6.04 µs` | `3.44 → 3.47 µs` |
+| `Med:1x192x48_k7` | 64.5k | `8.91 → 8.89 µs` | `19.26 → 21.33 µs` | `13.60 → 13.63 µs` |
+| `Med:1x312x96_k7` | 210k | `24.85 → 23.17 µs` (**+7%**) | `57.32 → 58.65 µs` | `41.13 → 35.25 µs` (**+17%**) |
+| `Batched:16x192x48_k7` | 1.03M | `86.14 → 94.27 µs` (`86.0 µs` best) | `231.8 → 173.9 µs` (**+33%**) | `134.5 → 127.2 µs` (**+6%**) |
+| `LLMDecodeB8:8x1x6144_k4` | 197k | `22.61 → 18.87 µs` (**+20%**) | `55.71 → 53.99 µs` (**+3%**) | `31.49 → 29.97 µs` (**+5%**) |
+| `LLMPrefill:1x360x6144_k4` | 8.85M | `620.1 → 612.2 µs` (**+1.3%**) | `1.457 → 1.488 ms` | `459.8 → 442.3 µs` (**+4%**) |
+
+### End-to-End Model Regression Checks (`linux/amd64`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd GOMLX_BACKEND=go`)
+
+- `microsoft/resnet-50` (`-limit=512 -batch=16 -preload`): `2.833s (180.7 img/s)` → `2.837s (180.5 img/s)` (neutral)
+- `google/vit-base-patch16-224` (`-limit=512 -batch=16 -preload`): `6.784s (75.5 img/s)` → `6.732s (76.1 img/s)` (neutral)
+- `KnightsAnalytics/qwen3-4B-int4` (`-n=6`): Prefill `549.56 → 559.13 tok/s`, Decode `23.68 → 23.69 tok/s` (parity `1964/1983 = 99.04%`, identical)
+- `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` (`-n=6`): Prefill `548.61 → 541.93 tok/s`, Decode `17.50 → 17.50 tok/s` (`CPUTime/tok 231.5 → 231.4ms`, parity `1545/1998 = 77.33%`, identical)
+- `google/gemma-4-E2B-it` (`-n=6`): Prefill `582.68 → 563.31 tok/s`, Decode `11.53 → 11.56 tok/s` (neutral)
+
+### 2D Depthwise Convolution SIMD Fast Path (`NHWC` + `NCHW`)
+
+Implemented `execConv2DDepthwise` (`internal/gobackend/ops/convgeneral_depthwise2d.go`, `convgeneral_depthwise2d_simd.go`, `convgeneral_depthwise2d_simd_amd64.go`) supporting `Float32` 2D depthwise convolutions (`channelGroupCount == C`, `batchGroupCount == 1`, unit input dilations, arbitrary strides, non-negative paddings, and kernel dilations) for both `NHWC` and `NCHW`:
+- `NHWC`: interior/border split per output row; specialized `3×3` interior kernel loads 9 kernel vectors once per channel chunk and sweeps `outX`; general `kH×kW` pixel kernel accumulates in `2×vLen` / `vLen` registers with `16/8/4` cascade on amd64.
+- `NCHW`: register-accumulating interior loop (`outX` outer, `(ky,kx)` inner) for `strideW == 1` with `32/16/8/4` cascade on AVX-512 and `16/8/4` on AVX2 (and `8/4` portable `simd` on ARM64 NEON), tap-vectorized fallback for narrow feature maps (`outW = 7`), and bounds-split strided path for `strideW > 1`.
+- Parallelized with the same MAC-based split (`minParallelMACs = 163840`, `minChunkMACs = 49152`) over `B * outH` (`NHWC`) and `B * C * outH` (`NCHW`).
+
+Micro-benchmarks (`BenchmarkCompliance/ConvGeneral/Depthwise2D`, median of 3 runs, `GOEXPERIMENT=simd`, scalar `execConvGeneric` → SIMD `execConv2DDepthwise`):
+
+| Case (`B×...`, `k`) | Ryzen 9 9950X3D (AVX-512) | Intel i9-12900K (AVX2) | Apple M6 (NEON) |
+| :--- | :--- | :--- | :--- |
+| `MobileNetV2_NHWC:1x56x56x144_k3x3` | `1.44 ms → 157.8 µs` (**9.1×**, `51.5 GFlops/s`) | `2.18 ms → 324.3 µs` (**6.7×**, `25.1 GFlops/s`) | `2.48 ms → 225.2 µs` (**11.0×**, `36.1 GFlops/s`) |
+| `MobileNetV2_NCHW:1x144x56x56_k3x3` | `1.50 ms → 213.3 µs` (**7.0×**, `38.1 GFlops/s`) | `2.19 ms → 602.0 µs` (**3.6×**, `13.5 GFlops/s`) | `2.62 ms → 375.6 µs` (**7.0×**, `21.6 GFlops/s`) |
+| `ConvNeXt_NHWC:1x56x56x96_k7x7` | `3.57 ms → 261.3 µs` (**13.7×**, `112.9 GFlops/s`) | `6.01 ms → 604.0 µs` (**10.0×**, `48.9 GFlops/s`) | `7.87 ms → 953.7 µs` (**8.3×**, `30.9 GFlops/s`) |
+| `ConvNeXt_NCHW:1x96x56x56_k7x7` | `3.54 ms → 343.0 µs` (**10.3×**, `86.0 GFlops/s`) | `6.02 ms → 569.3 µs` (**10.6×**, `51.8 GFlops/s`) | `6.11 ms → 738.5 µs` (**8.3×**, `40.0 GFlops/s`) |
+| `PPHGNet_NHWC:1x48x48x256_k5x5` | `3.95 ms → 363.4 µs` (**10.9×**, `81.2 GFlops/s`) | `6.65 ms → 751.2 µs` (**8.9×**, `39.3 GFlops/s`) | `6.79 ms → 1.00 ms` (**6.8×**, `29.4 GFlops/s`) |
+| `PPHGNet_NHWC:1x24x24x512_k5x5` | `2.08 ms → 215.1 µs` (**9.7×**, `68.6 GFlops/s`) | `3.42 ms → 475.1 µs` (**7.2×**, `31.0 GFlops/s`) | `4.70 ms → 687.7 µs` (**6.8×**, `21.4 GFlops/s`) |
+
+End-to-end Hugging Face ONNX 2D depthwise image classification models (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd GOMLX_BACKEND=go`):
+
+- `Xenova/convnext-tiny-224` (`7×7` depthwise, `NCHW`): `18.015s (28.4 img/s)` → **`8.519s (60.1 img/s)`** (**`2.11×`**)
+- `onnx-community/mobilenetv3_small_100.lamb_in1k` (`3×3`/`5×5` depthwise, `NCHW`): `2.457s (208.4 img/s)` → **`1.697s (301.7 img/s)`** (**`1.45×`**)
+- `onnx-community/mobilenet_v2_1.0_224` (`3×3` depthwise, `NCHW`): `9.275s (55.2 img/s)` → **`6.844s (74.8 img/s)`** (**`1.36×`**)
+- `PaddlePaddle/PP-OCRv6_small_det_onnx` (`3×3`/`5×5` depthwise, `NCHW`): `14.704s (34.8 img/s)` → **`12.032s (42.6 img/s)`** (**`1.22×`**)
+- `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` (`3×3`/`5×5` depthwise, `NCHW`): `4.966s (103.1 img/s)` → **`4.328s (118.3 img/s)`** (**`1.15×`**)
+- `bwbrook/tasmania-mewc-hgnetv2-b4` (PPHGNetV2-B4, `5×5` depthwise, `NCHW`, `288×288`): `2m12.531s (3.9 img/s)` → **`2m8.461s (4.0 img/s)`** (**`+3.2%`**, remaining ~95% is standard `NCHW` conv)
+
+
+### Standard & Grouped `NCHW` (`ChannelsFirst`) `ConvGeneral` Fast Path (`im2col` + SIMD/SME GEMM)
+
+Implemented `execConvNCHW` (`internal/gobackend/ops/convgeneral_nchw.go`) supporting `Float32` 1D (`NCW`) and 2D (`NCHW`) standard and grouped convolutions (`batchGroupCount == 1`, `!hasInputDilations`, non-negative padding, arbitrary strides and kernel dilations; declines 2D depthwise so `execConv2DDepthwise` handles it directly):
+- **Zero-copy `1×1` pointwise fast path**: directly invokes `matmul.ExecuteWithEpilogue` (`LayoutNonTransposed`: `[outCPerGroup, inCPerGroup] @ [inCPerGroup, outHW] → [outCPerGroup, outHW]`) per `(batch, group)` with zero scratch allocation or transposition.
+- **General `kH×kW` fast path**: parallel `im2colNCHWFloat32` (contiguous `copy` per row when `strideW == 1`, strided gather otherwise) followed by `matmul.ExecuteWithEpilogue`, automatically leveraging AVX-512, AVX2, ARM64 NEON, and Apple Silicon SME matmul kernels.
+
+Micro-benchmarks (`BenchmarkCompliance/ConvGeneral/Standard2D_NCHW`, median of 3 runs, `GOEXPERIMENT=simd`):
+
+| Case | AMD Ryzen 9 9950X3D (AVX-512, 16p) | Intel i9-12900K (AVX2, 24p) | Apple M6 (NEON/SME, 12p) |
+| :--- | :--- | :--- | :--- |
+| `Pointwise1x1:16x144x56x56_k24x144` | `1.85 ms` (`187.6 GFlops/s`) | `1.85 ms` (`187.6 GFlops/s`) | `2.15 ms` (`161.6 GFlops/s`) |
+| `Conv3x3:16x128x72x72_k128x128` | `37.80 ms` (`647.2 GFlops/s`) | `76.20 ms` (`321.0 GFlops/s`) | `39.60 ms` (`617.8 GFlops/s`; `24.9 ms` / `984 GFlops/s` peak) |
+| `Stem4x4_S4:16x3x224x224_k96x3` | `2.60 ms` (`177.7 GFlops/s`) | `3.80 ms` (`121.6 GFlops/s`) | `1.59 ms` (`290.1 GFlops/s`) |
+
+End-to-end Hugging Face ONNX vision models (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd GOMLX_BACKEND=go`, Baseline → +2D Depthwise → +`NCHW` Standard Conv):
+
+| Model | Baseline | +2D Depthwise | +`NCHW` Standard Conv | Total Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `2m12.5s` (`3.9 img/s`) | `2m8.5s` (`4.0 img/s`) | **`9.53s` (`53.7 img/s`)** | **13.9×** |
+| `onnx-community/mobilenet_v2_1.0_224` (`224×224`) | `9.28s` (`55.2 img/s`) | `6.84s` (`74.8 img/s`) | **`1.85s` (`276.8 img/s`)** | **5.01×** |
+| `Xenova/convnext-tiny-224` (`224×224`) | `18.02s` (`28.4 img/s`) | `8.52s` (`60.1 img/s`) | **`3.79s` (`135.2 img/s`)** | **4.76×** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` (`224×224`) | `14.70s` (`34.8 img/s`) | `12.03s` (`42.6 img/s`) | **`3.39s` (`151.2 img/s`)** | **4.34×** |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `4.97s` (`103.1 img/s`) | `4.33s` (`118.3 img/s`) | **`1.26s` (`407.2 img/s`)** | **3.95×** |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `2.46s` (`208.4 img/s`) | `1.70s` (`301.7 img/s`) | **`0.75s` (`682.1 img/s`)** | **3.27×** |

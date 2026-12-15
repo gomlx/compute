@@ -15,15 +15,16 @@ import (
 // BenchmarkConvGeneral runs standard 1D and 2D convolution benchmarks (forward, VJP wrt input, and VJP wrt kernel).
 func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 	type convGeneralCase struct {
-		name            string
-		model           string // model if set groups subsequent cases under a sub-benchmark.
-		inputShape      shapes.Shape
-		kernelShape     shapes.Shape
-		axes            compute.ConvolveAxesConfig
-		strides         []int
-		paddings        [][2]int
-		inputDilations  []int
-		kernelDilations []int
+		name              string
+		model             string // model if set groups subsequent cases under a sub-benchmark.
+		inputShape        shapes.Shape
+		kernelShape       shapes.Shape
+		axes              compute.ConvolveAxesConfig
+		strides           []int
+		paddings          [][2]int
+		inputDilations    []int
+		kernelDilations   []int
+		channelGroupCount int // defaults to 1 if <= 0
 	}
 
 	axes1DFwd := compute.ConvolveAxesConfig{
@@ -47,6 +48,17 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 		OutputBatch:          0,
 		OutputSpatial:        []int{1, 2},
 		OutputChannels:       3,
+	}
+	axes2DFwdNCHW := compute.ConvolveAxesConfig{
+		InputBatch:           0,
+		InputChannels:        1,
+		InputSpatial:         []int{2, 3},
+		KernelOutputChannels: 0,
+		KernelInputChannels:  1,
+		KernelSpatial:        []int{2, 3},
+		OutputBatch:          0,
+		OutputChannels:       1,
+		OutputSpatial:        []int{2, 3},
 	}
 	axes2DVJPInput := compute.ConvolveAxesConfig{
 		InputBatch:           0,
@@ -275,6 +287,186 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 			strides:     []int{1, 1},
 			paddings:    [][2]int{{1, 1}, {1, 1}},
 		},
+
+		{
+			model: "Depthwise1D",
+		},
+		{
+			name:              "Small:1x32x64_k4",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 32, 64),
+			kernelShape:       shapes.Make(dtypes.Float32, 4, 1, 64),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{3, 0}},
+			channelGroupCount: 64,
+		},
+		{
+			name:              "Small:1x24x96_k7",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 24, 96),
+			kernelShape:       shapes.Make(dtypes.Float32, 7, 1, 96),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{3, 3}},
+			channelGroupCount: 96,
+		},
+		{
+			name:              "Med:1x192x48_k7",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 192, 48),
+			kernelShape:       shapes.Make(dtypes.Float32, 7, 1, 48),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{3, 3}},
+			channelGroupCount: 48,
+		},
+		{
+			name:              "MedLargeK:1x192x48_k15",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 192, 48),
+			kernelShape:       shapes.Make(dtypes.Float32, 15, 1, 48),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{7, 7}},
+			channelGroupCount: 48,
+		},
+		{
+			name:              "Med:1x312x96_k7",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 312, 96),
+			kernelShape:       shapes.Make(dtypes.Float32, 7, 1, 96),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{3, 3}},
+			channelGroupCount: 96,
+		},
+		{
+			name:              "Med:1x16x2048_k4",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 16, 2048),
+			kernelShape:       shapes.Make(dtypes.Float32, 4, 1, 2048),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{3, 0}},
+			channelGroupCount: 2048,
+		},
+		{
+			name:              "Batched:16x192x48_k7",
+			inputShape:        shapes.Make(dtypes.Float32, 16, 192, 48),
+			kernelShape:       shapes.Make(dtypes.Float32, 7, 1, 48),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{3, 3}},
+			channelGroupCount: 48,
+		},
+		{
+			name:              "LLMDecodeB1:1x1x6144_k4",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 4, 6144),
+			kernelShape:       shapes.Make(dtypes.Float32, 4, 1, 6144),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{0, 0}},
+			channelGroupCount: 6144,
+		},
+		{
+			name:              "LLMDecodeB8:8x1x6144_k4",
+			inputShape:        shapes.Make(dtypes.Float32, 8, 4, 6144),
+			kernelShape:       shapes.Make(dtypes.Float32, 4, 1, 6144),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{0, 0}},
+			channelGroupCount: 6144,
+		},
+		{
+			name:              "LLMPrefill:1x360x6144_k4",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 360, 6144),
+			kernelShape:       shapes.Make(dtypes.Float32, 4, 1, 6144),
+			axes:              axes1DFwd,
+			strides:           []int{1},
+			paddings:          [][2]int{{3, 0}},
+			channelGroupCount: 6144,
+		},
+
+		{
+			model: "Depthwise2D",
+		},
+		{
+			name:              "MobileNetV2_NHWC:1x56x56x144_k3x3",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 56, 56, 144),
+			kernelShape:       shapes.Make(dtypes.Float32, 3, 3, 1, 144),
+			axes:              axes2DFwd,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{1, 1}, {1, 1}},
+			channelGroupCount: 144,
+		},
+		{
+			name:              "MobileNetV2_NCHW:1x144x56x56_k3x3",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 144, 56, 56),
+			kernelShape:       shapes.Make(dtypes.Float32, 144, 1, 3, 3),
+			axes:              axes2DFwdNCHW,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{1, 1}, {1, 1}},
+			channelGroupCount: 144,
+		},
+		{
+			name:              "ConvNeXt_NHWC:1x56x56x96_k7x7",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 56, 56, 96),
+			kernelShape:       shapes.Make(dtypes.Float32, 7, 7, 1, 96),
+			axes:              axes2DFwd,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{3, 3}, {3, 3}},
+			channelGroupCount: 96,
+		},
+		{
+			name:              "ConvNeXt_NCHW:1x96x56x56_k7x7",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 96, 56, 56),
+			kernelShape:       shapes.Make(dtypes.Float32, 96, 1, 7, 7),
+			axes:              axes2DFwdNCHW,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{3, 3}, {3, 3}},
+			channelGroupCount: 96,
+		},
+		{
+			name:              "PPHGNet_NHWC:1x48x48x256_k5x5",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 48, 48, 256),
+			kernelShape:       shapes.Make(dtypes.Float32, 5, 5, 1, 256),
+			axes:              axes2DFwd,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{2, 2}, {2, 2}},
+			channelGroupCount: 256,
+		},
+		{
+			name:              "PPHGNet_NHWC:1x24x24x512_k5x5",
+			inputShape:        shapes.Make(dtypes.Float32, 1, 24, 24, 512),
+			kernelShape:       shapes.Make(dtypes.Float32, 5, 5, 1, 512),
+			axes:              axes2DFwd,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{2, 2}, {2, 2}},
+			channelGroupCount: 512,
+		},
+
+		{
+			model: "Standard2D_NCHW",
+		},
+		{
+			name:        "Pointwise1x1:16x144x56x56_k24x144",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 144, 56, 56),
+			kernelShape: shapes.Make(dtypes.Float32, 24, 144, 1, 1),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{1, 1},
+			paddings:    [][2]int{{0, 0}, {0, 0}},
+		},
+		{
+			name:        "Conv3x3:16x128x72x72_k128x128",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 128, 72, 72),
+			kernelShape: shapes.Make(dtypes.Float32, 128, 128, 3, 3),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{1, 1},
+			paddings:    [][2]int{{1, 1}, {1, 1}},
+		},
+		{
+			name:        "Stem4x4_S4:16x3x224x224_k96x3",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 3, 224, 224),
+			kernelShape: shapes.Make(dtypes.Float32, 96, 3, 4, 4),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{4, 4},
+			paddings:    [][2]int{{0, 0}, {0, 0}},
+		},
 	}
 
 	var benchIdx int
@@ -299,6 +491,8 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 				inData := randomFloat32(tc.inputShape.Size())
 				kerData := randomFloat32(tc.kernelShape.Size())
 
+				channelGroupCount := max(tc.channelGroupCount, 1)
+
 				b.Run(tc.name, func(b *testing.B) {
 					be, err := newBenchExec(
 						backend,
@@ -309,7 +503,7 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 								params[0], params[1], tc.axes,
 								tc.strides, tc.paddings,
 								tc.inputDilations, tc.kernelDilations,
-								1, 1,
+								channelGroupCount, 1,
 							)
 						},
 					)
@@ -324,7 +518,7 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 						tc.inputShape, tc.kernelShape, tc.axes,
 						tc.strides, tc.paddings,
 						tc.inputDilations, tc.kernelDilations,
-						1, 1,
+						channelGroupCount, 1,
 					)
 					var flops float64
 					if err == nil {
