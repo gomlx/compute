@@ -325,6 +325,13 @@ func avx2LargeWithEpilogueBFloat16( //alt:bf16
 	// For multi-worker execution on uncached dynamic RHS inputs when workers split across M/N within a batch,
 	// allocate shared RHS panel buffers with per-panel atomic state (0=unpacked, 1=packing, 2=ready)
 	// so RHS panels are packed at most once across all workers instead of redundantly per worker.
+	rhsSharedAcrossWorkers := false
+	for _, wi := range workItems {
+		if wi.LHSRowStart > 0 || wi.LHSRowEnd < lhsCrossSize {
+			rhsSharedAcrossWorkers = true
+			break
+		}
+	}
 	var (
 		sharedRHSBufRef *gobackend.Buffer
 		//alt:f32 sharedRHSPanels   [][]float32
@@ -334,7 +341,7 @@ func avx2LargeWithEpilogueBFloat16( //alt:bf16
 		sharedRHSReadyBuf [2048]atomic.Uint32
 		sharedRHSReady    []atomic.Uint32
 	)
-	if batchSize < maxWorkers && len(cachedRHSPanels) == 0 && batchSize*rhsPanelsPerBatch <= len(sharedRHSReadyBuf) {
+	if rhsSharedAcrossWorkers && batchSize < maxWorkers && len(cachedRHSPanels) == 0 && batchSize*rhsPanelsPerBatch <= len(sharedRHSReadyBuf) {
 		rhsPanelBufSize := params.PanelContractingSize * params.RHSPanelCrossSize
 		totalPanels := batchSize * rhsPanelsPerBatch
 		//alt:f32 var flat []float32
@@ -809,12 +816,22 @@ func avx2LargeMultiBFloat16( //alt:bf16
 	}
 	lhsAllocPanels := maxMPanelsPerSubChunk * numKPanels
 
+	needSharedRHS := maxItemRows > maxMPanelsPerSubChunk*params.LHSPanelCrossSize
+	if !needSharedRHS {
+		for _, wi := range workItems {
+			if wi.LHSRowStart > 0 || wi.LHSRowEnd < lhsCrossSize {
+				needSharedRHS = true
+				break
+			}
+		}
+	}
+
 	//alt:f32 sharedRHSPanels := make([][][]float32, numTargets)
 	sharedRHSPanels := make([][][]bfloat16.BFloat16, numTargets) //alt:bf16
 	//alt:f16  sharedRHSPanels := make([][][]float16.Float16, numTargets)
 	//alt:f64  sharedRHSPanels := make([][][]float64, numTargets)
 	sharedRHSReady := make([][]atomic.Uint32, numTargets)
-	if maxWorkers > 1 && batchSize < maxWorkers && needPackedRHS {
+	if needSharedRHS && maxWorkers > 1 && batchSize < maxWorkers && needPackedRHS {
 		needPackedRHS = false
 		rhsPanelBufSize := params.PanelContractingSize * params.RHSPanelCrossSize
 		for tIdx := range numTargets {

@@ -445,3 +445,63 @@ Parity check (`-test_backend=onnx:cpu`): `16/16` ArgMax matches, `max |logit dif
 | `onnx-community/mobilenet_v2_1.0_224` | `1.85s` (`276.8 img/s`) | **`1.45s` (`353.0 img/s`)** | **1.28×** | **6.39×** (`55.2 → 353.0 img/s`) |
 | `Xenova/convnext-tiny-224` | `3.79s` (`135.2 img/s`) | **`3.20s` (`159.9 img/s`)** | **1.18×** | **5.63×** (`28.4 → 159.9 img/s`) |
 | `PaddlePaddle/PP-OCRv6_small_det_onnx` | `3.39s` (`151.2 img/s`) | **`2.96s` (`172.8 img/s`)** | **1.14×** | **4.96×** (`34.8 → 172.8 img/s`) |
+
+
+### Multi-Model ONNX Vision (`NCHW`) Optimization: Winograd `F(2×2, 3×3)`, L2-Tiled `im2col`, `NCHW` `ConvTranspose`, `ReduceWindow` SIMD, 2D `Pad`, Native `Clamp`, and Standalone `GELU` Fusion
+
+#### Problem & Profiling Diagnosis
+
+Following the MobileNetV3-Small pass, profiling four additional ONNX vision architectures (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D AVX-512, 16p) vs `onnx:cpu` (`ONNX Runtime v1.32.0`) revealed distinct bottlenecks across architectures:
+- **`bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`)** (`9.139s` / `56.0 img/s` vs `onnx:cpu` `4.911s` / `104.2 img/s`):
+  1. Scalar N-D `ReduceWindow(Max, 2×2, s=1)` on `[16, 32, 145, 145]` took `27.57ms/batch` (9.4% of the model); single-threaded `DynamicPad` took `4.58ms/batch`.
+  2. Eleven `3×3 s=1` convolutions (`[16, 48, 72, 72]` and `[16, 96, 36, 36]`) burned `95.4ms/batch` through `im2col` + `PackRHS` (`~38%` of CPU in packing/copying).
+  3. Strided/non-`1×1` `K > 64` convs (`3×3 s=2 K=576`, `2×2 s=1 K=128`) ran `2*B = 32` sequential barriers with multi-MiB DRAM `colBuf` + `PackRHS`.
+  4. Multi-RHS `1×1` pointwise convs (`[16, 336, 72, 72] → [16, 64, 72, 72]`, `80.6ms` total across 40 `1×1` ops) allocated cold DRAM `sharedRHSPanels` even when workers owned disjoint targets/columns.
+- **`onnx-community/mobilenetv4_conv_small.e2400_r224_in1k`** (`638ms` / `802.4 img/s` vs `onnx:cpu` `412ms` / `1,241.5 img/s`):
+  - Two `3×3 s=2` convolutions with `K = 288 > 64` (`[16, 32, 112, 112] → [16, 32, 56, 56]` at `4.37ms` and `[16, 32, 56, 56] → [16, 96, 28, 28]` at `1.97ms`) accounted for `35.2%` of total inference time due to sequential batch barriers and full-image `im2col` + `PackRHS`.
+- **`PaddlePaddle/PP-OCRv6_small_det_onnx`** (`2.974s` / `172.1 img/s` vs `onnx:cpu` `5.055s` / `101.3 img/s`):
+  - `ReduceWindow(Max, 2×2, s=1, asym pad)` took `11.93ms/batch`; two `ConvTranspose` (`inputDilations=[2, 2]`) ops fell back to scalar `ExecConvGeneral` (`5.96ms/batch`); 13 standalone decomposed `GELU` patterns ran as 5 separate ops (`~6ms/batch`); `3×3` convs spent `14.1%` CPU in `PackRHS`.
+- **`onnx-community/mobilenet_v2_1.0_224`** (`1.453s` / `352.3 img/s` vs `onnx:cpu` `1.781s` / `287.5 img/s`):
+  - 35 `Clip(0, 6)` (`ReLU6`) ops emitted separate `Max` + `Min` nodes (`9.4ms/batch`, 22.1% of the model), and `gobackend`'s `Clamp` itself decomposed into two ops (`f.Max` + `f.Min`).
+
+#### Changes
+
+1. **ChannelsFirst (`NCW`/`NCHW`) `Float32` `ReduceWindow` SIMD & parallel 2D zero-fill `Pad`/`DynamicPad`** (`ops/reducewindow.go`, `ops/reducewindow_nchw.go`, `ops/reducewindow_nchw_simd_amd64.go`, `ops/reducewindow_nchw_simd.go`, `ops/pad.go`):
+   - Added parallel `NCW`/`NCHW` `Float32` pooling (`Max`, `Min`, `Sum`) with NaN-preserving (`a.IfElse(a.IsNaN(), ...)`) AVX-512 (`16`-wide) and AVX2 (`8`-wide) kernels for `strideW == 1` and `strideW == 2` (`VPERMI2PS` / `VSHUFPS+VPERMPS`) plus portable `simd` (`strideW == 1`, ARM64 NEON). Cut HGNetV2-B4 `ReduceWindow` from `27.57ms → 1.48ms` (**18.6×**).
+   - Added parallel zero-fill 2D spatial `Pad`/`DynamicPad` fast path skipping clears on overwritten interior bytes (`DynamicPad` `4.58ms → 2.28ms`, **2.0×**).
+2. **Native single-pass SIMD `OpTypeClamp`, ONNX `Clip` → `Clamp`, and standalone decomposed `GELU` fusion** (`capabilities.go`, `ops/clamp.go`, `ops/clamp_simd.go`; `onnx-gomlx/internal/onnxgomlx/ops/clip.go`, `fusion/activation.go`):
+   - Enabled `compute.OpTypeClamp: true` in `gobackend` with a native single-pass executor supporting in-place buffer reuse and portable 4×-unrolled SIMD (`Float32`, `Float64`) for scalar/elementwise bounds.
+   - Updated ONNX `Clip` (both opset < 11 attributes and opset >= 11 tensor bounds) to emit `graph.Clamp` when both bounds are present.
+   - Extended `onnx-gomlx` `detectActivationFusionCandidates` (`Score = 10.0`, below `DenseActivation`'s `50.0`) to fuse standalone decomposed exact `GELU` anchored on `Erf` across all 3 multiplication orders while permitting external consumers (e.g. residual skip connections) on `x`.
+3. **Winograd `F(2×2, 3×3)` for `NCHW` `Float32` `3×3` `stride=1` `dil=1` `groups=1` convolutions** (`ops/convgeneral_nchw_winograd.go`, `ops/convgeneral_nchw_winograd_simd_amd64.go`, `ops/convgeneral_nchw.go`):
+   - Gated for `inC >= 16 && outC >= 16 && outH >= 6 && outW >= 6` (`2.25×` fewer GEMM FLOPs and zero `im2col`).
+   - Transforms filters `U = G g G^T` once, chunks images (or tile-rows for very large single images) to keep `V + M <= 16 MiB` L3-resident, vectorizes input `B^T d B` and output `A^T M A` transforms 16-wide (AVX-512) / 8-wide (AVX2) including stack-padded border tile-rows, and runs the 16 GEMMs via `SingleThreaded` per-point parallelization when `16 % effPar == 0` (or `batchSize = 16` batched GEMM otherwise).
+   - Cut `Conv3x3:16x128x72x72_k128x128` from `38.60ms → 17.30ms` (`1,410 GFlops/s` effective, **2.23×**) and HGNetV2-B4's 11 `3×3 s=1` layers from `95.4ms → 40.4ms`.
+4. **Unified L2-tiled `(bg, tileY)` parallel `im2col` + `SingleThreaded` GEMM, `NCHW` `ConvTranspose`, and `LargeMulti` `sharedRHSPanels` / L2 `1×1` dispatch** (`ops/convgeneral_nchw.go`, `ops/convgeneral_nchw_transpose.go`, `dot/matmul/{avx512,avx2}/large.go`):
+   - Generalized `execConvNCHW` L2-tiled parallel `im2col` + `SingleThreaded` GEMM across `(bg, yTile)` strips whenever kernel size `outCPerGroup * K <= 512 KiB` (`131072` floats), eliminating `2*B` barriers and keeping `im2col → PackRHS → FMA` inside private L2.
+   - **Threshold tuning note**: lowering the tiny-`K` `Small`-GEMM tile cap from `K <= 64` to `K <= 32` regressed `Stem4x4_S4:16x3x224x224_k96x3` (`K=48`) from `1.40ms → 1.70ms`; setting the cap to `K <= 48` restored `1.30ms` (`353.8 GFlops/s`) while allowing `K >= 64` (e.g. HGNetV2 `2×2` `K=64/128`, MobileNetV4 `3×3 s=2` `K=288`, HGNetV2 `3×3 s=2` `K=576`) to use 512 KiB L2 tiles (`4.37ms → 0.85ms`, `17.1ms → 3.0ms`).
+   - Added `execConvNCHWInputDilated` (`convgeneral_nchw_transpose.go`) for `hasInputDilations` (`ConvTranspose` with unit strides/kernel dilations) via dense GEMM on non-zero input pixels + `col2im` scatter-add, avoiding `(inDilH * inDilW)×` zero multiplications and replacing scalar `ExecConvGeneral`.
+   - Fixed `avx512` and `avx2` `Large`/`LargeMulti` to skip allocating `sharedRHSPanels` when no work item splits `M` and each work item fits in one `M` sub-chunk, and routed well-balanced (`totalBG % effPar == 0 || totalBG >= 2*effPar`) `1×1` pointwise convs with L2-resident kernels (`<= 1 MiB`) to batch-parallel `SingleThreaded` GEMM (`Pointwise1x1:16x144x56x56_k24x144`: `814.5 µs → 494.4 µs`, `701.5 GFlops/s`; HGNetV2-B4 `5.94s → 5.28s`; MobileNetV2 `1.30s → 1.14s`).
+
+#### Micro-Benchmarks (`AMD Ryzen 9 9950X3D`, `GOEXPERIMENT=simd`, median of 3 runs)
+
+| Benchmark (`BenchmarkCompliance/ConvGeneral/Standard2D_NCHW/...`) | Before (Phase 1) | After (Phase 2) | Phase 2 Speedup |
+| :--- | :--- | :--- | :--- |
+| `Pointwise1x1:16x144x56x56_k24x144` | `814.5 µs` (`425.8 GFlops/s`) | **`494.4 µs` (`701.5 GFlops/s`)** | **1.65×** |
+| `Conv3x3:16x128x72x72_k128x128` | `38.60 ms` (`633.4 GFlops/s`) | **`17.30 ms` (`1,410 GFlops/s`)** | **2.23×** |
+| `Stem4x4_S4:16x3x224x224_k96x3` | `1.40 ms` (`329.6 GFlops/s`) | **`1.30 ms` (`353.8 GFlops/s`)** | **1.08×** |
+| `Pointwise1x1_Small:16x96x7x7_k576x96` | `136.6 µs` (`634.8 GFlops/s`) | **`157.0 µs` (`552.4 GFlops/s`)** | ~neutral |
+| `Stem3x3_S2:16x3x224x224_k16x3` | `913.9 µs` (`189.7 GFlops/s`) | **`947.8 µs` (`183.0 GFlops/s`)** | ~neutral |
+
+#### End-to-End ONNX Vision Models (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd`)
+
+| Model | `go` Before Phase 2 | `go` After Phase 2 | Phase 2 Speedup | `onnx:cpu` (ORT v1.32.0) | `go` vs `onnx:cpu` | Cumulative vs Original Baseline |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `2.974s` (`172.1 img/s`) | **`1.413s` (`362.3 img/s`)** | **2.10×** | `4.903s` (`104.4 img/s`) | **`3.47×` faster** | **10.4×** (`34.8 → 362.3 img/s`) |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `9.139s` (`56.0 img/s`) | **`5.277s` (`97.0 img/s`)** | **1.73×** | `4.756s` (`107.6 img/s`) | **`0.90×`** | **24.9×** (`3.9 → 97.0 img/s`) |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `638ms` (`802.4 img/s`) | **`454ms` (`1,128.2 img/s`)** | **1.41×** | `408ms` (`1,255.9 img/s`) | **`0.90×`** | **10.9×** (`103.1 → 1,128.2 img/s`) |
+| `onnx-community/mobilenet_v2_1.0_224` | `1.453s` (`352.3 img/s`) | **`1.137s` (`450.3 img/s`)** | **1.28×** | `1.748s` (`292.9 img/s`) | **`1.54×` faster** | **8.16×** (`55.2 → 450.3 img/s`) |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `278ms` (`1,843.6 img/s`) | **`296ms` (`1,730.4 img/s`)** | ~neutral | `491ms` (`1,043.2 img/s`) | **`1.66×` faster** | **8.30×** (`208.4 → 1,730.4 img/s`) |
+| `Xenova/convnext-tiny-224` | `3.20s` (`159.9 img/s`) | **`3.127s` (`163.7 img/s`)** | **+2.4%** | — | — | **5.76×** (`28.4 → 163.7 img/s`) |
+
+Parity checks (`-test_backend=onnx:cpu`, batch=16): `16/16` ArgMax matches on all 5 checked models (`max |logit diff|`: MobileNetV2 `1.53e-5`, MobileNetV4-Small `3.43e-5`, PP-OCRv6 `1.01e-3`, HGNetV2-B4 `4.50e-6`, MobileNetV3-Small `1.53e-5`).

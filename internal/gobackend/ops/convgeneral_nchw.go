@@ -36,7 +36,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 		return nil, gobackend.ErrFallback
 	}
 	params, ok := node.Data.(*convNode)
-	if !ok || params.batchGroupCount != 1 || params.hasInputDilations {
+	if !ok || params.batchGroupCount != 1 {
 		return nil, gobackend.ErrFallback
 	}
 	rank := input.RawShape.Rank()
@@ -84,9 +84,10 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 	}
 
 	var inH, inW, outH, outW, kH, kW int
-	var strideH, strideW, padTop, padBottom, padLeft, padRight, dilH, dilW int
+	var strideH, strideW, padTop, padBottom, padLeft, padRight, dilH, dilW, inDilH, inDilW int
 	strideH, strideW = 1, 1
 	dilH, dilW = 1, 1
+	inDilH, inDilW = 1, 1
 	if spatialRank == 1 {
 		inH, inW = 1, input.RawShape.Dimensions[2]
 		outH, outW = 1, node.Shape.Dimensions[2]
@@ -100,6 +101,9 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 		}
 		if len(params.kernelDilations) == 1 && params.kernelDilations[0] > 0 {
 			dilW = params.kernelDilations[0]
+		}
+		if len(params.inputDilations) == 1 && params.inputDilations[0] > 0 {
+			inDilW = params.inputDilations[0]
 		}
 	} else {
 		inH, inW = input.RawShape.Dimensions[2], input.RawShape.Dimensions[3]
@@ -127,8 +131,19 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 				dilW = params.kernelDilations[1]
 			}
 		}
+		if len(params.inputDilations) == 2 {
+			if params.inputDilations[0] > 0 {
+				inDilH = params.inputDilations[0]
+			}
+			if params.inputDilations[1] > 0 {
+				inDilW = params.inputDilations[1]
+			}
+		}
 	}
 	if padTop < 0 || padBottom < 0 || padLeft < 0 || padRight < 0 || kH <= 0 || kW <= 0 {
+		return nil, gobackend.ErrFallback
+	}
+	if params.hasInputDilations && (strideH != 1 || strideW != 1 || dilH != 1 || dilW != 1) {
 		return nil, gobackend.ErrFallback
 	}
 
@@ -144,6 +159,18 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 	inFlat := input.Flat.([]float32)
 	kerFlat := kernel.Flat.([]float32)
 	outFlat := output.Flat.([]float32)
+
+	if params.hasInputDilations {
+		if err := execConvNCHWInputDilated(
+			backend, inFlat, kerFlat, outFlat,
+			B, inC, inH, inW, outC, outH, outW, kH, kW,
+			padTop, padLeft, inDilH, inDilW, groups,
+		); err != nil {
+			backend.PutBuffer(output)
+			return nil, err
+		}
+		return output, nil
+	}
 
 	inHW := inH * inW
 	outHW := outH * outW
@@ -176,14 +203,25 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 			return output, nil
 		}
 
-		// Small per-(batch, group) 1x1 pointwise convs (e.g. MobileNet 7x7, 14x14, 28x28, 56x56):
-		// parallelize directly across B*groups with SingleThreaded matmul so each worker runs the
-		// zero-packing Small SIMD/asm kernel on its own image without Multi-RHS packing/buffer overhead.
+		// Batch/group-parallel 1x1 pointwise convs with SingleThreaded matmul:
+		//   1. Small per-(batch, group) convs (perItemFlops < SmallMatMulSizeThreshold): each worker runs
+		//      the zero-packing Small SIMD/asm kernel directly on its own image.
+		//   2. Well-balanced full-batch convs (totalBG divisible by effPar or >= 2*effPar) whose kernel
+		//      fits in L2 (<= 1 MiB): each worker owns whole image(s) with a single L2-resident packedRHS
+		//      buffer and zero sharedRHSPanels / atomic overhead.
 		totalBG := B * groups
 		perItemFlops := outCPerGroup * outHW * K
-		if totalBG > 1 && perItemFlops < matmul.SmallMatMulSizeThreshold &&
-			backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
-			itemsPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+max(1, perItemFlops)-1)/max(1, perItemFlops))
+		effPar1x1 := 1
+		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			effPar1x1 = backend.Scheduler.EffectiveParallelism()
+		}
+		balancedBatch := totalBG >= effPar1x1 && (totalBG%effPar1x1 == 0 || totalBG >= 2*effPar1x1)
+		if totalBG > 1 && effPar1x1 > 1 &&
+			(perItemFlops < matmul.SmallMatMulSizeThreshold || (balancedBatch && outCPerGroup*K <= 262144)) {
+			itemsPerWorker := 1
+			if perItemFlops < matmul.SmallMatMulSizeThreshold {
+				itemsPerWorker = max(1, (matmul.MinMatMulFlopsPerWorker+max(1, perItemFlops)-1)/max(1, perItemFlops))
+			}
 			if totalBG > itemsPerWorker {
 				var errMu sync.Mutex
 				var firstErr error
@@ -277,38 +315,54 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 		return output, nil
 	}
 
-	// Small-K batched general NCHW conv (e.g. 3x3 stride-2 stem with K=27, or 4x4 stride-4 stem with K=48):
-	// parallelize across (batch, group) in a single scheduler wave and tile output rows into L2-resident
-	// im2col + unpacked small GEMM strips, avoiding 2*B sequential barriers and full-image RHS re-packing.
+	if canUseWinograd3x3NCHW(spatialRank, kH, kW, strideH, strideW, dilH, dilW, groups, inC, outC, outH, outW) {
+		if err := execConvNCHWWinograd3x3(
+			backend, inFlat, kerFlat, outFlat,
+			B, inC, inH, inW, outC, outH, outW, padTop, padLeft,
+		); err != nil {
+			backend.PutBuffer(output)
+			return nil, err
+		}
+		return output, nil
+	}
+
+	// L2-tiled parallel im2col + SingleThreaded GEMM across (batch, group, yTile):
+	// When the kernel fits comfortably in L2 (<= 512 KiB), tiling output rows so colTile
+	// fits in private L2 cache and parallelizing all (bg, yTile) strips in a single scheduler
+	// wave eliminates 2*B sequential barriers and keeps im2col -> PackRHS -> FMA inside L2.
 	totalBG := B * groups
-	if totalBG >= 2 && K <= 64 && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
-		// Choose tileH so colTile fits comfortably in L2 (~256 KiB = 65536 float32s) and tile GEMM
-		// stays below SmallMatMulSizeThreshold (avoiding RHS/LHS packing overhead for tiny K).
-		const targetColTileElems = 65536
-		maxTileHByCol := max(1, targetColTileElems/max(1, K*outW))
-		maxTileHByFlops := max(1, (matmul.SmallMatMulSizeThreshold-1)/max(1, outCPerGroup*outW*K))
-		tileH := min(outH, min(maxTileHByCol, maxTileHByFlops))
-		useDirectOut := tileH == outH
-
-		serialNodeData := &dot.NodeData{SingleThreaded: true}
-		var errMu sync.Mutex
-		var firstErr error
-		backend.Scheduler.ParallelizeChunks(totalBG, 1, func(bgStart, bgEnd int) {
-			colTileBuf, colTileFlat, bufErr := GetScratchFloat32(backend, K*tileH*outW)
-			if bufErr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = bufErr
-				}
-				errMu.Unlock()
-				return
-			}
-			defer backend.PutBuffer(colTileBuf)
-
-			var outTileBuf *gobackend.Buffer
-			var outTileFlat []float32
-			if !useDirectOut {
-				outTileBuf, outTileFlat, bufErr = GetScratchFloat32(backend, outCPerGroup*tileH*outW)
+	effPar := 1
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+		effPar = backend.Scheduler.EffectiveParallelism()
+	}
+	if effPar > 1 && outCPerGroup*K <= 131072 {
+		var tileH int
+		if K <= 48 {
+			// Tiny-K stems (e.g. 3x3 RGB K=27, 4x4 RGB K=48): keep tiles small enough for the zero-packing Small GEMM.
+			const targetSmallColTileElems = 65536
+			maxTileHByCol := max(1, targetSmallColTileElems/max(1, K*outW))
+			maxTileHByFlops := max(1, (matmul.SmallMatMulSizeThreshold-1)/max(1, outCPerGroup*outW*K))
+			tileH = min(outH, min(maxTileHByCol, maxTileHByFlops))
+		} else {
+			// General L2-resident colTile (~512 KiB = 131072 float32s) for SingleThreaded GEMM.
+			const targetColTileElems = 131072
+			tileH = min(outH, max(1, targetColTileElems/max(1, K*outW)))
+		}
+		numYTiles := (outH + tileH - 1) / tileH
+		// If totalBG < effPar and we have enough spatial rows, split tileH further so all cores stay busy.
+		if totalBG*numYTiles < effPar && outH > 1 {
+			neededYTiles := min(outH, (effPar+totalBG-1)/totalBG)
+			tileH = max(1, (outH+neededYTiles-1)/neededYTiles)
+			numYTiles = (outH + tileH - 1) / tileH
+		}
+		totalTasks := totalBG * numYTiles
+		if totalTasks >= 2 {
+			useDirectOut := numYTiles == 1
+			serialNodeData := &dot.NodeData{SingleThreaded: true}
+			var errMu sync.Mutex
+			var firstErr error
+			backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(taskStart, taskEnd int) {
+				colTileBuf, colTileFlat, bufErr := GetScratchFloat32(backend, K*tileH*outW)
 				if bufErr != nil {
 					errMu.Lock()
 					if firstErr == nil {
@@ -317,43 +371,59 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 					errMu.Unlock()
 					return
 				}
-				defer backend.PutBuffer(outTileBuf)
-			}
+				defer backend.PutBuffer(colTileBuf)
 
-			for bg := bgStart; bg < bgEnd; bg++ {
-				b := bg / groups
-				g := bg % groups
-				inBase := b*inBatchStride + g*inGroupStride
-				outBase := b*outBatchStride + g*outGroupStride
-				inSlice := inFlat[inBase : inBase+inGroupStride]
-				kerSlice := kerFlat[g*kerGroupStride : (g+1)*kerGroupStride]
-				outSlice := outFlat[outBase : outBase+outGroupStride]
-
-				if useDirectOut {
-					im2colNCHWFloat32Rows(
-						backend, inSlice, colTileFlat,
-						inCPerGroup, inH, inW, outH, outW, kH, kW,
-						strideH, strideW, padTop, padLeft, dilH, dilW,
-						0, outH, false,
-					)
-					if callErr := matmul.ExecuteWithEpilogue(
-						backend, dot.LayoutNonTransposed,
-						kerSlice, colTileFlat,
-						1, outCPerGroup, outHW, K,
-						outSlice, matmul.Epilogue[float32]{},
-						serialNodeData,
-					); callErr != nil {
+				var outTileBuf *gobackend.Buffer
+				var outTileFlat []float32
+				if !useDirectOut {
+					outTileBuf, outTileFlat, bufErr = GetScratchFloat32(backend, outCPerGroup*tileH*outW)
+					if bufErr != nil {
 						errMu.Lock()
 						if firstErr == nil {
-							firstErr = callErr
+							firstErr = bufErr
 						}
 						errMu.Unlock()
 						return
 					}
-					continue
+					defer backend.PutBuffer(outTileBuf)
 				}
 
-				for y0 := 0; y0 < outH; y0 += tileH {
+				for task := taskStart; task < taskEnd; task++ {
+					bg := task / numYTiles
+					yTileIdx := task % numYTiles
+					b := bg / groups
+					g := bg % groups
+					inBase := b*inBatchStride + g*inGroupStride
+					outBase := b*outBatchStride + g*outGroupStride
+					inSlice := inFlat[inBase : inBase+inGroupStride]
+					kerSlice := kerFlat[g*kerGroupStride : (g+1)*kerGroupStride]
+					outSlice := outFlat[outBase : outBase+outGroupStride]
+
+					if useDirectOut {
+						im2colNCHWFloat32Rows(
+							backend, inSlice, colTileFlat,
+							inCPerGroup, inH, inW, outH, outW, kH, kW,
+							strideH, strideW, padTop, padLeft, dilH, dilW,
+							0, outH, false,
+						)
+						if callErr := matmul.ExecuteWithEpilogue(
+							backend, dot.LayoutNonTransposed,
+							kerSlice, colTileFlat,
+							1, outCPerGroup, outHW, K,
+							outSlice, matmul.Epilogue[float32]{},
+							serialNodeData,
+						); callErr != nil {
+							errMu.Lock()
+							if firstErr == nil {
+								firstErr = callErr
+							}
+							errMu.Unlock()
+							return
+						}
+						continue
+					}
+
+					y0 := yTileIdx * tileH
 					y1 := min(outH, y0+tileH)
 					curTileHW := (y1 - y0) * outW
 					curCol := colTileFlat[:K*curTileHW]
@@ -383,13 +453,13 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 						copy(outSlice[c*outHW+yOff:c*outHW+yOff+curTileHW], curOut[c*curTileHW:(c+1)*curTileHW])
 					}
 				}
+			})
+			if firstErr != nil {
+				backend.PutBuffer(output)
+				return nil, firstErr
 			}
-		})
-		if firstErr != nil {
-			backend.PutBuffer(output)
-			return nil, firstErr
+			return output, nil
 		}
-		return output, nil
 	}
 
 	// General NCHW im2col + GEMM:

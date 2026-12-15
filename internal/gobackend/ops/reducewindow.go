@@ -150,6 +150,30 @@ func execReduceWindow(backend *gobackend.Backend, node *gobackend.Node, inputs [
 		}
 	}
 
+	// Fast path for 1D (NCW) / 2D (NCHW) ChannelsFirst Float32 pooling (Max, Min, Sum)
+	// with unit batch/channel windows, zero batch/channel padding, and no dilations.
+	if dtype == dtypes.Float32 && (rank == 3 || rank == 4) &&
+		(opData.reductionType == compute.ReduceOpMax || opData.reductionType == compute.ReduceOpMin || opData.reductionType == compute.ReduceOpSum) &&
+		effWindowDimensions[0] == 1 && effWindowDimensions[1] == 1 &&
+		effStrides[0] == 1 && effStrides[1] == 1 &&
+		effPaddings[0][0] == 0 && effPaddings[0][1] == 0 &&
+		effPaddings[1][0] == 0 && effPaddings[1][1] == 0 {
+		noDilation := true
+		for axis := range rank {
+			if effBaseDilations[axis] != 1 || effWindowDilations[axis] != 1 {
+				noDilation = false
+				break
+			}
+		}
+		if noDilation {
+			execReduceWindowChannelsFirstFloat32(
+				backend, operand, output, opData.reductionType,
+				effWindowDimensions, effStrides, effPaddings,
+			)
+			return output, nil
+		}
+	}
+
 	// Initialize output and updateFn according to the reduction type
 	var buildUpdateFnMap *gobackend.DTypeMap
 	switch opData.reductionType { //nolint:exhaustive

@@ -333,9 +333,18 @@ func avx512LargeWithEpilogueFloat64( //alt:f64
 		return
 	}
 
-	// For multi-worker execution on uncached dynamic RHS inputs when workers split across M/N within a batch,
+	// For multi-worker execution on uncached dynamic RHS inputs when workers split across M within a batch,
 	// allocate shared RHS panel buffers with per-panel atomic state (0=unpacked, 1=packing, 2=ready)
 	// so RHS panels are packed at most once across all workers instead of redundantly per worker.
+	// When every work item covers the full M range (no M-splitting across workers), each worker owns
+	// disjoint (batch, colPanel) ranges and reuses its L2-resident thread-local packedRHS buffer instead.
+	rhsSharedAcrossWorkers := false
+	for _, wi := range workItems {
+		if wi.LHSRowStart > 0 || wi.LHSRowEnd < lhsCrossSize {
+			rhsSharedAcrossWorkers = true
+			break
+		}
+	}
 	var (
 		sharedRHSBufRef *gobackend.Buffer
 		//alt:f32 sharedRHSPanels   [][]float32
@@ -345,7 +354,7 @@ func avx512LargeWithEpilogueFloat64( //alt:f64
 		sharedRHSReadyBuf [2048]atomic.Uint32
 		sharedRHSReady    []atomic.Uint32
 	)
-	if batchSize < maxWorkers && len(cachedRHSPanels) == 0 && batchSize*rhsPanelsPerBatch <= len(sharedRHSReadyBuf) {
+	if rhsSharedAcrossWorkers && batchSize < maxWorkers && len(cachedRHSPanels) == 0 && batchSize*rhsPanelsPerBatch <= len(sharedRHSReadyBuf) {
 		totalPanels := batchSize * rhsPanelsPerBatch
 		//alt:f32 var flat []float32
 		//alt:bf16  var flat []bfloat16.BFloat16
@@ -840,12 +849,27 @@ func avx512LargeMultiFloat64( //alt:f64
 	}
 	lhsAllocPanels := maxMPanelsPerSubChunk * numKPanels
 
+	// Shared RHS panels are only reused when either M is split across multiple workers or
+	// a single work item loops over multiple M sub-chunks. When every work item covers the
+	// full M in one sub-chunk (e.g. batched 1x1 convs with M <= 384), each worker owns
+	// disjoint targets/columns and reuses a single L2-resident packedRHS buffer instead of
+	// allocating large DRAM sharedRHSPanels buffers.
+	needSharedRHS := maxItemRows > maxMPanelsPerSubChunk*params.LHSPanelCrossSize
+	if !needSharedRHS {
+		for _, wi := range workItems {
+			if wi.LHSRowStart > 0 || wi.LHSRowEnd < lhsCrossSize {
+				needSharedRHS = true
+				break
+			}
+		}
+	}
+
 	//alt:f32 sharedRHSPanels := make([][][]float32, numTargets)
 	//alt:bf16  sharedRHSPanels := make([][][]bfloat16.BFloat16, numTargets)
 	//alt:f16  sharedRHSPanels := make([][][]float16.Float16, numTargets)
 	sharedRHSPanels := make([][][]float64, numTargets) //alt:f64
 	sharedRHSReady := make([][]atomic.Uint32, numTargets)
-	if maxWorkers > 1 && batchSize < maxWorkers && needPackedRHS {
+	if needSharedRHS && maxWorkers > 1 && batchSize < maxWorkers && needPackedRHS {
 		needPackedRHS = false
 		for tIdx := range numTargets {
 			if len(cachedRHSPanels[tIdx]) > 0 {
