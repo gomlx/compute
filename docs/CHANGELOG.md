@@ -3,7 +3,8 @@
 - 2026-12-15:
   - `internal/gobackend/ops`, `support/backendtest`:
     - Improved 1D depthwise `ConvGeneral` parallelization heuristics in `execConv1DDepthwise` (`internal/gobackend/ops/convgeneral_depthwise.go`): switched from a single output-element threshold (`minParallelElems = 32768` reused for both gate and `minRows`) to Multiply-Accumulate (MAC)-based work accounting (`B * outS * C * K`) with decoupled gate (`minParallelMACs = 163840`) and per-chunk target (`minChunkMACs = 49152`), improving medium/batched 1D depthwise convs across AVX-512, AVX2, and ARM64 NEON without regressing small shapes or large LLM prefill.
-    - Added `Depthwise1D` and `Depthwise2D` benchmark suites to `support/backendtest/bench_convgeneral.go`, a `1D ChannelsLast depthwise` compliance test to `support/backendtest/convgeneral.go`, and unit tests `TestConv1DDepthwiseMatchesGeneric` in `internal/gobackend/ops/convgeneral_depthwise_test.go`.
+    - Added parallel SIMD 2D depthwise `ConvGeneral` fast path (`internal/gobackend/ops/convgeneral_depthwise2d*.go`) supporting `Float32` `NHWC` (specialized `3×3` + general `kH×kW`) and `NCHW` (register-accumulating interior + tap-vectorized narrow rows, plus bounds-split strided path) across AVX-512 (`16/8/4`-wide cascade), AVX2 (`8/4`-wide), ARM64 NEON (portable `simd`), and scalar fallback, delivering `6.7×–13.7×` speedups on `Depthwise2D` micro-benchmarks (up to `112.9 GFlops/s` on Ryzen 9 9950X3D) and `2.11×` end-to-end on `Xenova/convnext-tiny-224` (`1.45×` on MobileNetV3-Small, `1.36×` on MobileNetV2, `1.22×` on PP-OCRv6 det).
+    - Added `Depthwise1D` and `Depthwise2D` benchmark suites to `support/backendtest/bench_convgeneral.go`, `1D/2D ChannelsLast/ChannelsFirst depthwise` compliance tests to `support/backendtest/convgeneral.go`, and unit tests `TestConv1DDepthwiseMatchesGeneric` / `TestConv2DDepthwiseMatchesGeneric` in `internal/gobackend/ops/convgeneral_depthwise*_test.go`.
 
 ## v0.1.43 - 2026-12-14
 
