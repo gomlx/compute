@@ -1,3 +1,10 @@
+## Next
+
+- 2026-12-15:
+  - `internal/gobackend/ops`, `support/backendtest`:
+    - Improved 1D depthwise `ConvGeneral` parallelization heuristics in `execConv1DDepthwise` (`internal/gobackend/ops/convgeneral_depthwise.go`): switched from a single output-element threshold (`minParallelElems = 32768` reused for both gate and `minRows`) to Multiply-Accumulate (MAC)-based work accounting (`B * outS * C * K`) with decoupled gate (`minParallelMACs = 163840`) and per-chunk target (`minChunkMACs = 49152`), improving medium/batched 1D depthwise convs across AVX-512, AVX2, and ARM64 NEON without regressing small shapes or large LLM prefill.
+    - Added `Depthwise1D` and `Depthwise2D` benchmark suites to `support/backendtest/bench_convgeneral.go`, a `1D ChannelsLast depthwise` compliance test to `support/backendtest/convgeneral.go`, and unit tests `TestConv1DDepthwiseMatchesGeneric` in `internal/gobackend/ops/convgeneral_depthwise_test.go`.
+
 ## v0.1.43 - 2026-12-14
 
 - 2026-12-14:

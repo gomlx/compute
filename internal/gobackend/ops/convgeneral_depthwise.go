@@ -113,10 +113,21 @@ func execConv1DDepthwise(backend *gobackend.Backend, node *gobackend.Node, input
 		}
 	}
 
-	const minParallelElems = 32768
-	if totalRows > 1 && totalRows*C >= minParallelElems &&
+	const (
+		// minParallelMACs is the minimum total multiply-accumulates (B * outS * C * K)
+		// required before parallelizing across output rows.
+		minParallelMACs = 163840
+		// minChunkMACs is the target minimum multiply-accumulates per scheduler chunk
+		// once parallelization is enabled, decoupled from minParallelMACs so worker
+		// fan-out scales proportionally with total work instead of over-subscribing
+		// small/medium convolutions.
+		minChunkMACs = 49152
+	)
+	rowMACs := C * K
+	totalMACs := totalRows * rowMACs
+	if totalRows > 1 && totalMACs >= minParallelMACs &&
 		backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
-		minRows := max(1, minParallelElems/max(1, C))
+		minRows := max(1, minChunkMACs/max(1, rowMACs))
 		backend.Scheduler.ParallelizeChunks(totalRows, minRows, runRows)
 	} else {
 		runRows(0, totalRows)
