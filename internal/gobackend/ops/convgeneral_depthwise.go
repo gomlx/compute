@@ -113,7 +113,7 @@ func execConv1DDepthwise(backend *gobackend.Backend, node *gobackend.Node, input
 		}
 	}
 
-	const minParallelElems = 32768
+	const minParallelElems = 512
 	if totalRows > 1 && totalRows*C >= minParallelElems &&
 		backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
 		minRows := max(1, minParallelElems/max(1, C))
