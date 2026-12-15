@@ -29,7 +29,37 @@ var (
 		inFlat, kerPlane, outRow []float32,
 		inPlaneBase, inW, yStart, kyStart, kyEnd, kW, dilH, dilW, padLeft int,
 	)
+	conv2DDepthwiseNCHWPlaneFn func(
+		inPlane, kerPlane, outPlane, scratch []float32,
+		inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft int,
+	)
 )
+
+// dwNCHWPlaneScratchSize returns the padded row stride and total float32 scratch elements needed
+// by conv2DDepthwiseNCHWPlaneFn for a single (b, c) plane with dilH=dilW=1 and strideW in {1, 2}.
+func dwNCHWPlaneScratchSize(inH, inW, outW, kW, strideW, padLeft int) (rowStride, totalElems int) {
+	if strideW == 1 {
+		rowStride = max(padLeft+inW, outW+kW-1) + 16
+		return rowStride, inH * rowStride
+	}
+	// strideW == 2: evenPlane[inH*halfStride] + oddPlane[inH*halfStride] + temp padded row[2*halfStride].
+	halfStride := max((padLeft+inW+1)/2, outW+(kW+1)/2) + 16
+	return halfStride, (2*inH + 2) * halfStride
+}
+
+// padNCHWPlaneStride1 copies inPlane [inH, inW] into padPlane [inH, rowStride] with padLeft
+// leading zeros and zero-padded right guard elements so all SIMD loads are strictly in-bounds.
+func padNCHWPlaneStride1(inPlane, padPlane []float32, inH, inW, padLeft, rowStride int) {
+	rightStart := padLeft + inW
+	for y := range inH {
+		dst := padPlane[y*rowStride : (y+1)*rowStride]
+		if padLeft > 0 {
+			clear(dst[:padLeft])
+		}
+		copy(dst[padLeft:rightStart], inPlane[y*inW:(y+1)*inW])
+		clear(dst[rightStart:])
+	}
+}
 
 // execConv2DDepthwise executes 2D depthwise convolutions (Float32, channelGroupCount == C,
 // batchGroupCount == 1, unit input dilations) for both ChannelsLast (NHWC) and ChannelsFirst (NCHW):
@@ -285,6 +315,65 @@ func execConv2DDepthwiseNCHW(
 	inPlaneStride := inH * inW
 	outPlaneStride := outH * outW
 	kerPlaneStride := kH * kW
+
+	const (
+		minParallelMACs = 163840
+		minChunkMACs    = 49152
+	)
+
+	// Fast horizontally-padded plane path (dilH=dilW=1, strideW in {1, 2}):
+	//   - For strideW == 2: pads and deinterleaves each input row once into even/odd planes so
+	//     strided depthwise runs as full-width unit-stride SIMD instead of scalar loops.
+	//   - For strideW == 1: eliminates scalar border/tail loops and narrow-row read-modify-write
+	//     when spatial width is small/medium (outW <= 32) or border fraction is high (kW >= 7).
+	//     Wide small-kernel stride-1 planes (e.g. 56x56 k=3x3) stay on the zero-copy direct row kernel.
+	planeFn := conv2DDepthwiseNCHWPlaneFn
+	if planeFn != nil && dilH == 1 && dilW == 1 && (strideW == 2 || (strideW == 1 && (outW <= 32 || kW >= 7))) {
+		totalPlanes := B * C
+		_, scratchElems := dwNCHWPlaneScratchSize(inH, inW, outW, kW, strideW, padLeft)
+		effPar := 1
+		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			effPar = backend.Scheduler.EffectiveParallelism()
+		}
+		// Cap scratch per worker to 256 KiB (65536 float32s) and ensure enough planes to parallelize
+		// when parallel execution is worthwhile.
+		if scratchElems <= 65536 && (totalPlanes >= effPar || outH < 16 || totalPlanes*outH*outW*kH*kW < minParallelMACs) {
+			runPlanes := func(pStart, pEnd int) {
+				var stackBuf [4608]float32
+				var scratch []float32
+				if scratchElems <= len(stackBuf) {
+					scratch = stackBuf[:scratchElems]
+				} else {
+					buf, flat, err := GetScratchFloat32(backend, scratchElems)
+					if err != nil {
+						scratch = make([]float32, scratchElems)
+					} else {
+						defer backend.PutBuffer(buf)
+						scratch = flat
+					}
+				}
+				for bc := pStart; bc < pEnd; bc++ {
+					c := bc % C
+					inPlane := inFlat[bc*inPlaneStride : (bc+1)*inPlaneStride]
+					kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
+					outPlane := outFlat[bc*outPlaneStride : (bc+1)*outPlaneStride]
+					planeFn(inPlane, kerPlane, outPlane, scratch, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft)
+				}
+			}
+
+			planeMACs := outH * outW * kH * kW
+			totalMACs := totalPlanes * planeMACs
+			if totalPlanes > 1 && totalMACs >= minParallelMACs &&
+				backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+				minPlanes := max(1, minChunkMACs/max(1, planeMACs))
+				backend.Scheduler.ParallelizeChunks(totalPlanes, minPlanes, runPlanes)
+			} else {
+				runPlanes(0, totalPlanes)
+			}
+			return
+		}
+	}
+
 	xIntStart, xIntEnd := interiorOutRange(outW, inW, kW, strideW, padLeft, dilW)
 
 	totalRows := B * C * outH
@@ -311,10 +400,6 @@ func execConv2DDepthwiseNCHW(
 		}
 	}
 
-	const (
-		minParallelMACs = 163840
-		minChunkMACs    = 49152
-	)
 	rowMACs := outW * kH * kW
 	totalMACs := totalRows * rowMACs
 	if totalRows > 1 && totalMACs >= minParallelMACs &&

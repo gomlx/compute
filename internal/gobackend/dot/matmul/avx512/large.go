@@ -81,10 +81,13 @@ func avx512LargeWithEpilogueFloat32( //alt:f32
 	if nodeData != nil && (nodeData.RHSConstantData.CachedForm() != nil || nodeData.LHSConstantData.CachedForm() != nil) {
 		minFlopsPerWorker = matmul.MinCachedLargeMatMulFlopsPerWorker
 	}
-	maxWorkers := min(
-		backend.Scheduler.AdjustedMaxParallelism(),
-		max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
-	)
+	maxWorkers := 1
+	if (nodeData == nil || !nodeData.SingleThreaded) && backend != nil && backend.Scheduler != nil {
+		maxWorkers = min(
+			backend.Scheduler.AdjustedMaxParallelism(),
+			max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
+		)
+	}
 
 	// Strides for each matrix in the batch.
 	lhsBatchStride := lhsCrossSize * contractingSize
@@ -580,6 +583,42 @@ func avx512LargeMultiFloat32( //alt:f32
 	flops := batchSize * lhsCrossSize * totalRHSCrossSize * contractingSize
 	useSmallVariant := !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold))
 	if useSmallVariant {
+		// Parallelize small Multi-RHS calls (e.g. batched 1x1 NCHW convolutions below SmallMatMulSizeThreshold)
+		// across targets in a single wave instead of falling back to sequential per-target calls.
+		if batchSize == 1 && len(targets) > 1 && lhs != nil && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			canParallelSmall := true
+			for i := range targets {
+				if targets[i].RHS == nil || targets[i].Epilogue.HasWork() {
+					canParallelSmall = false
+					break
+				}
+			}
+			if canParallelSmall {
+				flopsPerTarget := max(1, flops/len(targets))
+				targetsPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+flopsPerTarget-1)/flopsPerTarget)
+				if len(targets) > targetsPerWorker {
+					backend.Scheduler.ParallelizeChunks(len(targets), targetsPerWorker, func(start, end int) {
+						for i := start; i < end; i++ {
+							t := &targets[i]
+							if layout == dot.LayoutNonTransposed {
+								avx512SmallFloat32( //alt:f32
+									//alt:bf16 avx512SmallBFloat16(
+									//alt:f16 avx512SmallFloat16(
+									//alt:f64 avx512SmallFloat64(
+									lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+							} else {
+								avx512SmallFloat32Transposed( //alt:f32
+									//alt:bf16 avx512SmallBFloat16Transposed(
+									//alt:f16 avx512SmallFloat16Transposed(
+									//alt:f64 avx512SmallFloat64Transposed(
+									lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+							}
+						}
+					})
+					return true
+				}
+			}
+		}
 		return false
 	}
 	if len(targets) == 1 {

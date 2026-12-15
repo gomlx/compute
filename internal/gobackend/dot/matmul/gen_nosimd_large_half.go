@@ -26,10 +26,13 @@ func largeNoSIMDHalfPrecision[I gotype.HalfPrecision[I], O gotype.ScalarNotCompl
 
 	params := NoSIMDParams
 	flops := batchSize * lhsCrossSize * rhsCrossSize * contractingSize
-	maxWorkers := min(
-		backend.Scheduler.AdjustedMaxParallelism(),
-		max(1, (flops+noSIMDMinLargeMatMulFlopsPerWorker-1)/noSIMDMinLargeMatMulFlopsPerWorker),
-	)
+	maxWorkers := 1
+	if (nodeData == nil || !nodeData.SingleThreaded) && backend != nil && backend.Scheduler != nil {
+		maxWorkers = min(
+			backend.Scheduler.AdjustedMaxParallelism(),
+			max(1, (flops+noSIMDMinLargeMatMulFlopsPerWorker-1)/noSIMDMinLargeMatMulFlopsPerWorker),
+		)
+	}
 
 	// Strides for each matrix in the batch.
 	lhsBatchStride := lhsCrossSize * contractingSize

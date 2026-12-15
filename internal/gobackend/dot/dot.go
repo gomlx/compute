@@ -60,6 +60,11 @@ type NodeData struct {
 	// the corresponding matrix input is constant and eligible for panel caching.
 	LHSConstantData *gobackend.ConstantData
 	RHSConstantData *gobackend.ConstantData
+
+	// SingleThreaded forces matmul routers and large/small kernels to execute synchronously
+	// on the calling goroutine without fanning out to backend.Scheduler. Used by callers
+	// (such as batch-parallel NCHW convolutions) that own outer parallelism to avoid nested fan-outs.
+	SingleThreaded bool
 }
 
 // SetSizes computes and sets the internal sizes (BatchSize, LHSCrossSize, RHSCrossSize, ContractingSize)

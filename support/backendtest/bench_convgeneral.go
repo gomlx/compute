@@ -439,6 +439,33 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 			paddings:          [][2]int{{2, 2}, {2, 2}},
 			channelGroupCount: 512,
 		},
+		{
+			name:              "MobileNetV3_NCHW:16x576x7x7_k5x5",
+			inputShape:        shapes.Make(dtypes.Float32, 16, 576, 7, 7),
+			kernelShape:       shapes.Make(dtypes.Float32, 576, 1, 5, 5),
+			axes:              axes2DFwdNCHW,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{2, 2}, {2, 2}},
+			channelGroupCount: 576,
+		},
+		{
+			name:              "MobileNetV3_NCHW:16x240x14x14_k5x5",
+			inputShape:        shapes.Make(dtypes.Float32, 16, 240, 14, 14),
+			kernelShape:       shapes.Make(dtypes.Float32, 240, 1, 5, 5),
+			axes:              axes2DFwdNCHW,
+			strides:           []int{1, 1},
+			paddings:          [][2]int{{2, 2}, {2, 2}},
+			channelGroupCount: 240,
+		},
+		{
+			name:              "MobileNetV3_NCHW:16x72x56x56_k3x3_s2",
+			inputShape:        shapes.Make(dtypes.Float32, 16, 72, 56, 56),
+			kernelShape:       shapes.Make(dtypes.Float32, 72, 1, 3, 3),
+			axes:              axes2DFwdNCHW,
+			strides:           []int{2, 2},
+			paddings:          [][2]int{{1, 1}, {1, 1}},
+			channelGroupCount: 72,
+		},
 
 		{
 			model: "Standard2D_NCHW",
@@ -466,6 +493,22 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 			axes:        axes2DFwdNCHW,
 			strides:     []int{4, 4},
 			paddings:    [][2]int{{0, 0}, {0, 0}},
+		},
+		{
+			name:        "Pointwise1x1_Small:16x96x7x7_k576x96",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 96, 7, 7),
+			kernelShape: shapes.Make(dtypes.Float32, 576, 96, 1, 1),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{1, 1},
+			paddings:    [][2]int{{0, 0}, {0, 0}},
+		},
+		{
+			name:        "Stem3x3_S2:16x3x224x224_k16x3",
+			inputShape:  shapes.Make(dtypes.Float32, 16, 3, 224, 224),
+			kernelShape: shapes.Make(dtypes.Float32, 16, 3, 3, 3),
+			axes:        axes2DFwdNCHW,
+			strides:     []int{2, 2},
+			paddings:    [][2]int{{1, 1}, {1, 1}},
 		},
 	}
 

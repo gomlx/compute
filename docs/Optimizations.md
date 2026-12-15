@@ -376,3 +376,72 @@ End-to-end Hugging Face ONNX vision models (`-limit=512 -batch=16 -preload`, Ryz
 | `PaddlePaddle/PP-OCRv6_small_det_onnx` (`224×224`) | `14.70s` (`34.8 img/s`) | `12.03s` (`42.6 img/s`) | **`3.39s` (`151.2 img/s`)** | **4.34×** |
 | `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `4.97s` (`103.1 img/s`) | `4.33s` (`118.3 img/s`) | **`1.26s` (`407.2 img/s`)** | **3.95×** |
 | `onnx-community/mobilenetv3_small_100.lamb_in1k` | `2.46s` (`208.4 img/s`) | `1.70s` (`301.7 img/s`) | **`0.75s` (`682.1 img/s`)** | **3.27×** |
+
+
+### MobileNetV3-Small (`NCHW`) Deep Optimization: Batch-Parallel `1×1`/Small-`K` Convs, Padded/Deinterleaved `NCHW` Depthwise SIMD, and `HardSwish` Fusion
+
+#### Problem & Profiling Diagnosis
+
+Following the initial `NCHW` fast path, `onnx-community/mobilenetv3_small_100.lamb_in1k` (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D AVX-512, 16p) ran in `728ms` (`703.0 img/s`, `22.76ms/batch`; `705.5 img/s` over `-repeat=5`) vs `onnx:cpu` (`ONNX Runtime v1.32.0`) at `586ms` (`873.6 img/s`; `1,003.6 img/s` steady-state over `-repeat=5`).
+
+Deterministic per-op profiling (`compute/profile`) and Go CPU `pprof` revealed four root causes:
+1. **All 41 pointwise `1×1` convs ran 100% single-threaded (`8.74ms` wall, 38.5% of total time; `xsync.CPUPause` was 22.1% of CPU samples)**: `execConvNCHW` looped sequentially `for b := range B` calling `matmul.ExecuteWithEpilogue(..., batchSize=1, ...)`. Every pointwise layer in MobileNetV3-Small has per-image `M*N*K < SmallMatMulSizeThreshold` (`4M`), routing to `avx512SmallFloat32Parallel`, which only parallelized across `batchSize` (leaving 15/16 cores idle). In addition, the 19 `1×1` spatial Squeeze-and-Excite / head convs (`outHW == 1`) executed `B` sequential `N=1` GEMVs instead of a single `[B, inC] @ [outC, inC]^T` transposed GEMM.
+2. **Unfused `HardSwish` in `onnx-gomlx` (`~6.3ms` elementwise traffic, `460 MiB/batch` intermediates)**: PyTorch opset-12 ONNX exports represent `HardSwish(x)` as `Mul(x, HardSigmoid(x, alpha=1/6, beta=0.5))` (19 occurrences). Because `activation.HardSigmoidWith` only emits `FusedActivation(ActivationHardSigmoid)` for `alpha=0.2, beta=0.5`, each `HardSwish` expanded into 5 separate ops (`Mul`, `Add`, `Max`, `Min`, `Mul`) instead of the existing AVX-512/AVX2/NEON `FusedActivation(ActivationHardSwish)` kernel.
+3. **`NCHW` 2D depthwise convs burned `71.6ms` CPU (`5.00ms` wall) for 119M MACs (`33.9%` of CPU samples)**: `strideW > 1` ran pure scalar (`conv2DDepthwiseNCHWRowStridedScalar`, 10.5% CPU); narrow feature maps (`7×7` and `14×14` with `5×5` kernels) missed AVX-512 completely, hitting scalar border loops (`6.6%` CPU) and 25× read-modify-write `conv2DDepthwiseNCHWRowStride1NarrowAVX2` (`7.3%` CPU).
+4. **Stem `3×3` `stride=2` conv (`[16, 3, 224, 224] → [16, 16, 112, 112]`) took `2.19ms` wall / `28.4ms` CPU**: `execConvNCHW` ran `2*B = 32` sequential scheduler waves, scalar `strideW=2` `im2col` (`10.1ms` CPU), and re-packed the `21.6 MiB` `colBuf` + `1.7 KiB` kernel inside `avx512LargeFloat32` (`13.3ms` packing + atomic contention vs `5.8ms` FMA).
+
+#### Changes
+
+1. **Batch-parallel `execConvNCHW` + `SingleThreaded` matmul + SIMD strided `im2col`** (`compute/internal/gobackend/dot/dot.go`, `dot/matmul/{nosimd,avx512,avx2,neon}/*`, `ops/convgeneral_nchw.go`, `ops/convgeneral_nchw_simd_amd64.go`):
+   - Added `dot.NodeData.SingleThreaded` (honored across `avx512`, `avx2`, `neon`, and `nosimd` routers/large kernels) so outer batch/group loops can run per-item matmul synchronously without nested `fanOut`.
+   - Added single-batch LHS-row (`M`) splitting in `avx512/small.go` and `avx2/small.go` (matching `neon/small.go`), plus target-parallel small fallback inside `LargeMulti` across `avx512`/`avx2`/`neon`.
+   - In `execConvNCHW`:
+     - **`1×1` spatial (`outHW == 1 && groups == 1`)**: single zero-copy `LayoutTransposed` GEMM (`input[B, inC] @ kernel[outC, inC]^T`).
+     - **Small per-item `1×1` pointwise (`perItemFlops < SmallMatMulSizeThreshold`)**: parallelize directly across `B * groups` with `SingleThreaded: true` (zero-packing `Small` SIMD/asm kernel). Note: routing these small `N=49`/`N=196` convs through `ExecuteMultiRHSWithEpilogue` (`LargeMulti`) was also tested and ran `3.13ms` wall / `31.5ms` CPU due to `sharedRHSPanels` packing and allocation overhead, vs **`2.16ms` wall / `16.7ms` CPU** with batch-parallel unpacked `Small` GEMM; large per-item `1×1` convs (`perItemFlops >= SmallMatMulSizeThreshold`, e.g. `16×144×56×56 → 24`) use `ExecuteMultiRHSWithEpilogue` to share packed LHS weights across the batch.
+     - **Small-`K` batched general convs (`B*groups >= 2 && K <= 64`)**: single `ParallelizeChunks(B*groups, 1)` wave with L2-resident row-tiled `im2col` (`<= 256 KiB`) + `SingleThreaded` unpacked `Small` GEMM.
+     - **SIMD `im2col` for `strideW == 2` and `strideW == 4`** (`convgeneral_nchw_simd_amd64.go`): AVX-512 `ConcatPermute` (`VPERMI2PS`) and AVX2 `ConcatPermuteScalarsGrouped`+`Permute` (`VSHUFPS`+`VPERMPS`).
+2. **`HardSwish` and `Swish` ONNX fusion** (`onnx-gomlx/internal/onnxgomlx/fusion/activation.go`, `activation_test.go`):
+   - Added `detectActivationFusionCandidates` (`Score = 10.0`, below `DenseActivation`'s `50.0`) fusing `Mul(x, HardSigmoid(x, alpha=1/6, beta=0.5))` → `activation.HardSwish(x)` and `Mul(x, Sigmoid(x))` → `activation.Swish(x)` (both input orders, guarded against multi-consumer or graph-output gates). Reduces MobileNetV3-Small compiled nodes from `365 → 289` and intermediate output traffic by `41%` (`4.6 → 2.7 GiB` per 10 batches).
+3. **Horizontally-padded plane + deinterleaved `strideW == 2` `NCHW` 2D depthwise SIMD** (`ops/convgeneral_depthwise2d.go`, `ops/convgeneral_depthwise2d_nchw_amd64.go`, `ops/convgeneral_depthwise2d_nchw_simd.go`):
+   - Parallelizes across `B * C` planes with kernel taps hoisted once per plane and a stack-allocated (`[4608]float32`, pooled fallback up to 256 KiB) horizontally zero-padded plane (`+16` guard), eliminating all scalar border and tail loops via `StorePart` (`Float32x8` for `outW <= 8`, `Float32x16` for `8 < outW <= 16`, `32/16/StorePart` for wider rows; AVX2 `16/8/StorePart` and portable `simd` for ARM64 NEON).
+   - For `strideW == 2`, pads and deinterleaves each input row **once** into contiguous `evenPlane` and `oddPlane` (AVX-512 `VPERMI2PS` / AVX2 `VSHUFPS+VPERMPS`), turning strided depthwise conv into full-width unit-stride SIMD.
+   - **Threshold tuning note**: enabling plane-padding unconditionally for `strideW == 1` regressed memory-bound `MobileNetV2_NCHW:1x144x56x56_k3x3` (`213 → 322 µs`) due to copying the full `56×56` plane for only 2 border pixels. Restricting `strideW == 1` plane-padding to `outW <= 32 || kW >= 7` preserved zero-copy `202 µs` on `56×56 k=3×3` while improving `ConvNeXt_NCHW:1x96x56x56_k7x7` (`343 → 313 µs`, `+9.7%`).
+
+#### Micro-Benchmarks (`AMD Ryzen 9 9950X3D`, `GOEXPERIMENT=simd`, median of 3 runs)
+
+| Benchmark (`BenchmarkCompliance/ConvGeneral/...`) | Before | After | Speedup |
+| :--- | :--- | :--- | :--- |
+| `Standard2D_NCHW/Pointwise1x1:16x144x56x56_k24x144` | `1.85 ms` (`187.6 GFlops/s`) | **`814.5 µs` (`425.8 GFlops/s`; `708 µs` / `490 GFlops/s` peak)** | **2.27×** |
+| `Standard2D_NCHW/Stem4x4_S4:16x3x224x224_k96x3` | `2.60 ms` (`177.7 GFlops/s`) | **`1.40 ms` (`329.6 GFlops/s`)** | **1.86×** |
+| `Standard2D_NCHW/Conv3x3:16x128x72x72_k128x128` | `37.80 ms` (`647.2 GFlops/s`) | **`38.60 ms` (`633.4 GFlops/s`)** | neutral |
+| `Standard2D_NCHW/Pointwise1x1_Small:16x96x7x7_k576x96` | — *(was `~600 µs` in model)* | **`136.6 µs` (`634.8 GFlops/s`)** | **~4.4×** |
+| `Standard2D_NCHW/Stem3x3_S2:16x3x224x224_k16x3` | — *(was `~2.2 ms` in model)* | **`913.9 µs` (`189.7 GFlops/s`)** | **~2.4×** |
+| `Depthwise2D/MobileNetV2_NCHW:1x144x56x56_k3x3` | `213.3 µs` (`38.1 GFlops/s`) | **`202.0 µs` (`40.3 GFlops/s`)** | **+5.6%** |
+| `Depthwise2D/ConvNeXt_NCHW:1x96x56x56_k7x7` | `343.0 µs` (`86.0 GFlops/s`) | **`312.8 µs` (`94.3 GFlops/s`)** | **+9.7%** |
+| `Depthwise2D/MobileNetV3_NCHW:16x576x7x7_k5x5` | — *(was `~637 µs` in model)* | **`401.3 µs` (`56.3 GFlops/s`)** | **~1.6×** |
+| `Depthwise2D/MobileNetV3_NCHW:16x240x14x14_k5x5` | — *(was `~586 µs` in model)* | **`405.6 µs` (`92.8 GFlops/s`)** | **~1.4×** |
+| `Depthwise2D/MobileNetV3_NCHW:16x72x56x56_k3x3_s2` | — *(was `~602 µs` in model)* | **`339.4 µs` (`47.9 GFlops/s`)** | **~1.8×** |
+
+#### End-to-End MobileNetV3-Small Comparison (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D)
+
+| Backend / Stage | `-repeat=1` (512 imgs) | `-repeat=5` (2,560 imgs) | Mean / p50 per batch (`-repeat=5`) | vs `onnx:cpu` |
+| :--- | :--- | :--- | :--- | :--- |
+| `go` (AVX-512, Before) | `728ms` (`703.0 img/s`) | `3.628s` (`705.5 img/s`) | `22.68ms / 22.58ms` | `0.70×` |
+| `go` (AVX-512, +`NCHW` Conv Opt) | — | `2.434s` (`1,051.7 img/s`) | `15.21ms / 15.22ms` | `1.05×` |
+| `go` (AVX-512, +`HardSwish` Fusion) | — | `1.846s` (`1,387.1 img/s`) | `11.54ms / 11.41ms` | `1.09×` |
+| **`go` (AVX-512, +`NCHW` Depthwise SIMD)** | **`278ms` (`1,843.6 img/s`)** | **`1.309s` (`1,955.5 img/s`)** | **`8.18ms / 8.30ms`** | **`1.53×` (`1.77×` on `-repeat=1`)** |
+| `go` (AVX2, `GOMLX_GO_SIMD_AVX512=0`) | `346ms` (`1,478.9 img/s`) | — | `10.82ms / 10.77ms` (`-repeat=1`) | `1.42×` (`-repeat=1`) |
+| `onnx:cpu` (`ONNX Runtime v1.32.0`, Before) | `586ms` (`873.6 img/s`) | `2.551s` (`1,003.6 img/s`) | `15.94ms / 15.30ms` | `1.00×` |
+| `onnx:cpu` (`ONNX Runtime v1.32.0`, After `HardSwish` Fusion) | `491ms` (`1,043.2 img/s`) | `2.006s` (`1,276.1 img/s`) | `12.54ms / 11.63ms` | `1.00×` |
+
+Parity check (`-test_backend=onnx:cpu`): `16/16` ArgMax matches, `max |logit diff| = 1.53e-05`.
+
+#### End-to-End Related ONNX Vision Models (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd GOMLX_BACKEND=go`)
+
+| Model | Before (this step) | After | Step Speedup | Cumulative vs Original Baseline |
+| :--- | ---: | ---: | ---: | ---: |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `728ms` (`703.0 img/s`) | **`278ms` (`1,843.6 img/s`)** | **2.62×** | **8.85×** (`208.4 → 1,843.6 img/s`) |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `1.26s` (`407.2 img/s`) | **`617ms` (`829.2 img/s`)** | **2.04×** | **8.04×** (`103.1 → 829.2 img/s`) |
+| `onnx-community/mobilenet_v2_1.0_224` | `1.85s` (`276.8 img/s`) | **`1.45s` (`353.0 img/s`)** | **1.28×** | **6.39×** (`55.2 → 353.0 img/s`) |
+| `Xenova/convnext-tiny-224` | `3.79s` (`135.2 img/s`) | **`3.20s` (`159.9 img/s`)** | **1.18×** | **5.63×** (`28.4 → 159.9 img/s`) |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `3.39s` (`151.2 img/s`) | **`2.96s` (`172.8 img/s`)** | **1.14×** | **4.96×** (`34.8 → 172.8 img/s`) |

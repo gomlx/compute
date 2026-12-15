@@ -1,3 +1,13 @@
+## Next
+
+- 2026-12-15:
+  - `internal/gobackend/dot`, `internal/gobackend/ops`, `support/backendtest`:
+    - Optimized `NCHW` `ConvGeneral` and 2D depthwise convolutions (`internal/gobackend/dot/dot.go`, `dot/matmul/{nosimd,avx512,avx2,neon}/*`, `ops/convgeneral_nchw*.go`, `ops/convgeneral_depthwise2d*.go`):
+      - Added `dot.NodeData.SingleThreaded`, single-batch `M`-row splitting in `avx512/small.go` and `avx2/small.go`, and target-parallel small fallback in `LargeMulti`.
+      - Upgraded `execConvNCHW` with zero-copy transposed GEMM for `1×1` spatial (`outHW == 1`) convs, batch-parallel `SingleThreaded` unpacked `Small` GEMM for small `1×1` convs, `ExecuteMultiRHSWithEpilogue` for large multi-batch `1×1` convs, L2-tiled batch-parallel small-`K` (`K <= 64`) `im2col`+GEMM, and AVX-512/AVX2 SIMD `strideW == 2` / `strideW == 4` `im2col`.
+      - Added horizontally-padded plane + single-pass row-deinterleaved `strideW == 2` SIMD kernels for `NCHW` 2D depthwise convolutions (`convgeneral_depthwise2d_nchw_amd64.go` for AVX-512/AVX2, `convgeneral_depthwise2d_nchw_simd.go` for ARM64 NEON / portable SIMD), eliminating scalar border/tail loops on narrow widths (`7×7`, `14×14`, `28×28`, `kW >= 7`) and scalar strided depthwise loops.
+      - Combined with `onnx-gomlx` `HardSwish` fusion, `onnx-community/mobilenetv3_small_100.lamb_in1k` jumped **`2.62×`** (`728 → 278ms`, `703 → 1,844 img/s`; `1,956 img/s` steady-state — **`1.53×–1.77×` faster than ONNX Runtime CPU**), `mobilenetv4_conv_small` jumped **`2.04×`** (`407 → 829 img/s`), `mobilenet_v2` **`1.28×`**, `convnext-tiny` **`1.18×`**, and `PP-OCRv6_small_det` **`1.14×`**. See `docs/Optimizations.md`.
+
 ## v0.1.44 - 2026-12-15
 
 ## Next

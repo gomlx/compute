@@ -66,6 +66,11 @@ func TestConv2DDepthwiseMatchesGeneric(t *testing.T) {
 		{"MobileNetV2_56x56_K3x3_S2", 2, 56, 56, 48, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1},
 		{"ConvNeXt_28x28_K7x7_Parallel", 2, 28, 28, 96, 7, 7, 1, 1, 3, 3, 3, 3, 1, 1},
 		{"PPHGNet_24x24_K5x5_Parallel", 2, 24, 24, 128, 5, 5, 1, 1, 2, 2, 2, 2, 1, 1},
+		{"MobileNetV3_7x7_K5x5_S1", 2, 7, 7, 64, 5, 5, 1, 1, 2, 2, 2, 2, 1, 1},
+		{"MobileNetV3_14x14_K5x5_S1", 2, 14, 14, 64, 5, 5, 1, 1, 2, 2, 2, 2, 1, 1},
+		{"MobileNetV3_14x14_K5x5_S2", 2, 14, 14, 64, 5, 5, 2, 2, 2, 2, 2, 2, 1, 1},
+		{"MobileNetV3_28x28_K5x5_S2", 2, 28, 28, 48, 5, 5, 2, 2, 2, 2, 2, 2, 1, 1},
+		{"MobileNetV3_112x112_K3x3_S2", 2, 112, 112, 16, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1},
 	}
 
 	rng := rand.New(rand.NewSource(67890))

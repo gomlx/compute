@@ -39,7 +39,7 @@ func avx2SmallFloat64Parallel( //alt:f64
 	workPerMatrix := max(flopsPerMatrix, 4*(lhsCrossSize*contractingSize+rhsCrossSize*contractingSize))
 	matricesPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+workPerMatrix-1)/workPerMatrix)
 
-	if backend.Scheduler == nil || !backend.Scheduler.IsEnabled() || batchSize <= matricesPerWorker {
+	if backend.Scheduler == nil || !backend.Scheduler.IsEnabled() {
 		if layout == dot.LayoutNonTransposed {
 			//alt:f32 avx2SmallFloat32(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
 			//alt:bf16  avx2SmallBFloat16(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
@@ -54,20 +54,60 @@ func avx2SmallFloat64Parallel( //alt:f64
 		return
 	}
 
-	backend.Scheduler.ParallelizeChunks(batchSize, matricesPerWorker, func(start, end int) {
-		count := end - start
-		if layout == dot.LayoutNonTransposed {
-			//alt:f32 avx2SmallFloat32(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
-			//alt:bf16  avx2SmallBFloat16(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
-			//alt:f16  avx2SmallFloat16(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
-			avx2SmallFloat64(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output) //alt:f64
-		} else {
-			//alt:f32 avx2SmallFloat32Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
-			//alt:bf16  avx2SmallBFloat16Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
-			//alt:f16  avx2SmallFloat16Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
-			avx2SmallFloat64Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output) //alt:f64
+	if batchSize > matricesPerWorker {
+		backend.Scheduler.ParallelizeChunks(batchSize, matricesPerWorker, func(start, end int) {
+			count := end - start
+			if layout == dot.LayoutNonTransposed {
+				//alt:f32 avx2SmallFloat32(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
+				//alt:bf16  avx2SmallBFloat16(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
+				//alt:f16  avx2SmallFloat16(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
+				avx2SmallFloat64(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output) //alt:f64
+			} else {
+				//alt:f32 avx2SmallFloat32Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
+				//alt:bf16  avx2SmallBFloat16Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
+				//alt:f16  avx2SmallFloat16Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output)
+				avx2SmallFloat64Transposed(lhs, rhs, start, count, lhsCrossSize, rhsCrossSize, contractingSize, output) //alt:f64
+			}
+		})
+		return
+	}
+
+	// Single-batch (batchSize == 1) with enough work to parallelize across LHS rows:
+	if batchSize == 1 && flopsPerMatrix >= 2*matmul.MinMatMulFlopsPerWorker && lhsCrossSize >= 8 {
+		flopsPerRow := max(1, rhsCrossSize*contractingSize)
+		rowsPerWorker := max(4, ((matmul.MinMatMulFlopsPerWorker+flopsPerRow-1)/flopsPerRow+3)&^3)
+		if rowsPerWorker < lhsCrossSize {
+			backend.Scheduler.ParallelizeChunks(lhsCrossSize, rowsPerWorker, func(rowStart, rowEnd int) {
+				rowCount := rowEnd - rowStart
+				lhsSlice := lhs[rowStart*contractingSize : rowEnd*contractingSize]
+				outSlice := output[rowStart*rhsCrossSize : rowEnd*rhsCrossSize]
+				if layout == dot.LayoutNonTransposed {
+					//alt:f32 avx2SmallFloat32(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice)
+					//alt:bf16  avx2SmallBFloat16(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice)
+					//alt:f16  avx2SmallFloat16(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice)
+					avx2SmallFloat64(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice) //alt:f64
+				} else {
+					//alt:f32 avx2SmallFloat32Transposed(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice)
+					//alt:bf16  avx2SmallBFloat16Transposed(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice)
+					//alt:f16  avx2SmallFloat16Transposed(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice)
+					avx2SmallFloat64Transposed(lhsSlice, rhs, 0, 1, rowCount, rhsCrossSize, contractingSize, outSlice) //alt:f64
+				}
+			})
+			return
 		}
-	})
+	}
+
+	if layout == dot.LayoutNonTransposed {
+		//alt:f32 avx2SmallFloat32(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+		//alt:bf16  avx2SmallBFloat16(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+		//alt:f16  avx2SmallFloat16(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+		avx2SmallFloat64(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output) //alt:f64
+	} else {
+		//alt:f32 avx2SmallFloat32Transposed(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+		//alt:bf16  avx2SmallBFloat16Transposed(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+		//alt:f16  avx2SmallFloat16Transposed(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+		avx2SmallFloat64Transposed(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output) //alt:f64
+	}
 }
 
 // avx2SmallFloat32 implements an AVX2 matrix multiplication for small inputs.
