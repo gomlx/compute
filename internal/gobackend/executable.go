@@ -1521,6 +1521,7 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 	}
 
 	// Collect outputs
+	isTopLevel := fe.Function.RawParent == nil
 	outputs := make([]*Buffer, len(fe.OutputNodes))
 	for i, outNode := range fe.OutputNodes {
 		outIdx := outNode.Index
@@ -1533,9 +1534,15 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 			fe.ExecutionBuffersPool.Put(execBuf)
 			return nil, errors.Errorf("output %d not computed", i)
 		}
-		if !execBuf.owned[outIdx] || execBuf.results[outIdx].IsView() {
-			// Clone the buffer since we don't own it or it is a zero-copy view over another buffer.
-			outputs[i], err = backend.CloneBuffer(execBuf.results[outIdx])
+		mustDetachArena := isTopLevel && execBuf.results[outIdx].isArenaBacked()
+		if !execBuf.owned[outIdx] || execBuf.results[outIdx].IsView() || mustDetachArena {
+			// Clone the buffer since we don't own it, it is a zero-copy view over another buffer,
+			// or it is backed by activationArena (which must not escape top-level Execute).
+			if isTopLevel {
+				outputs[i], err = backend.cloneBufferOffArena(execBuf.results[outIdx])
+			} else {
+				outputs[i], err = backend.CloneBuffer(execBuf.results[outIdx])
+			}
 			if err != nil {
 				for j := range i {
 					backend.PutBuffer(outputs[j])
@@ -1544,7 +1551,7 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 				fe.ExecutionBuffersPool.Put(execBuf)
 				return nil, err
 			}
-			if execBuf.owned[outIdx] && execBuf.results[outIdx].IsView() {
+			if execBuf.owned[outIdx] && (execBuf.results[outIdx].IsView() || mustDetachArena) {
 				backend.PutBuffer(execBuf.results[outIdx])
 			}
 		} else {
@@ -2238,9 +2245,9 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		if fe.foldedConstants != nil && fe.isFoldedFrontier[nodeIdx] && !backend.NoOps {
 			cacheBuf := result
 			cloned := false
-			if result.IsView() || result.HasLiveViews() {
+			if result.IsView() || result.HasLiveViews() || result.isArenaBacked() {
 				var cloneErr error
-				cacheBuf, cloneErr = backend.CloneBuffer(result)
+				cacheBuf, cloneErr = backend.cloneBufferOffArena(result)
 				if cloneErr == nil {
 					cloned = true
 				} else {

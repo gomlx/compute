@@ -854,4 +854,38 @@ Benchmarking `onnx-community/mobilenet_v2_1.0_224` across batch sizes and CCD pi
 - **`batch=16` on CCD0 alone (8 cores, 96 MiB 3D V-Cache)**: `go` jumps **`+26%`** to **`1,080.4 img/s`** (`14.81ms`, vs ORT `1,287 img/s` / `12.43ms`).
 - **Root cause**: On `batch=16`, MobileNetV2's early `[16, 96, 112, 112]` (`77 MB`) tensor + `gobackend`'s per-size-bucket `bufferPools` (`~220+ MB` distinct physical pages across buckets) exceeds L3 and evicts the `77 MB` buffer to DDR5 DRAM every batch (`16→96` + `DW3×3 s=2` jumps from `2.83ms` in L3-hot `MobileNetV2_IRB_Downsample` to `5.42ms` in full MobileNetV2), while unpinned 16-core guided work-stealing bounces chunks across the dual-CCD Infinity Fabric. A future compile-time activation **buffer arena** (aliasing non-overlapping lifetimes into a single `~96 MiB` slab like ORT's `BFCArena` / XLA buffer assignment) is the primary path to close this remaining gap and cut Peak MaxRSS.
 
+### Phase 6: Dynamic Coalescing Activation Arena (`activation_arena` / BFC Slab Allocator)
+
+#### Problem & Design
+`gobackend`'s per-size-bucket `bufferPools` (`TwoBitBucketLen`) strand freed activation tensors in separate pools per size class (`48 MiB`, `32 MiB`, `24 MiB`, `16 MiB`, `12 MiB`, `8 MiB`, etc.) backed by 4 KiB Go-heap pages. On activation-heavy networks like MobileNetV2 (`batch=16`) and PP-OCRv6 (`640×640`), a single inference touched `250–500+ MiB` of disjoint physical addresses across pools even when peak live activation memory was only `~70–96 MiB` — constantly evicting L3 cache and thrashing the 4 KiB dTLB.
+
+To eliminate cross-size fragmentation and dTLB misses **without restricting execution order, inter-op parallelism, concurrent `Execute()` calls, closures, or dynamic shapes** (as a fixed sequential static planner would), we implemented a dynamic coalescing activation arena (`internal/gobackend/activation_arena.go`, enabled by default, toggleable via `GOMLX_BACKEND="go:activation_arena=<true|false>"` or `GOMLX_GO_ACTIVATION_ARENA`):
+- **Contiguous 2 MiB-aligned `MADV_HUGEPAGE` slabs**: Sub-allocates transient execution buffers `>= 64 KiB` (256-byte aligned) using `mmapConstantArenaChunk` (`mmap` + `MADV_HUGEPAGE` on Unix; `allocAlignedBytes` fallback on Windows/WASM). Smaller tensors (`< 64 KiB`, including scalars and `16×1000` classification logits) remain on the lock-free `bufferPool`.
+- **Lowest-address first-fit + $O(1)$ neighbor coalescing**: Maintains chunks sorted descending by size (steady-state largest slab first) and an offset-sorted intrusive doubly-linked free list + physical adjacency list (`prev`/`next`) per chunk with pooled `*bfcBlock`/`*Buffer` wrappers (zero Go-heap allocations in steady state). Freed blocks coalesce left/right in $O(1)$, packing live activations of varying sizes tightly into `[0, ~PeakLiveBytes)` so subsequent layers immediately reuse the same L3-hot huge pages.
+- **Dynamic growth & idle warmup chunk pruning**: Grows geometrically on demand (e.g. concurrent `Execute()` calls or unexpected inter-op branch concurrency), and `onExecutionFinished(0)` unmaps smaller unused warmup chunks once the largest slab absorbs steady-state traffic.
+- **Strict escape safety**: Top-level `Executable.Execute()` outputs and `foldedConstants` detach arena-backed buffers via `cloneBufferOffArena`, guaranteeing no off-heap arena pointer ever escapes to user code (eliminating any risk of leaks when callers omit `Buffer.Finalize()` or use-after-free on `Buffer.Data()` after `Backend.Finalize()`). Zero-copy views (`NewView`/`NewSubView`) remain fully compatible via existing `viewRefCount`/`pendingPool` deferral.
+
+#### Results (`Ryzen 9 9950X3D`, AVX-512 `NCHW16c`, `Float32`, `-limit=512 -batch=16 -warmup=5 -preload`, `GOEXPERIMENT=simd`, 16/16 ArgMax parity vs `onnx:cpu` on all 6 models)
+
+| Model | `activation_arena=0` | **`activation_arena=1` (Default)** | Arena Speedup | `onnx:cpu` (ORT v1.32.0) | `go` vs `onnx:cpu` |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| `onnx-community/mobilenet_v2_1.0_224` (`batch=16`) | `598ms` (`856 img/s`) | **`410–438ms` (`1,168–1,249 img/s`)** | **1.37×–1.46×** | `414ms` (`1,237 img/s`) | **Parity / `1.01×` faster** |
+| `onnx-community/mobilenet_v2_1.0_224` (`batch=1`) | `163ms` (`784 img/s`) | **`124ms` (`1,035 img/s`, `966µs/img`)** | **1.32×** | `271ms` (`473 img/s`) | **`2.19×` faster** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `985ms` (`520 img/s`) | **`843ms` (`607 img/s`)** | **1.17×** | `1.137s` (`450 img/s`) | **`1.35×` faster** |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` | `2.351s` (`218 img/s`) | **`2.197s` (`233 img/s`)** | **1.07×** | `2.619s` (`195 img/s`) | **`1.19×` faster** |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `176ms` (`2,906 img/s`) | **`166ms` (`3,080 img/s`)** | **1.06×** | `216ms` (`2,374 img/s`) | **`1.30×` faster** |
+| `onnx-community/mobilenetv4_conv_small` | `156ms` (`3,283 img/s`) | **`155ms` (`3,293 img/s`)** | `1.01×` | `170ms` (`3,004 img/s`) | **`1.10×` faster** |
+| `Xenova/convnext-tiny-224` | `2.878s` (`178 img/s`) | **`2.849s` (`180 img/s`)** | `1.01×` | `4.443s` (`115 img/s`) | **`1.56×` faster** |
+
+- **Intel Core i9-12900K (`wallabi`, native AVX2 `NCHW8c`, `-limit=128 -batch=16 -preload`)** — all 5/5 models improved:
+  - `MobileNetV4-Small`: `90ms → 77ms` (**`+17.0%`**, `1,655 img/s`)
+  - `MobileNetV3-Small`: `141ms → 125ms` (**`+13.4%`**, `1,026 img/s`)
+  - `MobileNetV2`: `671ms → 630ms` (**`+6.6%`**, `203 img/s`)
+  - `PP-OCRv6`: `547ms → 520ms` (**`+5.3%`**, `246 img/s`)
+  - `HGNetV2-B4`: `1.380s → 1.359s` (**`+1.5%`**, `94.2 img/s`)
+- **Apple M6 (`pea`, SME `NCHW16c`, `-limit=128 -batch=16 -preload`)** — neutral to faster (and eliminates large Go GC pauses):
+  - `HGNetV2-B4`: `1.704s → 1.479s` (**`+15.2%`**, eliminated `520ms` p95 GC pause)
+  - `MobileNetV2`: `138ms → 138ms` (`926 img/s`), `PP-OCRv6`: `473ms → 473ms` (`271 img/s`), `MobileNetV3-Small`: `58/68/86ms → 57/66/86ms` across P/E cluster states.
+
+
 

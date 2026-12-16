@@ -285,6 +285,9 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, _ compute.D
 		if e.backend.constantArena != nil {
 			e.backend.constantArena.onExecutionFinished(remaining)
 		}
+		if e.backend.activationArena != nil {
+			e.backend.activationArena.onExecutionFinished(remaining)
+		}
 	}()
 	if e.backend.Scheduler != nil {
 		exitExec := e.backend.Scheduler.EnterExecution()

@@ -26,6 +26,10 @@
 //     2 MiB-aligned mmap + MADV_HUGEPAGE arena chunks (reference-counted per builder/executable and
 //     unmapped when all referencing builders/executables or the backend are finalized). Can also be
 //     configured via GOMLX_GO_CONSTANT_ARENA (default: true).
+//   - activation_arena[=<true|false>]: allocate transient execution activation and op scratch buffers
+//     (>= 64 KiB) from a dynamic coalescing 2 MiB-aligned mmap + MADV_HUGEPAGE arena instead of
+//     per-size-bucket Go-heap buffer pools. Can also be configured via GOMLX_GO_ACTIVATION_ARENA
+//     (default: true).
 //   - no_probe[=<true|false>]: disable the one-time DRAM bandwidth probe used to pick the optimal
 //     worker count for memory-bound M==1 streaming ops (useful for small programs sensitive to
 //     temporary probe RSS). Can also be configured via GOMLX_GO_NO_PROBE (default: false).
@@ -156,6 +160,12 @@ func New(config string) (compute.Backend, error) {
 				return nil, err
 			}
 			b.UseConstantArena = enabled
+		case "activation_arena":
+			enabled, err := parseBoolOption(key, value, true)
+			if err != nil {
+				return nil, err
+			}
+			b.UseActivationArena = enabled
 		case "no_probe":
 			disabled, err := parseBoolOption(key, value, true)
 			if err != nil {
@@ -179,7 +189,7 @@ func New(config string) (compute.Backend, error) {
 					extraOptions = ", " + strings.Join(xslices.SortedKeys(KnownOptionsSetters), ", ")
 				}
 				return nil, errors.Errorf("unknown configuration option %q for the Go backend -- valid configuration options are: "+
-					"parallelism=#workers, intra_call_parallelism=#workers, num_executors=#executors, ops_sequential, ops_parallel, dependency_order, creation_order, no_ops, quantized_cache=<always|balanced|never>, constant_arena[=<true|false>], no_probe[=<true|false>], dram_workers=#workers%s; "+
+					"parallelism=#workers, intra_call_parallelism=#workers, num_executors=#executors, ops_sequential, ops_parallel, dependency_order, creation_order, no_ops, quantized_cache=<always|balanced|never>, constant_arena[=<true|false>], activation_arena[=<true|false>], no_probe[=<true|false>], dram_workers=#workers%s; "+
 					"see documentation in https://gomlx.github.io/docs/backends/#2-the-go-backend-go",
 					key, extraOptions)
 			}
@@ -293,10 +303,12 @@ func newDefaultBackend() *Backend {
 		OpsExecutionType:              OpsExecutionDynamic,
 		QuantizedCache:                QuantizedCacheBalanced,
 		UseConstantArena:              envutil.MustReadBool(envutil.GoBackendConstantArena, true),
+		UseActivationArena:            envutil.MustReadBool(envutil.GoBackendActivationArena, true),
 		NoProbe:                       envutil.MustReadBool(envutil.GoBackendNoProbe, false),
 		DRAMWorkersOverride:           max(envutil.MustReadInt(envutil.GoBackendDRAMWorkers, 0), 0),
 		ConstantArenaGCThresholdBytes: DefaultConstantArenaGCThresholdBytes,
 		constantArena:                 newConstantArena(),
+		activationArena:               newActivationArena(),
 	}
 	b.Scheduler = scheduler.New()
 	if simdarch.IsAVX512Allowed {
@@ -360,6 +372,15 @@ type Backend struct {
 
 	// constantArena manages off-heap mmap chunks when UseConstantArena is enabled.
 	constantArena *constantArena
+
+	// UseActivationArena controls whether transient execution activations and op scratch buffers
+	// (>= 64 KiB) are sub-allocated from a dynamic coalescing 2 MiB-aligned mmap + MADV_HUGEPAGE
+	// arena instead of per-size-bucket Go-heap buffer pools. Configured via "go:activation_arena"
+	// or GOMLX_GO_ACTIVATION_ARENA (default: true).
+	UseActivationArena bool
+
+	// activationArena manages off-heap coalescing activation slabs when UseActivationArena is enabled.
+	activationArena *activationArena
 
 	// Profiling runtime state (zero overhead when profileSession == nil).
 	profileSession     atomic.Pointer[profile.Session]
@@ -455,6 +476,9 @@ func (b *Backend) Finalize() {
 		}
 		if b.constantArena != nil {
 			b.constantArena.Finalize()
+		}
+		if b.activationArena != nil {
+			b.activationArena.Finalize()
 		}
 		if b.Scheduler != nil {
 			b.Scheduler.Close()
