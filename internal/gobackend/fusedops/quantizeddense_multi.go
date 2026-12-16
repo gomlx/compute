@@ -473,7 +473,7 @@ func execFusedMultiQuantizedDense(
 					p := backend.AllocConstantBytes(wCD, sib.numStrips*sib.stripBytes)
 					isIO := sib.origData.weightLayout == compute.DenseLayoutInputOutputs
 					unpackQuantLinearStrips(
-						backend, wBuf, isIO, wScales, wZPF32,
+						backend, wBuf, sib.origData.weightDType, isIO, wScales, wZPF32,
 						sib.origData.info.WeightScaleLayout, sib.origData.info.WeightZeroPointLayout,
 						K, sib.N, 0, sib.N, subBlockSize, quadsPerSubBlk, numSubBlocks, sib.panelFmt, p,
 					)
@@ -685,7 +685,7 @@ func execFusedMultiQuantizedDense(
 					chunkCols := min(colChunk, sib.N-nStart)
 					numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 					unpackQuantLinearStrips(
-						backend, wBuf, isIO, wScales, wZPF32,
+						backend, wBuf, sib.origData.weightDType, isIO, wScales, wZPF32,
 						sib.origData.info.WeightScaleLayout, sib.origData.info.WeightZeroPointLayout,
 						K, sib.N, nStart, chunkCols, subBlockSize, quadsPerSubBlk, numSubBlocks, sib.panelFmt,
 						panel[:numStrips*sib.stripBytes],

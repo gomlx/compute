@@ -1,5 +1,9 @@
 ## Next
 
+- 2026-12-17:
+  - `ops_fused.go`, `shapeinference`, `internal/gobackend/fusedops`, `support/backendtest`:
+    - Enabled `WeightQuantization.PackedDType` (`Int2`/`Uint2`/`Int4`/`Uint4` bit-packed in `Uint8` along the last axis) in `FusedQuantizedDense` and `FusedQuantizedDenseVJP` (`shapeinference/quantized_dense.go`, `gobackend/fusedops/quantizeddense*.go`), matching `QuantizedGather`'s `PackedDType` convention so backends without native sub-byte tensor `DType` or `Bitcast` support (e.g. `compute-onnx`, `compute-cuda`) can accept packed sub-byte weights directly without unpacking. Added shapeinference tests (`shapeinference/quantized_dense_test.go`) and `PackedDType_SubByteUint8` compliance tests (`support/backendtest/quantized_dense.go`).
+
 - 2026-12-16:
   - `internal/gobackend/scheduler`, `internal/gobackend/conv`, `support/envutil`:
     - Added **worker-affine partitioning with lock-free work-stealing fallback** to `Scheduler.ParallelizeChunks` (`internal/gobackend/scheduler/scheduler.go`, enabled by default; toggle: `GOMLX_GO_AFFINE_SCHED=0`) and `ParallelizeChunksGuided` for LLC-sharing multi-branch `Concat→1×1` layers (`> 24 MiB` aggregate input in `conv/nchwc.go:execConcat1x1`):

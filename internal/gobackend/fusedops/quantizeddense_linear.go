@@ -229,7 +229,7 @@ func execQuantizedDenseLinearIntMatmul(
 	wZPLayout := data.info.WeightZeroPointLayout
 
 	if data.weightLayout == compute.DenseLayoutInputOutputs {
-		reader := makeWeightRowReader(in.weight, N)
+		reader := makeWeightRowReaderWithDType(in.weight, data.weightDType, N)
 		numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 		accBufs := make([][]int32, numWorkers)
 		for i := range accBufs {
@@ -327,7 +327,7 @@ func execQuantizedDenseLinearIntMatmul(
 	}
 
 	// DenseLayoutOutputsInput: weight is [N, K].
-	reader := makeWeightRowReader(in.weight, K)
+	reader := makeWeightRowReaderWithDType(in.weight, data.weightDType, K)
 	numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 	var scratchRows [][]int8
 	if reader.needsScratch() {
@@ -478,7 +478,7 @@ func execQuantizedDenseLinearDynamicInt8(
 
 	// Execute integer accumulation using the dynamically quantized xQ & xScales.
 	if data.weightLayout == compute.DenseLayoutInputOutputs {
-		reader := makeWeightRowReader(wBuf, N)
+		reader := makeWeightRowReaderWithDType(wBuf, data.weightDType, N)
 		numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 		accBufs := make([][]int32, numWorkers)
 		for i := range accBufs {
@@ -554,7 +554,7 @@ func execQuantizedDenseLinearDynamicInt8(
 	}
 
 	// DenseLayoutOutputsInput: weight is [N, K].
-	reader := makeWeightRowReader(wBuf, K)
+	reader := makeWeightRowReaderWithDType(wBuf, data.weightDType, K)
 	numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 	var scratchRows [][]int8
 	if reader.needsScratch() {

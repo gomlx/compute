@@ -664,10 +664,15 @@ func FusedQuantizedDense(
 		cachePolicy = f.RawBuilder.Backend.QuantizedCache
 	}
 
+	logicalWeightDType := wNode.Shape.DType
+	if wqs.PackedDType != dtypes.InvalidDType {
+		logicalWeightDType = wqs.PackedDType
+	}
+
 	data := &nodeFusedQuantizedDense{
 		weightScheme:     wqs.Scheme,
 		weightGGMLType:   wqs.GGMLType,
-		weightDType:      wNode.Shape.DType,
+		weightDType:      logicalWeightDType,
 		weightLayout:     options.WeightLayout,
 		hasXQuant:        xqs != nil,
 		hasOutputQuant:   oqs != nil,
@@ -840,7 +845,7 @@ func configureQuantizedDenseCaching(
 			data.weightCachedBytes = int64(totalStrips) * int64(stripBytes)
 			data.weightCacheSig = fmt.Sprintf(
 				"QDLinearPanel(dt=%s,fmt=%d,layout=%v,K=%d,N=%d,kBlock=%d,sL=%+v,zpL=%+v,s=%s,zp=%s)",
-				wNode.Shape.DType, panelFmt, data.weightLayout, data.info.K, data.info.N, kBlock,
+				data.weightDType, panelFmt, data.weightLayout, data.info.K, data.info.N, kBlock,
 				data.info.WeightScaleLayout, data.info.WeightZeroPointLayout, sSig, zpSig,
 			)
 		}
@@ -866,7 +871,7 @@ func configureQuantizedDenseCaching(
 		} else {
 			data.weightCacheSig = fmt.Sprintf(
 				"QDLinearFloatMatmul(scheme=%v,dt=%s,layout=%v,K=%d,N=%d,sL=%+v,zpL=%+v,s=%s,zp=%s)",
-				data.weightScheme, wNode.Shape.DType, layout, data.info.K, data.info.N,
+				data.weightScheme, data.weightDType, layout, data.info.K, data.info.N,
 				data.info.WeightScaleLayout, data.info.WeightZeroPointLayout, sSig, zpSig,
 			)
 		}

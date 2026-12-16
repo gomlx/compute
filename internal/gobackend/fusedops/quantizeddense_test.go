@@ -911,23 +911,23 @@ func TestQuantizedFloatChunkedMatmul(t *testing.T) {
 					zpL := info.WeightZeroPointLayout
 					if layout == compute.DenseLayoutInputOutputs {
 						if err := execQuantizedVJPInputOutputsMatmul(be, dZ, dxSingle, M, K, N, 0, func(k0, k1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, k0, k1, N, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, k0, k1, N, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 						if err := execQuantizedVJPInputOutputsMatmul(be, dZ, dxChunked, M, K, N, 256, func(k0, k1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, k0, k1, N, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, k0, k1, N, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 					} else {
 						if err := execQuantizedVJPOutputsInputMatmul(be, dZ, dxSingle, M, K, N, 0, func(n0, n1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, n0, n1, K, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, n0, n1, K, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 						if err := execQuantizedVJPOutputsInputMatmul(be, dZ, dxChunked, M, K, N, 256, func(n0, n1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, n0, n1, K, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, n0, n1, K, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}

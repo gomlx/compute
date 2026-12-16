@@ -524,10 +524,12 @@ type Quantization struct {
 	QuantizedDType dtypes.DType
 
 	// PackedDType optionally specifies the logical sub-byte integer dtype (Int2, Uint2, Int4, or Uint4)
-	// when the primary quantized tensor (e.g., x in QuantizedGather) is stored bit-packed in Uint8
-	// (shape [vocabSize, K / ValuesPerStorageUnit] with low bits first). Allows backends without native
-	// sub-byte dtype support to store and gather packed Uint8 rows without unpacking the whole table.
-	// Unused (must be InvalidDType) when the tensor already has a sub-byte/8-bit DType or for QuantGGML.
+	// when the primary quantized tensor (e.g., x in QuantizedGather or weight in FusedQuantizedDense /
+	// FusedQuantizedDenseVJP) is stored bit-packed in Uint8 along its last axis (shape [d0, d1 /
+	// ValuesPerStorageUnit] with low bits first). Allows backends without native sub-byte dtype or
+	// Bitcast support (e.g. ONNX Runtime, CUDA) to pass packed Uint8 sub-byte weights directly without
+	// unpacking the full tensor. Unused (must be InvalidDType) when the tensor already has a
+	// sub-byte/8-bit DType, for QuantGGML, or for XQuantization/OutputQuantization.
 	PackedDType dtypes.DType
 }
 
