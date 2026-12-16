@@ -11,6 +11,12 @@ import (
 	"github.com/gomlx/compute/internal/gobackend"
 )
 
+var (
+	dwEvenIdx16 = [16]uint32{0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30}
+	dwOddIdx16  = [16]uint32{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31}
+	dwDeintIdx8 = [8]uint32{0, 1, 4, 5, 2, 3, 6, 7}
+)
+
 func init() {
 	if gobackend.IsAVX512Allowed {
 		reduceWindowNCHWRowStride1Fn = reduceWindowNCHWRowStride1AVX512

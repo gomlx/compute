@@ -4,6 +4,7 @@ package backendtest
 
 import (
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/gomlx/compute"
@@ -513,12 +514,13 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 	}
 
 	var benchIdx int
+outerLoop:
 	for benchIdx < len(benchCases) {
 		benchCase := benchCases[benchIdx]
 		for benchCase.model == "" {
 			benchIdx++
 			if benchIdx >= len(benchCases) {
-				return
+				break outerLoop
 			}
 			benchCase = benchCases[benchIdx]
 		}
@@ -578,6 +580,521 @@ func BenchmarkConvGeneral(b *testing.B, backend compute.Backend) {
 					elapsed := b.Elapsed()
 					if flops > 0 && elapsed > 0 && b.N > 0 {
 						gflops := (flops * float64(b.N)) / (elapsed.Seconds() * 1e9)
+						b.ReportMetric(gflops, "GFlops/s")
+					}
+				})
+			}
+		})
+	}
+
+	benchmarkConvGeneralVisionNCHW(b, backend, axes2DFwdNCHW)
+}
+
+type visionConvAct uint8
+
+const (
+	visionActNone visionConvAct = iota
+	visionActRelu
+	visionActRelu6
+)
+
+// visionConvBuilder tracks cumulative convolution FLOPs and builds realistic NCHW
+// inference layers with constant weights/biases, optional residual adds, and ReLU/ReLU6.
+type visionConvBuilder struct {
+	f          compute.Function
+	axes       compute.ConvolveAxesConfig
+	zeroScalar compute.Value
+	sixScalar  compute.Value
+	totalFlops float64
+}
+
+func (vb *visionConvBuilder) initScalars() error {
+	if vb.zeroScalar != nil {
+		return nil
+	}
+	var err error
+	vb.zeroScalar, err = vb.f.Constant([]float32{0})
+	if err != nil {
+		return err
+	}
+	vb.sixScalar, err = vb.f.Constant([]float32{6})
+	return err
+}
+
+func scaledRandomFloat32(n int, scale float32) []float32 {
+	data := randomFloat32(n)
+	for i := range data {
+		data[i] *= scale
+	}
+	return data
+}
+
+func (vb *visionConvBuilder) convLayer(
+	x compute.Value, inShape shapes.Shape,
+	outC, kH, kW, stride, pad, groups int,
+	act visionConvAct, residual compute.Value,
+) (compute.Value, shapes.Shape, error) {
+	inC := inShape.Dimensions[1]
+	inCPerGroup := inC / groups
+	kernelShape := shapes.Make(dtypes.Float32, outC, inCPerGroup, kH, kW)
+	fanIn := float64(inCPerGroup * kH * kW)
+	scale := float32(1.0 / math.Sqrt(fanIn))
+
+	w, err := vb.f.Constant(scaledRandomFloat32(kernelShape.Size(), scale), kernelShape.Dimensions...)
+	if err != nil {
+		return nil, shapes.Shape{}, err
+	}
+	bias, err := vb.f.Constant(scaledRandomFloat32(outC, 0.05), 1, outC, 1, 1)
+	if err != nil {
+		return nil, shapes.Shape{}, err
+	}
+
+	strides := []int{stride, stride}
+	paddings := [][2]int{{pad, pad}, {pad, pad}}
+	y, err := vb.f.ConvGeneral(x, w, vb.axes, strides, paddings, nil, nil, groups, 1)
+	if err != nil {
+		return nil, shapes.Shape{}, err
+	}
+	outShape, err := shapeinference.ConvGeneral(inShape, kernelShape, vb.axes, strides, paddings, nil, nil, groups, 1)
+	if err != nil {
+		return nil, shapes.Shape{}, err
+	}
+	vb.totalFlops += float64(2 * outShape.Size() * kH * kW * inCPerGroup)
+
+	y, err = vb.f.Add(y, bias)
+	if err != nil {
+		return nil, shapes.Shape{}, err
+	}
+	if residual != nil {
+		y, err = vb.f.Add(y, residual)
+		if err != nil {
+			return nil, shapes.Shape{}, err
+		}
+	}
+
+	switch act {
+	case visionActRelu:
+		actY, actErr := vb.f.FusedActivation(y, compute.ActivationConfig{Type: compute.ActivationRelu})
+		if errors.Is(actErr, compute.ErrNotImplemented) {
+			if err := vb.initScalars(); err != nil {
+				return nil, shapes.Shape{}, err
+			}
+			actY, actErr = vb.f.Max(y, vb.zeroScalar)
+		}
+		if actErr != nil {
+			return nil, shapes.Shape{}, actErr
+		}
+		y = actY
+	case visionActRelu6:
+		if err := vb.initScalars(); err != nil {
+			return nil, shapes.Shape{}, err
+		}
+		y, err = vb.f.Clamp(vb.zeroScalar, y, vb.sixScalar)
+		if err != nil {
+			return nil, shapes.Shape{}, err
+		}
+	}
+	return y, outShape, nil
+}
+
+// benchmarkConvGeneralVisionNCHW runs representative multi-layer NCHW inference benchmarks
+// modeled after MobileNetV2, MobileNetV4-Small, and HGNetV2-B4:
+//   - Constant weights and biases (allowing weight pre-packing and Conv+Bias+Act fusion),
+//   - Chained layers (amortizing internal layout conversions such as NCHW <-> NCHW16c and
+//     exercising intermediate buffer pooling),
+//   - Spatial ReduceSum(axes=[2,3]) output (matching GlobalAveragePool and avoiding per-iteration
+//     page-fault overhead from finalizing huge intermediate feature maps).
+func benchmarkConvGeneralVisionNCHW(b *testing.B, backend compute.Backend, axes compute.ConvolveAxesConfig) {
+	type visionBenchCase struct {
+		group      string
+		name       string
+		inputShape shapes.Shape
+		build      func(vb *visionConvBuilder, x compute.Value, inShape shapes.Shape) (compute.Value, error)
+	}
+
+	cases := []visionBenchCase{
+		// Group 1: VisionOps_NCHW — isolated op-family chains (4x or 3x downsampling chains).
+		{
+			group:      "VisionOps_NCHW",
+			name:       "Conv3x3_S1_4x:16x48x72x72",
+			inputShape: shapes.Make(dtypes.Float32, 16, 48, 72, 72),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 4 {
+					x, s, err = vb.convLayer(x, s, 48, 3, 3, 1, 1, 1, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "Conv3x3_S1_4x:16x96x36x36",
+			inputShape: shapes.Make(dtypes.Float32, 16, 96, 36, 36),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 4 {
+					x, s, err = vb.convLayer(x, s, 96, 3, 3, 1, 1, 1, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "Conv3x3_S2_Chain:16x3x224x224",
+			inputShape: shapes.Make(dtypes.Float32, 16, 3, 224, 224),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				// MobileNetV4-Small stem + strided 3x3 downsampling stages: 3->32->32->96.
+				for _, outC := range []int{32, 32, 96} {
+					x, s, err = vb.convLayer(x, s, outC, 3, 3, 2, 1, 1, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "DW3x3_S1_4x:16x32x112x112",
+			inputShape: shapes.Make(dtypes.Float32, 16, 32, 112, 112),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 4 {
+					x, s, err = vb.convLayer(x, s, 32, 3, 3, 1, 1, 32, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "DW3x3_S1_4x:16x144x56x56",
+			inputShape: shapes.Make(dtypes.Float32, 16, 144, 56, 56),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 4 {
+					x, s, err = vb.convLayer(x, s, 144, 3, 3, 1, 1, 144, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "DW3x3_S1_4x:16x384x14x14",
+			inputShape: shapes.Make(dtypes.Float32, 16, 384, 14, 14),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 4 {
+					x, s, err = vb.convLayer(x, s, 384, 3, 3, 1, 1, 384, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "DW3x3_S2_Chain:16x144x56x56",
+			inputShape: shapes.Make(dtypes.Float32, 16, 144, 56, 56),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				// 56x56 -> 28x28 -> 14x14 -> 7x7 strided depthwise chain.
+				for range 3 {
+					x, s, err = vb.convLayer(x, s, 144, 3, 3, 2, 1, 144, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "DW5x5_S1_4x:16x192x18x18",
+			inputShape: shapes.Make(dtypes.Float32, 16, 192, 18, 18),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 4 {
+					x, s, err = vb.convLayer(x, s, 192, 5, 5, 1, 2, 192, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "Pointwise1x1_4x:16x112x112_16to96",
+			inputShape: shapes.Make(dtypes.Float32, 16, 16, 112, 112),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for _, outC := range []int{96, 16, 96, 16} {
+					x, s, err = vb.convLayer(x, s, outC, 1, 1, 1, 0, 1, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "Pointwise1x1_4x:16x56x56_24to144",
+			inputShape: shapes.Make(dtypes.Float32, 16, 24, 56, 56),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for _, outC := range []int{144, 24, 144, 24} {
+					x, s, err = vb.convLayer(x, s, outC, 1, 1, 1, 0, 1, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "Pointwise1x1_4x:16x14x14_64to384",
+			inputShape: shapes.Make(dtypes.Float32, 16, 64, 14, 14),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for _, outC := range []int{384, 64, 384, 64} {
+					x, s, err = vb.convLayer(x, s, outC, 1, 1, 1, 0, 1, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+		{
+			group:      "VisionOps_NCHW",
+			name:       "Pointwise1x1_4x:16x18x18_192to384",
+			inputShape: shapes.Make(dtypes.Float32, 16, 192, 18, 18),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for _, outC := range []int{384, 192, 384, 192} {
+					x, s, err = vb.convLayer(x, s, outC, 1, 1, 1, 0, 1, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, nil
+			},
+		},
+
+		// Group 2: VisionBlocks_NCHW — full multi-op building blocks matching real models.
+		{
+			group:      "VisionBlocks_NCHW",
+			name:       "MobileNetV2_IRB_Downsample:16x16x112x112",
+			inputShape: shapes.Make(dtypes.Float32, 16, 16, 112, 112),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				x, s, err = vb.convLayer(x, s, 96, 1, 1, 1, 0, 1, visionActRelu6, nil)
+				if err != nil {
+					return nil, err
+				}
+				x, s, err = vb.convLayer(x, s, 96, 3, 3, 2, 1, 96, visionActRelu6, nil)
+				if err != nil {
+					return nil, err
+				}
+				x, _, err = vb.convLayer(x, s, 24, 1, 1, 1, 0, 1, visionActNone, nil)
+				return x, err
+			},
+		},
+		{
+			group:      "VisionBlocks_NCHW",
+			name:       "MobileNetV2_IRB_Residual_2x:16x24x56x56",
+			inputShape: shapes.Make(dtypes.Float32, 16, 24, 56, 56),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 2 {
+					res := x
+					h, hs, err := vb.convLayer(x, s, 144, 1, 1, 1, 0, 1, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+					h, hs, err = vb.convLayer(h, hs, 144, 3, 3, 1, 1, 144, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+					x, s, err = vb.convLayer(h, hs, 24, 1, 1, 1, 0, 1, visionActNone, res)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, err
+			},
+		},
+		{
+			group:      "VisionBlocks_NCHW",
+			name:       "MobileNetV2_IRB_Residual_3x:16x64x14x14",
+			inputShape: shapes.Make(dtypes.Float32, 16, 64, 14, 14),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 3 {
+					res := x
+					h, hs, err := vb.convLayer(x, s, 384, 1, 1, 1, 0, 1, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+					h, hs, err = vb.convLayer(h, hs, 384, 3, 3, 1, 1, 384, visionActRelu6, nil)
+					if err != nil {
+						return nil, err
+					}
+					x, s, err = vb.convLayer(h, hs, 64, 1, 1, 1, 0, 1, visionActNone, res)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, err
+			},
+		},
+		{
+			group:      "VisionBlocks_NCHW",
+			name:       "MobileNetV4_UIB_Residual_2x:16x64x28x28",
+			inputShape: shapes.Make(dtypes.Float32, 16, 64, 28, 28),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				var err error
+				for range 2 {
+					res := x
+					h, hs, err := vb.convLayer(x, s, 64, 3, 3, 1, 1, 64, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+					h, hs, err = vb.convLayer(h, hs, 192, 1, 1, 1, 0, 1, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+					h, hs, err = vb.convLayer(h, hs, 192, 5, 5, 1, 2, 192, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+					x, s, err = vb.convLayer(h, hs, 64, 1, 1, 1, 0, 1, visionActNone, res)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return x, err
+			},
+		},
+		{
+			group:      "VisionBlocks_NCHW",
+			name:       "HGNetV2_Block_Stage1:16x48x72x72",
+			inputShape: shapes.Make(dtypes.Float32, 16, 32, 72, 72),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				// Entry 1x1 projection (matching HGNetV2 stem4: 32->48) so all 7 Concat inputs
+				// come from conv outputs and stay in the backend's internal blocked layout.
+				cur, curS, err := vb.convLayer(x, s, 48, 1, 1, 1, 0, 1, visionActRelu, nil)
+				if err != nil {
+					return nil, err
+				}
+				feats := make([]compute.Value, 0, 7)
+				feats = append(feats, cur)
+				for range 6 {
+					cur, curS, err = vb.convLayer(cur, curS, 48, 3, 3, 1, 1, 1, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+					feats = append(feats, cur)
+				}
+				cat, err := vb.f.Concatenate(1, feats...)
+				if err != nil {
+					return nil, err
+				}
+				catS := shapes.Make(dtypes.Float32, 16, 48*7, 72, 72)
+				h, hs, err := vb.convLayer(cat, catS, 64, 1, 1, 1, 0, 1, visionActRelu, nil)
+				if err != nil {
+					return nil, err
+				}
+				h, _, err = vb.convLayer(h, hs, 128, 1, 1, 1, 0, 1, visionActRelu, nil)
+				return h, err
+			},
+		},
+		{
+			group:      "VisionBlocks_NCHW",
+			name:       "HGNetV2_Block_Stage2:16x96x36x36",
+			inputShape: shapes.Make(dtypes.Float32, 16, 128, 72, 72),
+			build: func(vb *visionConvBuilder, x compute.Value, s shapes.Shape) (compute.Value, error) {
+				// Entry strided depthwise downsample (matching HGNetV2 stage2 downsample: 128ch 72->36)
+				// followed by 6x 3x3 convs (128->96, then 5x 96->96) + Concat + 1x1 aggregation.
+				cur, curS, err := vb.convLayer(x, s, 128, 3, 3, 2, 1, 128, visionActNone, nil)
+				if err != nil {
+					return nil, err
+				}
+				feats := make([]compute.Value, 0, 7)
+				feats = append(feats, cur)
+				for range 6 {
+					cur, curS, err = vb.convLayer(cur, curS, 96, 3, 3, 1, 1, 1, visionActRelu, nil)
+					if err != nil {
+						return nil, err
+					}
+					feats = append(feats, cur)
+				}
+				cat, err := vb.f.Concatenate(1, feats...)
+				if err != nil {
+					return nil, err
+				}
+				catS := shapes.Make(dtypes.Float32, 16, 128+96*6, 36, 36)
+				h, hs, err := vb.convLayer(cat, catS, 128, 1, 1, 1, 0, 1, visionActRelu, nil)
+				if err != nil {
+					return nil, err
+				}
+				h, _, err = vb.convLayer(h, hs, 256, 1, 1, 1, 0, 1, visionActRelu, nil)
+				return h, err
+			},
+		},
+	}
+
+	for _, groupName := range []string{"VisionOps_NCHW", "VisionBlocks_NCHW"} {
+		b.Run(groupName, func(b *testing.B) {
+			for _, tc := range cases {
+				if tc.group != groupName {
+					continue
+				}
+				inData := randomFloat32(tc.inputShape.Size())
+				b.Run(tc.name, func(b *testing.B) {
+					var totalFlops float64
+					be, err := newBenchExec(
+						backend,
+						[]shapes.Shape{tc.inputShape},
+						[]any{inData},
+						func(f compute.Function, params []compute.Value) (compute.Value, error) {
+							vb := &visionConvBuilder{f: f, axes: axes}
+							y, err := tc.build(vb, params[0], tc.inputShape)
+							if err != nil {
+								return nil, err
+							}
+							totalFlops = vb.totalFlops
+							return f.ReduceSum(y, 2, 3)
+						},
+					)
+					if err != nil {
+						if errors.Is(err, compute.ErrNotImplemented) {
+							b.Skipf("Skipping benchmark %s: %+v", tc.name, err)
+						}
+						b.Fatalf("Failed to create benchmark %s: %+v", tc.name, err)
+					}
+
+					be.run(b)
+
+					elapsed := b.Elapsed()
+					if totalFlops > 0 && elapsed > 0 && b.N > 0 {
+						gflops := (totalFlops * float64(b.N)) / (elapsed.Seconds() * 1e9)
 						b.ReportMetric(gflops, "GFlops/s")
 					}
 				})

@@ -62,7 +62,7 @@ func execReduceWindowChannelsFirstFloat32(
 
 	inPlaneStride := inH * inW
 	outPlaneStride := outH * outW
-	xIntStart, xIntEnd := interiorOutRange(outW, inW, winW, strideW, padLeft, 1)
+	xIntStart, xIntEnd := reduceWindowInteriorOutRange(outW, inW, winW, strideW, padLeft)
 
 	var initVal float32
 	switch reductionType { //nolint:exhaustive
@@ -260,4 +260,19 @@ func reduceWindowNCHWRowInteriorScalar(
 			outRow[outX] = acc
 		}
 	}
+}
+
+func reduceWindowInteriorOutRange(outDim, inDim, win, stride, pad int) (outStart, outEnd int) {
+	if pad > 0 {
+		outStart = min(outDim, (pad+stride-1)/stride)
+	}
+	limit := inDim - win + pad
+	if limit < 0 {
+		return outStart, outStart
+	}
+	outEnd = min(outDim, limit/stride+1)
+	if outEnd < outStart {
+		outEnd = outStart
+	}
+	return outStart, outEnd
 }
