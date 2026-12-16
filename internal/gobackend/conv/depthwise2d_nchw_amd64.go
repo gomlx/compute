@@ -8,6 +8,7 @@ import (
 	"simd/archsimd"
 
 	"github.com/gomlx/compute/internal/gobackend"
+	"github.com/gomlx/compute/support/simdmath"
 )
 
 func init() {
@@ -197,7 +198,7 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 				}
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x8Part(resRow)
+				vr, _ := simdmath.LoadFloat32x8Part(resRow)
 				acc = acc.Add(vr)
 			}
 			applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow)
@@ -277,7 +278,7 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 				}
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x16Part(resRow)
+				vr, _ := simdmath.LoadFloat32x16Part(resRow)
 				acc = acc.Add(vr)
 			}
 			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow)
@@ -441,7 +442,7 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 				}
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x16Part(resRow[x:])
+				vr, _ := simdmath.LoadFloat32x16Part(resRow[x:])
 				acc = acc.Add(vr)
 			}
 			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:])
@@ -527,7 +528,7 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 				}
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x8Part(resRow)
+				vr, _ := simdmath.LoadFloat32x8Part(resRow)
 				acc = acc.Add(vr)
 			}
 			applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow)
@@ -606,7 +607,7 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 				}
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x16Part(resRow)
+				vr, _ := simdmath.LoadFloat32x16Part(resRow)
 				acc = acc.Add(vr)
 			}
 			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow)
@@ -703,7 +704,7 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 				}
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x16Part(resRow[x:])
+				vr, _ := simdmath.LoadFloat32x16Part(resRow[x:])
 				acc = acc.Add(vr)
 			}
 			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:])
@@ -816,7 +817,7 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 					}
 				}
 				if hasRes {
-					vr, _ := archsimd.LoadFloat32x8Part(resRow[x:])
+					vr, _ := simdmath.LoadFloat32x8Part(resRow[x:])
 					acc = acc.Add(vr)
 				}
 				applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow[x:])
@@ -919,7 +920,7 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 				}
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x8Part(resRow[x:])
+				vr, _ := simdmath.LoadFloat32x8Part(resRow[x:])
 				acc = acc.Add(vr)
 			}
 			applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow[x:])

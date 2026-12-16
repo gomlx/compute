@@ -140,6 +140,11 @@ func conv2DDepthwiseNCHW3x3Stride1AVX512(
 		xIntStart = outW
 		xIntEnd = outW
 	}
+	if xIntEnd-xIntStart < 16 {
+		conv2DDepthwiseNCHW3x3Stride1AVX2(inPlane, kerPlane, outPlane, inH, inW, outH, outW, strideH, padTop, padLeft, post)
+		return
+	}
+	canOverlap := !hasRes || unsafe.SliceData(outPlane) != unsafe.SliceData(post.resPlane)
 
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
@@ -171,6 +176,7 @@ func conv2DDepthwiseNCHW3x3Stride1AVX512(
 				outRow[x] = applyDWPostOpScalar(acc, post, hasRes, resRow, x)
 			}
 
+			x := xIntStart
 			if xIntStart < xIntEnd {
 				p0 := unsafe.Pointer(unsafe.SliceData(r0))
 				p1 := unsafe.Pointer(unsafe.SliceData(r1))
@@ -181,7 +187,6 @@ func conv2DDepthwiseNCHW3x3Stride1AVX512(
 					pRes = unsafe.Pointer(unsafe.SliceData(resRow))
 				}
 
-				x := xIntStart
 				for ; x+32 <= xIntEnd; x += 32 {
 					ix := x - padLeft
 					off0 := uintptr(ix) * 4
@@ -249,36 +254,36 @@ func conv2DDepthwiseNCHW3x3Stride1AVX512(
 					}
 					applyDWPostOp16(acc, actKind, vLo, vHi).StoreArray((*[16]float32)(unsafe.Add(pOut, xOff)))
 				}
-				if x < xIntEnd {
-					rem := xIntEnd - x
-					ix := x - padLeft
-					v, _ := archsimd.LoadFloat32x16Part(r0[ix : ix+rem])
-					acc := v.MulAdd(w00, vInit)
-					v, _ = archsimd.LoadFloat32x16Part(r0[ix+1 : ix+1+rem])
-					acc = v.MulAdd(w01, acc)
-					v, _ = archsimd.LoadFloat32x16Part(r0[ix+2 : ix+2+rem])
-					acc = v.MulAdd(w02, acc)
-					v, _ = archsimd.LoadFloat32x16Part(r1[ix : ix+rem])
-					acc = v.MulAdd(w10, acc)
-					v, _ = archsimd.LoadFloat32x16Part(r1[ix+1 : ix+1+rem])
-					acc = v.MulAdd(w11, acc)
-					v, _ = archsimd.LoadFloat32x16Part(r1[ix+2 : ix+2+rem])
-					acc = v.MulAdd(w12, acc)
-					v, _ = archsimd.LoadFloat32x16Part(r2[ix : ix+rem])
-					acc = v.MulAdd(w20, acc)
-					v, _ = archsimd.LoadFloat32x16Part(r2[ix+1 : ix+1+rem])
-					acc = v.MulAdd(w21, acc)
-					v, _ = archsimd.LoadFloat32x16Part(r2[ix+2 : ix+2+rem])
-					acc = v.MulAdd(w22, acc)
+				if x < xIntEnd && canOverlap {
+					xLast := xIntEnd - 16
+					ix := xLast - padLeft
+					off0 := uintptr(ix) * 4
+					off1 := uintptr(ix+1) * 4
+					off2 := uintptr(ix+2) * 4
+
+					a0 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p0, off0))).MulAdd(w00, vInit)
+					a0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p0, off1))).MulAdd(w01, a0)
+					a0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p0, off2))).MulAdd(w02, a0)
+
+					b0 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p1, off0))).Mul(w10)
+					b0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p1, off1))).MulAdd(w11, b0)
+					b0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p1, off2))).MulAdd(w12, b0)
+
+					c0 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p2, off0))).Mul(w20)
+					c0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p2, off1))).MulAdd(w21, c0)
+					c0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p2, off2))).MulAdd(w22, c0)
+
+					acc := a0.Add(b0).Add(c0)
+					xOff := uintptr(xLast) * 4
 					if hasRes {
-						vr, _ := archsimd.LoadFloat32x16Part(resRow[x:xIntEnd])
-						acc = acc.Add(vr)
+						acc = acc.Add(archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(pRes, xOff))))
 					}
-					applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:xIntEnd])
+					applyDWPostOp16(acc, actKind, vLo, vHi).StoreArray((*[16]float32)(unsafe.Add(pOut, xOff)))
+					x = xIntEnd
 				}
 			}
 
-			for x := xIntEnd; x < outW; x++ {
+			for ; x < outW; x++ {
 				ix := x - padLeft
 				acc := bias
 				if ix >= 0 && ix < inW {
@@ -321,46 +326,26 @@ func conv2DDepthwiseNCHW3x3Stride1AVX512(
 			}
 			applyDWPostOp16(acc, actKind, vLo, vHi).Store(outRow[x:])
 		}
-		if x < xIntEnd {
-			rem := xIntEnd - x
-			ix := x - padLeft
+		if x < xIntEnd && canOverlap {
+			xLast := xIntEnd - 16
+			ix := xLast - padLeft
 			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				r := inPlane[(yStart+ky)*inW : (yStart+ky+1)*inW]
-				v, _ := archsimd.LoadFloat32x16Part(r[ix : ix+rem])
-				acc = v.MulAdd(wRows[ky][0], acc)
-				v, _ = archsimd.LoadFloat32x16Part(r[ix+1 : ix+1+rem])
-				acc = v.MulAdd(wRows[ky][1], acc)
-				v, _ = archsimd.LoadFloat32x16Part(r[ix+2 : ix+2+rem])
-				acc = v.MulAdd(wRows[ky][2], acc)
+				acc = archsimd.LoadFloat32x16(r[ix:]).MulAdd(wRows[ky][0], acc)
+				acc = archsimd.LoadFloat32x16(r[ix+1:]).MulAdd(wRows[ky][1], acc)
+				acc = archsimd.LoadFloat32x16(r[ix+2:]).MulAdd(wRows[ky][2], acc)
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x16Part(resRow[x:xIntEnd])
-				acc = acc.Add(vr)
+				acc = acc.Add(archsimd.LoadFloat32x16(resRow[xLast:]))
 			}
-			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:xIntEnd])
+			applyDWPostOp16(acc, actKind, vLo, vHi).Store(outRow[xLast:])
+			x = xIntEnd
 		}
-		for x := xIntEnd; x < outW; x++ {
+		for ; x < outW; x++ {
 			outRow[x] = dw3x3ScalarPixel(inPlane, kerPlane, inW, yStart, kyStart, kyEnd, x-padLeft, bias, post, hasRes, resRow, x)
 		}
 	}
-}
-
-func loadDeint3x3TailAVX512(
-	r []float32, ix, rem int,
-	evenIdx, oddIdx archsimd.Uint32x16,
-) (vEven, vOdd, vEven2 archsimd.Float32x16) {
-	need := 2 * rem
-	if need <= 16 {
-		v0, _ := archsimd.LoadFloat32x16Part(r[ix : ix+need])
-		v2, _ := archsimd.LoadFloat32x16Part(r[ix+2 : ix+need+1])
-		return v0.ConcatPermute(v0, evenIdx), v0.ConcatPermute(v0, oddIdx), v2.ConcatPermute(v2, evenIdx)
-	}
-	v0 := archsimd.LoadFloat32x16(r[ix:])
-	v1, _ := archsimd.LoadFloat32x16Part(r[ix+16 : ix+need])
-	v2 := archsimd.LoadFloat32x16(r[ix+2:])
-	v3, _ := archsimd.LoadFloat32x16Part(r[ix+18 : ix+need+1])
-	return v0.ConcatPermute(v1, evenIdx), v0.ConcatPermute(v1, oddIdx), v2.ConcatPermute(v3, evenIdx)
 }
 
 func conv2DDepthwiseNCHW3x3Stride2AVX512(
@@ -404,6 +389,11 @@ func conv2DDepthwiseNCHW3x3Stride2AVX512(
 		xIntStart = outW
 		xIntEnd = outW
 	}
+	if xIntEnd-xIntStart < 16 {
+		conv2DDepthwiseNCHW3x3Stride2AVX2(inPlane, kerPlane, outPlane, inH, inW, outH, outW, strideH, padTop, padLeft, post)
+		return
+	}
+	canOverlap := !hasRes || unsafe.SliceData(outPlane) != unsafe.SliceData(post.resPlane)
 
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
@@ -433,6 +423,7 @@ func conv2DDepthwiseNCHW3x3Stride2AVX512(
 				outRow[x] = applyDWPostOpScalar(acc, post, hasRes, resRow, x)
 			}
 
+			x := xIntStart
 			if xIntStart < xIntEnd {
 				p0 := unsafe.Pointer(unsafe.SliceData(r0))
 				p1 := unsafe.Pointer(unsafe.SliceData(r1))
@@ -443,7 +434,6 @@ func conv2DDepthwiseNCHW3x3Stride2AVX512(
 					pRes = unsafe.Pointer(unsafe.SliceData(resRow))
 				}
 
-				x := xIntStart
 				for ; x+16 <= xIntEnd; x += 16 {
 					ix := 2*x - padLeft
 					off0 := uintptr(ix) * 4
@@ -486,63 +476,50 @@ func conv2DDepthwiseNCHW3x3Stride2AVX512(
 					}
 					applyDWPostOp16(acc, actKind, vLo, vHi).StoreArray((*[16]float32)(unsafe.Add(pOut, xOff)))
 				}
-				if x < xIntEnd {
-					rem := xIntEnd - x
-					ix := 2*x - padLeft
-					need := 2 * rem
-					var acc archsimd.Float32x16
-					if need <= 16 {
-						v0, _ := archsimd.LoadFloat32x16Part(r0[ix : ix+need])
-						v2, _ := archsimd.LoadFloat32x16Part(r0[ix+2 : ix+need+1])
-						acc = v0.ConcatPermute(v0, evenIdx).MulAdd(w00, vInit)
-						acc = v0.ConcatPermute(v0, oddIdx).MulAdd(w01, acc)
-						acc = v2.ConcatPermute(v2, evenIdx).MulAdd(w02, acc)
+				if x < xIntEnd && canOverlap {
+					xLast := xIntEnd - 16
+					ix := 2*xLast - padLeft
+					off0 := uintptr(ix) * 4
+					off1 := uintptr(ix+16) * 4
 
-						v0, _ = archsimd.LoadFloat32x16Part(r1[ix : ix+need])
-						v2, _ = archsimd.LoadFloat32x16Part(r1[ix+2 : ix+need+1])
-						acc = v0.ConcatPermute(v0, evenIdx).MulAdd(w10, acc)
-						acc = v0.ConcatPermute(v0, oddIdx).MulAdd(w11, acc)
-						acc = v2.ConcatPermute(v2, evenIdx).MulAdd(w12, acc)
+					v0 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p0, off0)))
+					v1 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p0, off1)))
+					vEven := v0.ConcatPermute(v1, evenIdx)
+					vOdd := v0.ConcatPermute(v1, oddIdx)
+					vLast := archsimd.BroadcastFloat32x16(r0[ix+32])
+					a0 := vEven.MulAdd(w00, vInit)
+					a0 = vOdd.MulAdd(w01, a0)
+					a0 = vEven.ConcatPermute(vLast, shift1Idx).MulAdd(w02, a0)
 
-						v0, _ = archsimd.LoadFloat32x16Part(r2[ix : ix+need])
-						v2, _ = archsimd.LoadFloat32x16Part(r2[ix+2 : ix+need+1])
-						acc = v0.ConcatPermute(v0, evenIdx).MulAdd(w20, acc)
-						acc = v0.ConcatPermute(v0, oddIdx).MulAdd(w21, acc)
-						acc = v2.ConcatPermute(v2, evenIdx).MulAdd(w22, acc)
-					} else {
-						v0 := archsimd.LoadFloat32x16(r0[ix:])
-						v1, _ := archsimd.LoadFloat32x16Part(r0[ix+16 : ix+need])
-						v2 := archsimd.LoadFloat32x16(r0[ix+2:])
-						v3, _ := archsimd.LoadFloat32x16Part(r0[ix+18 : ix+need+1])
-						acc = v0.ConcatPermute(v1, evenIdx).MulAdd(w00, vInit)
-						acc = v0.ConcatPermute(v1, oddIdx).MulAdd(w01, acc)
-						acc = v2.ConcatPermute(v3, evenIdx).MulAdd(w02, acc)
+					v0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p1, off0)))
+					v1 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p1, off1)))
+					vEven = v0.ConcatPermute(v1, evenIdx)
+					vOdd = v0.ConcatPermute(v1, oddIdx)
+					vLast = archsimd.BroadcastFloat32x16(r1[ix+32])
+					a1 := vEven.Mul(w10)
+					a1 = vOdd.MulAdd(w11, a1)
+					a1 = vEven.ConcatPermute(vLast, shift1Idx).MulAdd(w12, a1)
 
-						v0 = archsimd.LoadFloat32x16(r1[ix:])
-						v1, _ = archsimd.LoadFloat32x16Part(r1[ix+16 : ix+need])
-						v2 = archsimd.LoadFloat32x16(r1[ix+2:])
-						v3, _ = archsimd.LoadFloat32x16Part(r1[ix+18 : ix+need+1])
-						acc = v0.ConcatPermute(v1, evenIdx).MulAdd(w10, acc)
-						acc = v0.ConcatPermute(v1, oddIdx).MulAdd(w11, acc)
-						acc = v2.ConcatPermute(v3, evenIdx).MulAdd(w12, acc)
+					v0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p2, off0)))
+					v1 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(p2, off1)))
+					vEven = v0.ConcatPermute(v1, evenIdx)
+					vOdd = v0.ConcatPermute(v1, oddIdx)
+					vLast = archsimd.BroadcastFloat32x16(r2[ix+32])
+					a2 := vEven.Mul(w20)
+					a2 = vOdd.MulAdd(w21, a2)
+					a2 = vEven.ConcatPermute(vLast, shift1Idx).MulAdd(w22, a2)
 
-						v0 = archsimd.LoadFloat32x16(r2[ix:])
-						v1, _ = archsimd.LoadFloat32x16Part(r2[ix+16 : ix+need])
-						v2 = archsimd.LoadFloat32x16(r2[ix+2:])
-						v3, _ = archsimd.LoadFloat32x16Part(r2[ix+18 : ix+need+1])
-						acc = v0.ConcatPermute(v1, evenIdx).MulAdd(w20, acc)
-						acc = v0.ConcatPermute(v1, oddIdx).MulAdd(w21, acc)
-						acc = v2.ConcatPermute(v3, evenIdx).MulAdd(w22, acc)
-					}
+					acc := a0.Add(a1).Add(a2)
+					xOff := uintptr(xLast) * 4
 					if hasRes {
-						vr, _ := archsimd.LoadFloat32x16Part(resRow[x:xIntEnd])
-						acc = acc.Add(vr)
+						acc = acc.Add(archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(pRes, xOff))))
 					}
-					applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:xIntEnd])
+					applyDWPostOp16(acc, actKind, vLo, vHi).StoreArray((*[16]float32)(unsafe.Add(pOut, xOff)))
+					x = xIntEnd
 				}
 			}
 
-			for x := xIntEnd; x < outW; x++ {
+			for ; x < outW; x++ {
 				ix := 2*x - padLeft
 				acc := bias
 				if ix >= 0 && ix < inW {
@@ -590,24 +567,28 @@ func conv2DDepthwiseNCHW3x3Stride2AVX512(
 			}
 			applyDWPostOp16(acc, actKind, vLo, vHi).Store(outRow[x:])
 		}
-		if x < xIntEnd {
-			rem := xIntEnd - x
-			ix := 2*x - padLeft
+		if x < xIntEnd && canOverlap {
+			xLast := xIntEnd - 16
+			ix := 2*xLast - padLeft
 			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				r := inPlane[(yStart+ky)*inW : (yStart+ky+1)*inW]
-				vE, vO, vE2 := loadDeint3x3TailAVX512(r, ix, rem, evenIdx, oddIdx)
-				acc = vE.MulAdd(wRows[ky][0], acc)
-				acc = vO.MulAdd(wRows[ky][1], acc)
-				acc = vE2.MulAdd(wRows[ky][2], acc)
+				v0 := archsimd.LoadFloat32x16(r[ix:])
+				v1 := archsimd.LoadFloat32x16(r[ix+16:])
+				vEven := v0.ConcatPermute(v1, evenIdx)
+				vOdd := v0.ConcatPermute(v1, oddIdx)
+				vLast := archsimd.BroadcastFloat32x16(r[ix+32])
+				acc = vEven.MulAdd(wRows[ky][0], acc)
+				acc = vOdd.MulAdd(wRows[ky][1], acc)
+				acc = vEven.ConcatPermute(vLast, shift1Idx).MulAdd(wRows[ky][2], acc)
 			}
 			if hasRes {
-				vr, _ := archsimd.LoadFloat32x16Part(resRow[x:xIntEnd])
-				acc = acc.Add(vr)
+				acc = acc.Add(archsimd.LoadFloat32x16(resRow[xLast:]))
 			}
-			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:xIntEnd])
+			applyDWPostOp16(acc, actKind, vLo, vHi).Store(outRow[xLast:])
+			x = xIntEnd
 		}
-		for x := xIntEnd; x < outW; x++ {
+		for ; x < outW; x++ {
 			outRow[x] = dw3x3ScalarPixel(inPlane, kerPlane, inW, yStart, kyStart, kyEnd, 2*x-padLeft, bias, post, hasRes, resRow, x)
 		}
 	}
@@ -650,6 +631,7 @@ func conv2DDepthwiseNCHW3x3Stride1AVX2(
 		xIntStart = outW
 		xIntEnd = outW
 	}
+	canOverlap8 := xIntEnd-xIntStart >= 8 && (!hasRes || unsafe.SliceData(outPlane) != unsafe.SliceData(post.resPlane))
 
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
@@ -751,6 +733,30 @@ func conv2DDepthwiseNCHW3x3Stride1AVX2(
 					}
 					applyDWPostOp8(acc, actKind, vLo, vHi).StoreArray((*[8]float32)(unsafe.Add(pOut, xOff)))
 				}
+				if x < xIntEnd && canOverlap8 {
+					xLast := xIntEnd - 8
+					ix := xLast - padLeft
+					off0 := uintptr(ix) * 4
+					off1 := uintptr(ix+1) * 4
+					off2 := uintptr(ix+2) * 4
+
+					acc := archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p0, off0))).MulAdd(w00, vInit)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p0, off1))).MulAdd(w01, acc)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p0, off2))).MulAdd(w02, acc)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p1, off0))).MulAdd(w10, acc)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p1, off1))).MulAdd(w11, acc)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p1, off2))).MulAdd(w12, acc)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p2, off0))).MulAdd(w20, acc)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p2, off1))).MulAdd(w21, acc)
+					acc = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p2, off2))).MulAdd(w22, acc)
+
+					xOff := uintptr(xLast) * 4
+					if hasRes {
+						acc = acc.Add(archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(pRes, xOff))))
+					}
+					applyDWPostOp8(acc, actKind, vLo, vHi).StoreArray((*[8]float32)(unsafe.Add(pOut, xOff)))
+					x = xIntEnd
+				}
 			}
 
 			for ; x < outW; x++ {
@@ -842,6 +848,7 @@ func conv2DDepthwiseNCHW3x3Stride2AVX2(
 		xIntStart = outW
 		xIntEnd = outW
 	}
+	canOverlap8 := xIntEnd-xIntStart >= 8 && (!hasRes || unsafe.SliceData(outPlane) != unsafe.SliceData(post.resPlane))
 
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
@@ -919,6 +926,46 @@ func conv2DDepthwiseNCHW3x3Stride2AVX2(
 						acc = acc.Add(archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(pRes, xOff))))
 					}
 					applyDWPostOp8(acc, actKind, vLo, vHi).StoreArray((*[8]float32)(unsafe.Add(pOut, xOff)))
+				}
+				if x < xIntEnd && canOverlap8 {
+					xLast := xIntEnd - 8
+					ix := 2*xLast - padLeft
+					off0 := uintptr(ix) * 4
+					off1 := uintptr(ix+8) * 4
+
+					v0 := archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p0, off0)))
+					v1 := archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p0, off1)))
+					vEven := v0.ConcatPermuteScalarsGrouped(0, 2, 4, 6, v1).Permute(permIdx)
+					vOdd := v0.ConcatPermuteScalarsGrouped(1, 3, 5, 7, v1).Permute(permIdx)
+					vEven2 := archsimd.BroadcastFloat32x8(r0[ix+16]).Merge(vEven.Permute(shift1Idx), lane7Mask)
+					acc := vEven.MulAdd(w00, vInit)
+					acc = vOdd.MulAdd(w01, acc)
+					acc = vEven2.MulAdd(w02, acc)
+
+					v0 = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p1, off0)))
+					v1 = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p1, off1)))
+					vEven = v0.ConcatPermuteScalarsGrouped(0, 2, 4, 6, v1).Permute(permIdx)
+					vOdd = v0.ConcatPermuteScalarsGrouped(1, 3, 5, 7, v1).Permute(permIdx)
+					vEven2 = archsimd.BroadcastFloat32x8(r1[ix+16]).Merge(vEven.Permute(shift1Idx), lane7Mask)
+					acc = vEven.MulAdd(w10, acc)
+					acc = vOdd.MulAdd(w11, acc)
+					acc = vEven2.MulAdd(w12, acc)
+
+					v0 = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p2, off0)))
+					v1 = archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(p2, off1)))
+					vEven = v0.ConcatPermuteScalarsGrouped(0, 2, 4, 6, v1).Permute(permIdx)
+					vOdd = v0.ConcatPermuteScalarsGrouped(1, 3, 5, 7, v1).Permute(permIdx)
+					vEven2 = archsimd.BroadcastFloat32x8(r2[ix+16]).Merge(vEven.Permute(shift1Idx), lane7Mask)
+					acc = vEven.MulAdd(w20, acc)
+					acc = vOdd.MulAdd(w21, acc)
+					acc = vEven2.MulAdd(w22, acc)
+
+					xOff := uintptr(xLast) * 4
+					if hasRes {
+						acc = acc.Add(archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(pRes, xOff))))
+					}
+					applyDWPostOp8(acc, actKind, vLo, vHi).StoreArray((*[8]float32)(unsafe.Add(pOut, xOff)))
+					x = xIntEnd
 				}
 			}
 

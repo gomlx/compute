@@ -8,6 +8,7 @@ import (
 	"simd/archsimd"
 
 	"github.com/gomlx/compute/internal/gobackend"
+	"github.com/gomlx/compute/support/simdmath"
 )
 
 var (
@@ -125,29 +126,29 @@ func winogradInputRowAVX512(
 		inX0 := 2*tx - padLeft
 		need := 2*rem + 2
 		if rem >= 4 && rem <= 7 && inX0 >= 0 && inX0+need <= inW {
-			a0, _ := archsimd.LoadFloat32x16Part(inPlane[r0Off+inX0 : r0Off+inX0+need])
-			b0, _ := archsimd.LoadFloat32x16Part(inPlane[r0Off+inX0+2 : r0Off+inX0+need])
+			a0, _ := simdmath.LoadFloat32x16Part(inPlane[r0Off+inX0 : r0Off+inX0+need])
+			b0, _ := simdmath.LoadFloat32x16Part(inPlane[r0Off+inX0+2 : r0Off+inX0+need])
 			d00 := a0.ConcatPermute(a0, evenIdx)
 			d01 := a0.ConcatPermute(a0, oddIdx)
 			d02 := b0.ConcatPermute(b0, evenIdx)
 			d03 := b0.ConcatPermute(b0, oddIdx)
 
-			a0, _ = archsimd.LoadFloat32x16Part(inPlane[r1Off+inX0 : r1Off+inX0+need])
-			b0, _ = archsimd.LoadFloat32x16Part(inPlane[r1Off+inX0+2 : r1Off+inX0+need])
+			a0, _ = simdmath.LoadFloat32x16Part(inPlane[r1Off+inX0 : r1Off+inX0+need])
+			b0, _ = simdmath.LoadFloat32x16Part(inPlane[r1Off+inX0+2 : r1Off+inX0+need])
 			d10 := a0.ConcatPermute(a0, evenIdx)
 			d11 := a0.ConcatPermute(a0, oddIdx)
 			d12 := b0.ConcatPermute(b0, evenIdx)
 			d13 := b0.ConcatPermute(b0, oddIdx)
 
-			a0, _ = archsimd.LoadFloat32x16Part(inPlane[r2Off+inX0 : r2Off+inX0+need])
-			b0, _ = archsimd.LoadFloat32x16Part(inPlane[r2Off+inX0+2 : r2Off+inX0+need])
+			a0, _ = simdmath.LoadFloat32x16Part(inPlane[r2Off+inX0 : r2Off+inX0+need])
+			b0, _ = simdmath.LoadFloat32x16Part(inPlane[r2Off+inX0+2 : r2Off+inX0+need])
 			d20 := a0.ConcatPermute(a0, evenIdx)
 			d21 := a0.ConcatPermute(a0, oddIdx)
 			d22 := b0.ConcatPermute(b0, evenIdx)
 			d23 := b0.ConcatPermute(b0, oddIdx)
 
-			a0, _ = archsimd.LoadFloat32x16Part(inPlane[r3Off+inX0 : r3Off+inX0+need])
-			b0, _ = archsimd.LoadFloat32x16Part(inPlane[r3Off+inX0+2 : r3Off+inX0+need])
+			a0, _ = simdmath.LoadFloat32x16Part(inPlane[r3Off+inX0 : r3Off+inX0+need])
+			b0, _ = simdmath.LoadFloat32x16Part(inPlane[r3Off+inX0+2 : r3Off+inX0+need])
 			d30 := a0.ConcatPermute(a0, evenIdx)
 			d31 := a0.ConcatPermute(a0, oddIdx)
 			d32 := b0.ConcatPermute(b0, evenIdx)
@@ -404,8 +405,8 @@ func winogradOutputRowAVX512(
 		o1Lo := y10.ConcatPermute128Scalars(0, 2, y11).Permute(interleaveIdx)
 		if pix <= 8 {
 			if hasRes {
-				vr0, _ := archsimd.LoadFloat32x8Part(resRow0[xOff : xOff+pix])
-				vr1, _ := archsimd.LoadFloat32x8Part(resRow1[xOff : xOff+pix])
+				vr0, _ := simdmath.LoadFloat32x8Part(resRow0[xOff : xOff+pix])
+				vr1, _ := simdmath.LoadFloat32x8Part(resRow1[xOff : xOff+pix])
 				o0Lo = o0Lo.Add(vr0)
 				o1Lo = o1Lo.Add(vr1)
 			}
@@ -416,10 +417,10 @@ func winogradOutputRowAVX512(
 			o1Hi := y10.ConcatPermute128Scalars(1, 3, y11).Permute(interleaveIdx)
 			if hasRes {
 				o0Lo = o0Lo.Add(archsimd.LoadFloat32x8(resRow0[xOff:]))
-				vr0, _ := archsimd.LoadFloat32x8Part(resRow0[xOff+8 : xOff+pix])
+				vr0, _ := simdmath.LoadFloat32x8Part(resRow0[xOff+8 : xOff+pix])
 				o0Hi = o0Hi.Add(vr0)
 				o1Lo = o1Lo.Add(archsimd.LoadFloat32x8(resRow1[xOff:]))
-				vr1, _ := archsimd.LoadFloat32x8Part(resRow1[xOff+8 : xOff+pix])
+				vr1, _ := simdmath.LoadFloat32x8Part(resRow1[xOff+8 : xOff+pix])
 				o1Hi = o1Hi.Add(vr1)
 			}
 			applyDWPostOp8(o0Lo, actKind, vLo8, vHi8).Store(outRow0[xOff:])

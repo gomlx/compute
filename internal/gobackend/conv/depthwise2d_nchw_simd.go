@@ -4,7 +4,11 @@
 
 package conv
 
-import "simd"
+import (
+	"simd"
+
+	"github.com/gomlx/compute/support/simdmath"
+)
 
 func init() {
 	conv2DDepthwiseNCHWPlaneFn = conv2DDepthwiseNCHWPlaneSIMD
@@ -128,7 +132,7 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 					}
 				}
 				if hasRes {
-					vr, _ := simd.LoadFloat32sPart(resRow[x:])
+					vr, _ := simdmath.LoadFloat32sPart(resRow[x:])
 					acc = acc.Add(vr)
 				}
 				applyDWPostOpSIMD(acc, actKind, vLo, vHi).StorePart(outRow[x:])
@@ -248,7 +252,7 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 				}
 			}
 			if hasRes {
-				vr, _ := simd.LoadFloat32sPart(resRow[x:])
+				vr, _ := simdmath.LoadFloat32sPart(resRow[x:])
 				acc = acc.Add(vr)
 			}
 			applyDWPostOpSIMD(acc, actKind, vLo, vHi).StorePart(outRow[x:])
