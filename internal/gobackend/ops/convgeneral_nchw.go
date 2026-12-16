@@ -156,6 +156,12 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 		return output, nil
 	}
 
+	postOp, err := resolveConvPostOpFloat32(params, inputs)
+	if err != nil {
+		backend.PutBuffer(output)
+		return nil, err
+	}
+
 	inFlat := input.Flat.([]float32)
 	kerFlat := kernel.Flat.([]float32)
 	outFlat := output.Flat.([]float32)
@@ -164,7 +170,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 		if err := execConvNCHWInputDilated(
 			backend, inFlat, kerFlat, outFlat,
 			B, inC, inH, inW, outC, outH, outW, kH, kW,
-			padTop, padLeft, inDilH, inDilW, groups,
+			padTop, padLeft, inDilH, inDilW, groups, &postOp,
 		); err != nil {
 			backend.PutBuffer(output)
 			return nil, err
@@ -195,7 +201,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 				backend, dot.LayoutTransposed,
 				inFlat, kerFlat,
 				1, B, outC, inC,
-				outFlat, matmul.Epilogue[float32]{},
+				outFlat, postOp.matmulEpilogueForSpatial1x1(outC),
 			); err != nil {
 				backend.PutBuffer(output)
 				return nil, err
@@ -239,7 +245,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 							backend, dot.LayoutNonTransposed,
 							kerSlice, inSlice,
 							1, outCPerGroup, outHW, K,
-							outSlice, matmul.Epilogue[float32]{},
+							outSlice, postOp.matmulEpilogueForBG(g, outCPerGroup, outBase, outGroupStride),
 							serialNodeData,
 						); callErr != nil {
 							errMu.Lock()
@@ -278,6 +284,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 						RHS:          inFlat[inBase : inBase+inGroupStride],
 						RHSCrossSize: outHW,
 						Output:       outFlat[outBase : outBase+outGroupStride],
+						Epilogue:     postOp.matmulEpilogueForBG(g, outCPerGroup, outBase, outGroupStride),
 					}
 				}
 				if err := matmul.ExecuteMultiRHSWithEpilogue(
@@ -300,12 +307,13 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 			for g := range groups {
 				kerSlice := kerFlat[g*kerGroupStride : (g+1)*kerGroupStride]
 				inSlice := inFlat[inBatchBase+g*inGroupStride : inBatchBase+(g+1)*inGroupStride]
-				outSlice := outFlat[outBatchBase+g*outGroupStride : outBatchBase+(g+1)*outGroupStride]
+				outBase := outBatchBase + g*outGroupStride
+				outSlice := outFlat[outBase : outBase+outGroupStride]
 				if err := matmul.ExecuteWithEpilogue(
 					backend, dot.LayoutNonTransposed,
 					kerSlice, inSlice,
 					1, outCPerGroup, outHW, K,
-					outSlice, matmul.Epilogue[float32]{},
+					outSlice, postOp.matmulEpilogueForBG(g, outCPerGroup, outBase, outGroupStride),
 				); err != nil {
 					backend.PutBuffer(output)
 					return nil, err
@@ -318,7 +326,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 	if canUseWinograd3x3NCHW(spatialRank, kH, kW, strideH, strideW, dilH, dilW, groups, inC, outC, outH, outW) {
 		if err := execConvNCHWWinograd3x3(
 			backend, inFlat, kerFlat, outFlat,
-			B, inC, inH, inW, outC, outH, outW, padTop, padLeft,
+			B, inC, inH, inW, outC, outH, outW, padTop, padLeft, &postOp,
 		); err != nil {
 			backend.PutBuffer(output)
 			return nil, err
@@ -410,7 +418,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 							backend, dot.LayoutNonTransposed,
 							kerSlice, colTileFlat,
 							1, outCPerGroup, outHW, K,
-							outSlice, matmul.Epilogue[float32]{},
+							outSlice, postOp.matmulEpilogueForBG(g, outCPerGroup, outBase, outGroupStride),
 							serialNodeData,
 						); callErr != nil {
 							errMu.Lock()
@@ -449,8 +457,23 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 						return
 					}
 					yOff := y0 * outW
-					for c := range outCPerGroup {
-						copy(outSlice[c*outHW+yOff:c*outHW+yOff+curTileHW], curOut[c*curTileHW:(c+1)*curTileHW])
+					if postOp.hasAny {
+						for c := range outCPerGroup {
+							dst := outSlice[c*outHW+yOff : c*outHW+yOff+curTileHW]
+							src := curOut[c*curTileHW : (c+1)*curTileHW]
+							hasBias, bVal := postOp.channelBiasAt(g*outCPerGroup + c)
+							var resRow []float32
+							if len(postOp.residual) > 0 {
+								resOff := outBase + c*outHW + yOff
+								resRow = postOp.residual[resOff : resOff+curTileHW]
+							}
+							matmul.ApplyRowPostOpFloat32(dst, src, resRow, hasBias, bVal,
+								postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+						}
+					} else {
+						for c := range outCPerGroup {
+							copy(outSlice[c*outHW+yOff:c*outHW+yOff+curTileHW], curOut[c*curTileHW:(c+1)*curTileHW])
+						}
 					}
 				}
 			})
@@ -484,12 +507,13 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 				0, outH, true,
 			)
 			kerSlice := kerFlat[g*kerGroupStride : (g+1)*kerGroupStride]
-			outSlice := outFlat[outBatchBase+g*outGroupStride : outBatchBase+(g+1)*outGroupStride]
+			outBase := outBatchBase + g*outGroupStride
+			outSlice := outFlat[outBase : outBase+outGroupStride]
 			if err := matmul.ExecuteWithEpilogue(
 				backend, dot.LayoutNonTransposed,
 				kerSlice, colFlat,
 				1, outCPerGroup, outHW, K,
-				outSlice, matmul.Epilogue[float32]{},
+				outSlice, postOp.matmulEpilogueForBG(g, outCPerGroup, outBase, outGroupStride),
 			); err != nil {
 				backend.PutBuffer(output)
 				return nil, err

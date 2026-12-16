@@ -172,6 +172,20 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		}
 	}
 
+	// Fuse single-consumer NCHW/NCW Float32 ConvGeneral -> [Add(bias)] -> [Add(residual)] ->
+	// [FusedActivation | Clamp(scalarMin, ·, scalarMax)] chains into the ConvGeneral node so
+	// bias, residual, and activation execute inline via the shared matmul.Epilogue while tiles
+	// are hot in L1/L2 cache.
+	if fe.fuseConvPostOps() {
+		clear(fe.NumUses)
+		for i := range fe.Dependents {
+			fe.Dependents[i] = fe.Dependents[i][:0]
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
+
 	// Fuse sibling FusedDense / FusedQuantizedDense projections sharing the same activation
 	// input x (e.g., gate_proj + up_proj, or q_proj + k_proj + v_proj) into a single
 	// multi-output node so LHS is read/packed/quantized once and M<=6 decode runs all
@@ -960,6 +974,193 @@ func (fe *FunctionExecutable) fuseSingleConsumerResidualAddIntoLayerNorm() bool 
 				}
 			}
 		}
+	}
+	return rewired
+}
+
+// ConvPostOpFusionTarget is implemented by convNode so compile-time graph optimization can
+// fuse single-consumer ConvGeneral -> [Add(bias)] -> [Add(residual)] -> [FusedActivation | Clamp]
+// chains into a single ConvGeneral node with inline L1/L2 epilogue execution.
+type ConvPostOpFusionTarget interface {
+	CanFuseConvPostOp(outShape shapes.Shape) bool
+	WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.ActivationConfig, clampMinIdx, clampMaxIdx int) any
+}
+
+func isNCHWChannelBiasShape(biasShape, convOutShape shapes.Shape) bool {
+	if biasShape.DType != dtypes.Float32 || biasShape.IsDynamic() {
+		return false
+	}
+	if biasShape.IsScalar() {
+		return true
+	}
+	if biasShape.Rank() != convOutShape.Rank() {
+		return false
+	}
+	if biasShape.Dimensions[0] != 1 {
+		return false
+	}
+	outC := convOutShape.Dimensions[1]
+	if biasShape.Dimensions[1] != 1 && (outC <= 0 || biasShape.Dimensions[1] != outC) {
+		return false
+	}
+	for d := 2; d < biasShape.Rank(); d++ {
+		if biasShape.Dimensions[d] != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// fuseConvPostOps forward-folds single-consumer post-convolution chains:
+//
+//	ConvGeneral(x, W) -> [Add(bias)] -> [Add(residual)] -> [FusedActivation | Clamp(scalarMin, ·, scalarMax)]
+//
+// into the final node in the chain, preserving topological order even when bias/residual nodes
+// were created after the original ConvGeneral node.
+func (fe *FunctionExecutable) fuseConvPostOps() bool {
+	f := fe.Function
+	isOutput := make([]bool, fe.NumNodesToProcess)
+	for _, out := range f.Outputs {
+		if out != nil && out.Index >= 0 && out.Index < fe.NumNodesToProcess {
+			isOutput[out.Index] = true
+		}
+	}
+
+	soleConsumer := func(n *Node) *Node {
+		idx := n.Index
+		if idx < 0 || idx >= fe.NumNodesToProcess || isOutput[idx] {
+			return nil
+		}
+		if fe.NumUses[idx] != 1 || len(fe.Dependents[idx]) != 1 {
+			return nil
+		}
+		depIdx := fe.Dependents[idx][0]
+		if depIdx < 0 || depIdx >= fe.NumNodesToProcess || fe.NumUses[depIdx] == 0 {
+			return nil
+		}
+		return f.Nodes[depIdx]
+	}
+
+	rewired := false
+	for nodeIdx := range fe.NumNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		convNode := f.Nodes[nodeIdx]
+		if convNode.OpType != compute.OpTypeConvGeneral || len(convNode.Inputs) != 2 {
+			continue
+		}
+		convTarget, ok := convNode.Data.(ConvPostOpFusionTarget)
+		if !ok || !convTarget.CanFuseConvPostOp(convNode.Shape) {
+			continue
+		}
+
+		cur := convNode
+		var (
+			biasNode     *Node
+			residualNode *Node
+			actCfg       compute.ActivationConfig
+			clampMinNode *Node
+			clampMaxNode *Node
+			absorbed     []*Node
+		)
+
+		// Stage 1: optional channel/scalar bias Add.
+		if next := soleConsumer(cur); next != nil && next.OpType == compute.OpTypeAdd && len(next.Inputs) == 2 {
+			var other *Node
+			if next.Inputs[0] == cur {
+				other = next.Inputs[1]
+			} else if next.Inputs[1] == cur {
+				other = next.Inputs[0]
+			}
+			if other != nil && other != cur && next.Shape.Equal(convNode.Shape) && isNCHWChannelBiasShape(other.Shape, convNode.Shape) {
+				biasNode = other
+				cur = next
+				absorbed = append(absorbed, next)
+			}
+		}
+
+		// Stage 2: optional same-shape residual Add.
+		if next := soleConsumer(cur); next != nil && next.OpType == compute.OpTypeAdd && len(next.Inputs) == 2 {
+			var other *Node
+			if next.Inputs[0] == cur {
+				other = next.Inputs[1]
+			} else if next.Inputs[1] == cur {
+				other = next.Inputs[0]
+			}
+			if other != nil && other != cur && next.Shape.Equal(convNode.Shape) &&
+				other.Shape.DType == dtypes.Float32 && other.Shape.Equal(convNode.Shape) {
+				residualNode = other
+				cur = next
+				absorbed = append(absorbed, next)
+			}
+		}
+
+		// Stage 3: optional shape-preserving FusedActivation or scalar-bounded Clamp (e.g. ReLU6).
+		if next := soleConsumer(cur); next != nil {
+			if next.OpType == compute.OpTypeFusedActivation && len(next.Inputs) == 1 && next.Inputs[0] == cur {
+				if actSource, ok := next.Data.(FusedActivationSource); ok {
+					cfg := actSource.ActivationConfig()
+					if cfg.Type != compute.ActivationNone && cfg.Type != compute.ActivationSwiGLU && next.Shape.Equal(convNode.Shape) {
+						actCfg = cfg
+						cur = next
+						absorbed = append(absorbed, next)
+					}
+				}
+			} else if next.OpType == compute.OpTypeClamp && len(next.Inputs) == 3 && next.Inputs[1] == cur {
+				minN, maxN := next.Inputs[0], next.Inputs[2]
+				if minN != cur && maxN != cur &&
+					minN.Shape.DType == dtypes.Float32 && minN.Shape.IsScalar() &&
+					maxN.Shape.DType == dtypes.Float32 && maxN.Shape.IsScalar() &&
+					next.Shape.Equal(convNode.Shape) {
+					clampMinNode = minN
+					clampMaxNode = maxN
+					cur = next
+					absorbed = append(absorbed, next)
+				}
+			}
+		}
+
+		if cur == convNode {
+			continue
+		}
+
+		// Forward-fold the entire chain into cur (preserving topological DAG order).
+		newInputs := make([]*Node, 2, 6)
+		newInputs[0] = convNode.Inputs[0]
+		newInputs[1] = convNode.Inputs[1]
+		biasIdx, residualIdx, clampMinIdx, clampMaxIdx := -1, -1, -1, -1
+		if biasNode != nil {
+			biasIdx = len(newInputs)
+			newInputs = append(newInputs, biasNode)
+		}
+		if residualNode != nil {
+			residualIdx = len(newInputs)
+			newInputs = append(newInputs, residualNode)
+		}
+		if clampMinNode != nil && clampMaxNode != nil {
+			clampMinIdx = len(newInputs)
+			newInputs = append(newInputs, clampMinNode)
+			clampMaxIdx = len(newInputs)
+			newInputs = append(newInputs, clampMaxNode)
+		}
+
+		mergedAnns := slices.Clone(convNode.Annotations)
+		for _, ab := range absorbed {
+			mergedAnns = profile.MergeAnnotations(mergedAnns, ab.Annotations, ab.OpType)
+		}
+
+		cur.OpType = compute.OpTypeConvGeneral
+		cur.Inputs = newInputs
+		cur.Data = convTarget.WithFusedConvPostOp(biasIdx, residualIdx, actCfg, clampMinIdx, clampMaxIdx)
+		cur.Annotations = mergedAnns
+
+		totalCaptured := 0
+		for _, closureCaptures := range cur.CapturedInputs {
+			totalCaptured += len(closureCaptures)
+		}
+		fe.MaxInputs = max(fe.MaxInputs, len(cur.Inputs)+totalCaptured)
+		rewired = true
 	}
 	return rewired
 }

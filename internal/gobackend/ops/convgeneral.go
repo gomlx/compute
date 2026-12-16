@@ -101,6 +101,7 @@ func ConvGeneral(f *gobackend.Function, inputOp, kernelOp compute.Value, axes co
 		hasInputDilations:       len(inputDilations) > 0 && slices.Max(inputDilations) > 1,
 		hasKernelDilations:      len(kernelDilations) > 0 && slices.Max(kernelDilations) > 1,
 		dilatedInputSpatialDims: outputShape.Dimensions,
+		postOp:                  defaultConvPostOp(),
 	}
 
 	// If we are going to use the "full" version of ConvGeneral, set the default values for these.
@@ -159,6 +160,9 @@ type convNode struct {
 
 	// conv2D holds precomputed 1D/2D ChannelsLast parameters for SIMD executors.
 	conv2D Conv2DParams
+
+	// postOp holds optional compile-time fused Bias/Residual/Activation/Clamp post-ops.
+	postOp convPostOp
 }
 
 // Recompute implements gobackend.RecomputableNodeData for convNode.
@@ -181,6 +185,7 @@ func (c *convNode) Recompute(backend *gobackend.Backend, resolvedNodes []*goback
 		batchGroupCount:    c.batchGroupCount,
 		hasInputDilations:  c.hasInputDilations,
 		hasKernelDilations: c.hasKernelDilations,
+		postOp:             c.postOp,
 	}
 
 	newData.inputStrides = inputShape.Strides()
@@ -212,7 +217,8 @@ func (c *convNode) EqualNodeData(other gobackend.NodeDataComparable) bool {
 	if c.channelGroupCount != o.channelGroupCount ||
 		c.batchGroupCount != o.batchGroupCount ||
 		c.hasInputDilations != o.hasInputDilations ||
-		c.hasKernelDilations != o.hasKernelDilations {
+		c.hasKernelDilations != o.hasKernelDilations ||
+		!c.postOp.equal(o.postOp) {
 		return false
 	}
 	// Compare ConvolveAxesConfig
@@ -289,6 +295,17 @@ func ExecConvGeneral(backend *gobackend.Backend, node *gobackend.Node, inputs []
 	if err := convFn(plan); err != nil {
 		backend.PutBuffer(output)
 		return nil, err
+	}
+	if params.postOp.hasAny() && dtype == dtypes.Float32 {
+		postOp, err := resolveConvPostOpFloat32(params, inputs)
+		if err != nil {
+			backend.PutBuffer(output)
+			return nil, err
+		}
+		B := outputShape.Dimensions[0]
+		outC := outputShape.Dimensions[1]
+		outHW := outputShape.Size() / max(1, B*outC)
+		applyConvPostOpNCHWFloat32(backend, output.Flat.([]float32), B, outC, outHW, &postOp)
 	}
 	return output, nil
 }

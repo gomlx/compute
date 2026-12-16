@@ -55,6 +55,7 @@ func execConvNCHWWinograd3x3(
 	backend *gobackend.Backend,
 	inFlat, kerFlat, outFlat []float32,
 	B, inC, inH, inW, outC, outH, outW, padTop, padLeft int,
+	postOp *convPostOpRuntime,
 ) error {
 	tilesY := (outH + 1) / 2
 	tilesX := (outW + 1) / 2
@@ -156,19 +157,25 @@ func execConvNCHWWinograd3x3(
 			}
 		}
 
-		// 2c. Output inverse transform: M [16, outC, chunkTiles] -> output.
+		// 2c. Output inverse transform: M [16, outC, chunkTiles] -> output (+ inline L1 post-op).
 		totalOutPlanes := chunkImgs * outC
 		transformOutRange := func(pStart, pEnd int) {
 			for pIdx := pStart; pIdx < pEnd; pIdx++ {
 				bi := pIdx / outC
 				oc := pIdx % outC
 				b := bStart + bi
-				outPlane := outFlat[b*outBatchStride+oc*outHW : b*outBatchStride+(oc+1)*outHW]
+				outPlaneOff := b*outBatchStride + oc*outHW
+				outPlane := outFlat[outPlaneOff : outPlaneOff+outHW]
+				var resPlane []float32
+				if postOp != nil && len(postOp.residual) > 0 {
+					resPlane = postOp.residual[outPlaneOff : outPlaneOff+outHW]
+				}
 				mChanBase := oc*chunkTiles + bi*chunkTilesPerImg
 				winogradTransformOutputPlane(
 					mFlat, mChanBase, mMatStride,
-					outPlane, outH, outW,
+					outPlane, resPlane, outH, outW,
 					tyStart, tyEnd, tilesX,
+					oc, postOp,
 				)
 			}
 		}
@@ -432,12 +439,20 @@ func winogradInputTileBorder(inPlane []float32, inH, inW, inY0, inX0 int, vFlat 
 func winogradTransformOutputPlane(
 	mFlat []float32,
 	mChanBase, mMatStride int,
-	outPlane []float32,
+	outPlane, resPlane []float32,
 	outH, outW int,
 	tyStart, tyEnd, tilesX int,
+	oc int,
+	postOp *convPostOpRuntime,
 ) {
 	fullCols := outW / 2
 	rowSIMDFn := winogradOutputRowFn
+	hasPost := postOp != nil && postOp.hasAny
+	var hasBias bool
+	var bVal float32
+	if hasPost {
+		hasBias, bVal = postOp.channelBiasAt(oc)
+	}
 
 	for ty := tyStart; ty < tyEnd; ty++ {
 		outY0 := 2 * ty
@@ -445,8 +460,10 @@ func winogradTransformOutputPlane(
 		hasRow1 := outY0+1 < outH
 
 		if hasRow1 {
-			outRow0 := outPlane[outY0*outW : (outY0+1)*outW]
-			outRow1 := outPlane[(outY0+1)*outW : (outY0+2)*outW]
+			row0Off := outY0 * outW
+			row1Off := (outY0 + 1) * outW
+			outRow0 := outPlane[row0Off : row0Off+outW]
+			outRow1 := outPlane[row1Off : row1Off+outW]
 			tx := 0
 			if rowSIMDFn != nil && fullCols > 0 {
 				tx = rowSIMDFn(mFlat, rowBase, mMatStride, outRow0, outRow1, 0, fullCols)
@@ -464,9 +481,21 @@ func winogradTransformOutputPlane(
 				outRow0[2*fullCols] = y00
 				outRow1[2*fullCols] = y10
 			}
+			if hasPost {
+				var r0, r1 []float32
+				if len(resPlane) > 0 {
+					r0 = resPlane[row0Off : row0Off+outW]
+					r1 = resPlane[row1Off : row1Off+outW]
+				}
+				matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
+					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+				matmul.ApplyRowPostOpFloat32(outRow1, outRow1, r1, hasBias, bVal,
+					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+			}
 		} else {
 			// Last row when outH is odd.
-			outRow0 := outPlane[outY0*outW : (outY0+1)*outW]
+			row0Off := outY0 * outW
+			outRow0 := outPlane[row0Off : row0Off+outW]
 			for tx := range fullCols {
 				y00, y01, _, _ := winogradOutputTileScalar(mFlat, rowBase+tx, mMatStride)
 				outRow0[2*tx] = y00
@@ -475,6 +504,14 @@ func winogradTransformOutputPlane(
 			if fullCols < tilesX {
 				y00, _, _, _ := winogradOutputTileScalar(mFlat, rowBase+fullCols, mMatStride)
 				outRow0[2*fullCols] = y00
+			}
+			if hasPost {
+				var r0 []float32
+				if len(resPlane) > 0 {
+					r0 = resPlane[row0Off : row0Off+outW]
+				}
+				matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
+					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 			}
 		}
 	}

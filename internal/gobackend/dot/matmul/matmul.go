@@ -127,7 +127,11 @@ func ExecuteWithEpilogue[I, O interface {
 	implFn(backend, layout, lhs, rhs, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output, nodeData)
 
 	if epilogue.HasWork() {
-		ApplyEpilogue(backend, output, batchSize, lhsCrossSize, rhsCrossSize, epilogue)
+		epBackend := backend
+		if nodeData != nil && nodeData.SingleThreaded {
+			epBackend = nil
+		}
+		ApplyEpilogue(epBackend, output, batchSize, lhsCrossSize, rhsCrossSize, epilogue)
 	}
 	return nil
 }

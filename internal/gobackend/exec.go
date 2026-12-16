@@ -61,6 +61,11 @@ func (e *Executable) Finalize() {
 	})
 }
 
+// MainFuncExec returns the compiled main FunctionExecutable (for internal inspection and tests).
+func (e *Executable) MainFuncExec() *FunctionExecutable {
+	return e.mainFn
+}
+
 // Inputs returns the list of parameters names and shapes, in order created by the Builder.Parameter calls.
 func (e *Executable) Inputs() (names []string, inputShapes []shapes.Shape) {
 	if e == nil || !e.lifecycle.Enter() {

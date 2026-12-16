@@ -83,7 +83,7 @@ func TestWinograd3x3NCHWMatchesReference(t *testing.T) {
 			got := make([]float32, tc.B*tc.outC*outH*outW)
 			if err := execConvNCHWWinograd3x3(
 				b, inData, kerData, got,
-				tc.B, tc.inC, tc.inH, tc.inW, tc.outC, outH, outW, tc.padTop, tc.padL,
+				tc.B, tc.inC, tc.inH, tc.inW, tc.outC, outH, outW, tc.padTop, tc.padL, nil,
 			); err != nil {
 				t.Fatalf("execConvNCHWWinograd3x3 failed: %+v", err)
 			}

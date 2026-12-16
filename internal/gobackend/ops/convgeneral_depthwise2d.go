@@ -6,6 +6,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
+	"github.com/gomlx/compute/internal/gobackend/dot/matmul"
 )
 
 func init() {
@@ -167,9 +168,18 @@ func execConv2DDepthwise(backend *gobackend.Backend, node *gobackend.Node, input
 	outFlat := output.Flat.([]float32)
 
 	if isNHWC {
+		if params.postOp.hasAny() {
+			backend.PutBuffer(output)
+			return nil, gobackend.ErrFallback
+		}
 		execConv2DDepthwiseNHWC(backend, inFlat, kerFlat, outFlat, B, inH, inW, outH, outW, C, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW)
 	} else {
-		execConv2DDepthwiseNCHW(backend, inFlat, kerFlat, outFlat, B, C, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW)
+		postOp, err := resolveConvPostOpFloat32(params, inputs)
+		if err != nil {
+			backend.PutBuffer(output)
+			return nil, err
+		}
+		execConv2DDepthwiseNCHW(backend, inFlat, kerFlat, outFlat, B, C, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW, &postOp)
 	}
 	return output, nil
 }
@@ -306,6 +316,7 @@ func execConv2DDepthwiseNCHW(
 	inFlat, kerFlat, outFlat []float32,
 	B, C, inH, inW, outH, outW, kH, kW int,
 	strideH, strideW, padTop, padLeft, dilH, dilW int,
+	postOp *convPostOpRuntime,
 ) {
 	rowStride1Fn := conv2DDepthwiseNCHWRowStride1Fn
 	if rowStride1Fn == nil {
@@ -352,12 +363,23 @@ func execConv2DDepthwiseNCHW(
 						scratch = flat
 					}
 				}
+				hasPost := postOp != nil && postOp.hasAny
 				for bc := pStart; bc < pEnd; bc++ {
 					c := bc % C
 					inPlane := inFlat[bc*inPlaneStride : (bc+1)*inPlaneStride]
 					kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
-					outPlane := outFlat[bc*outPlaneStride : (bc+1)*outPlaneStride]
+					outOff := bc * outPlaneStride
+					outPlane := outFlat[outOff : outOff+outPlaneStride]
 					planeFn(inPlane, kerPlane, outPlane, scratch, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft)
+					if hasPost {
+						hasBias, bVal := postOp.channelBiasAt(c)
+						var resPlane []float32
+						if len(postOp.residual) > 0 {
+							resPlane = postOp.residual[outOff : outOff+outPlaneStride]
+						}
+						matmul.ApplyRowPostOpFloat32(outPlane, outPlane, resPlane, hasBias, bVal,
+							postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+					}
 				}
 			}
 
@@ -376,6 +398,7 @@ func execConv2DDepthwiseNCHW(
 
 	xIntStart, xIntEnd := interiorOutRange(outW, inW, kW, strideW, padLeft, dilW)
 
+	hasPost := postOp != nil && postOp.hasAny
 	totalRows := B * C * outH
 	runRows := func(rStart, rEnd int) {
 		for r := rStart; r < rEnd; r++ {
@@ -389,13 +412,22 @@ func execConv2DDepthwiseNCHW(
 			kyStart, kyEnd := validKernelRange(yStart, kH, dilH, inH)
 			if kyStart >= kyEnd {
 				clear(outRow)
-				continue
-			}
-			kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
-			if strideW == 1 {
-				rowStride1Fn(inFlat, kerPlane, outRow, inPlaneBase, inW, yStart, kyStart, kyEnd, kW, dilH, dilW, padLeft)
 			} else {
-				conv2DDepthwiseNCHWRowStridedScalar(inFlat, kerPlane, outRow, inPlaneBase, inW, yStart, kyStart, kyEnd, kW, strideW, dilH, dilW, padLeft, xIntStart, xIntEnd)
+				kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
+				if strideW == 1 {
+					rowStride1Fn(inFlat, kerPlane, outRow, inPlaneBase, inW, yStart, kyStart, kyEnd, kW, dilH, dilW, padLeft)
+				} else {
+					conv2DDepthwiseNCHWRowStridedScalar(inFlat, kerPlane, outRow, inPlaneBase, inW, yStart, kyStart, kyEnd, kW, strideW, dilH, dilW, padLeft, xIntStart, xIntEnd)
+				}
+			}
+			if hasPost {
+				hasBias, bVal := postOp.channelBiasAt(c)
+				var resRow []float32
+				if len(postOp.residual) > 0 {
+					resRow = postOp.residual[outRowBase : outRowBase+outW]
+				}
+				matmul.ApplyRowPostOpFloat32(outRow, outRow, resRow, hasBias, bVal,
+					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 			}
 		}
 	}

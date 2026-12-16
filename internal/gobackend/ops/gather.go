@@ -157,6 +157,10 @@ func execGather(backend *gobackend.Backend, node *gobackend.Node, inputs []*goba
 		return output, nil
 	}
 
+	if tryExecGatherSingleAxis(backend, operand, startIndices, output, gatherParams) {
+		return output, nil
+	}
+
 	// Where to read/write the data.
 	operandBytes, err := operand.MutableBytes()
 	if err != nil {

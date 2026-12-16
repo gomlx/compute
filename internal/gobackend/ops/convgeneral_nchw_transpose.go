@@ -22,6 +22,7 @@ func execConvNCHWInputDilated(
 	inFlat, kerFlat, outFlat []float32,
 	B, inC, inH, inW, outC, outH, outW, kH, kW int,
 	padTop, padLeft, inDilH, inDilW, groups int,
+	postOp *convPostOpRuntime,
 ) error {
 	inCPerGroup := inC / groups
 	outCPerGroup := outC / groups
@@ -145,6 +146,14 @@ func execConvNCHWInputDilated(
 				return err
 			}
 			col2imTile(colTileFlat[:colRows*inHW], outSlice, 0, inH)
+			if postOp != nil && postOp.hasAny {
+				epBackend := backend
+				if serialNodeData != nil && serialNodeData.SingleThreaded {
+					epBackend = nil
+				}
+				matmul.ApplyEpilogue(epBackend, outSlice, 1, outCPerGroup, outHW,
+					postOp.matmulEpilogueForBG(g, outCPerGroup, outBase, outGroupStride))
+			}
 			return nil
 		}
 
@@ -166,6 +175,14 @@ func execConvNCHWInputDilated(
 				return err
 			}
 			col2imTile(curCol, outSlice, iy0, iy1)
+		}
+		if postOp != nil && postOp.hasAny {
+			epBackend := backend
+			if serialNodeData != nil && serialNodeData.SingleThreaded {
+				epBackend = nil
+			}
+			matmul.ApplyEpilogue(epBackend, outSlice, 1, outCPerGroup, outHW,
+				postOp.matmulEpilogueForBG(g, outCPerGroup, outBase, outGroupStride))
 		}
 		return nil
 	}

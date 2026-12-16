@@ -505,3 +505,37 @@ Following the MobileNetV3-Small pass, profiling four additional ONNX vision arch
 | `Xenova/convnext-tiny-224` | `3.20s` (`159.9 img/s`) | **`3.127s` (`163.7 img/s`)** | **+2.4%** | — | — | **5.76×** (`28.4 → 163.7 img/s`) |
 
 Parity checks (`-test_backend=onnx:cpu`, batch=16): `16/16` ArgMax matches on all 5 checked models (`max |logit diff|`: MobileNetV2 `1.53e-5`, MobileNetV4-Small `3.43e-5`, PP-OCRv6 `1.01e-3`, HGNetV2-B4 `4.50e-6`, MobileNetV3-Small `1.53e-5`).
+
+
+### Phase 3: Shared `matmul.Epilogue` Extension, Compile-Time `ConvGeneral` Post-Op Fusion, and Parallel Single-Axis `Gather`
+
+#### Problem & Diagnosis
+
+Updating `compute-onnx` (`onnx:cpu`, ORT v1.32.0) to match native ONNX Runtime execution raised the baseline targets substantially (`MobileNetV3-Small` `278ms`, `MobileNetV4-Small` `252ms`, `MobileNetV2` `501ms`, `PP-OCRv6` `1.233s`, `HGNetV2-B4` `2.708s`, `ConvNeXt-Tiny` `4.418s`), because ORT fuses `Conv + Bias + Activation` on-the-fly (`ConvAddFusion` + `ConvActivationFusion` + `NchwcTransformer`).
+In `gobackend`, per-op profiles showed:
+1. **Unfused `Conv + Bias + Residual + Activation/Clamp`**: `Add` + `FusedActivation`/`Clamp` accounted for `26.8%` (`3.56ms/batch`) of MobileNetV4-Small, `11.3%` (`18.4ms/batch`) of HGNetV2-B4, and ~35 `ReLU6` (`Clamp(0, 6)`) + bias passes in MobileNetV2.
+2. **Single-threaded non-leading-axis `Gather`**: in `PP-OCRv6_small_det_onnx`, nearest-neighbor `Resize` emits single-axis `Gather` ops along `H`/`W` (`[16, 96, 56, 56]`, `[16, 24, 56, 56]`), which ran `1.0×` in `execGatherGeneric` for `36.7ms/batch` (`50.3%` of total execution time!).
+
+#### Changes
+
+1. **Extended shared `matmul.Epilogue[T]`** (`internal/gobackend/dot/matmul/epilogue.go`, `epilogue_simd.go`, `matmul.go`):
+   - Added `RowBias []T` (per-row scalar bias for `NCHW` output channels), `Residual []T` (same-layout elementwise residual add before activation), `ActivationType`, and scalar `Clamp` (`HasClamp`/`ClampMin`/`ClampMax`, e.g. `ReLU6`) directly to `matmul.Epilogue[T]` so `FusedDense` and `ConvGeneral` share one epilogue and one `activations.GetForConfig` kernel registry with zero activation duplication.
+   - Added portable 4×-unrolled SIMD single-pass `ApplyRowPostOpFloat32` (`epilogue_simd.go`, compiling to AVX-512, AVX2, and ARM64 NEON) fusing copy/in-place `RowBias + Residual + Relu/Clamp` in one register pass, and made `ExecuteWithEpilogue`'s `Small` fallback respect `nodeData.SingleThreaded`.
+2. **Compile-time `ConvGeneral` post-op fusion pass (`fuseConvPostOps`)** (`internal/gobackend/executable.go`, `ops/convgeneral*.go`, `gobackend/conv_postop_fusion_test.go`):
+   - Added `ConvPostOpFusionTarget` on `convNode` (opting in `NCW`/`NCHW` `Float32` convs with `batchGroupCount == 1`) and `fe.fuseConvPostOps()` forward-folding single-consumer `ConvGeneral → [Add(bias)] → [Add(residual)] → [FusedActivation | Clamp(scalarMin, ·, scalarMax)]` chains into the final node (preserving topological order, merging profiling annotations, preserving `Recompute`/`EqualNodeData` invariants, and guarding against multi-consumer/output intermediates).
+   - Wired inline L1/L2 epilogue execution across all `NCHW` fast paths (`1×1` spatial, batch-parallel `1×1`, Multi-RHS `1×1`, Winograd `3×3`, L2-tiled `(bg, yTile)` `im2col` fused directly into the tile copy, `ConvTranspose`, 2D depthwise, and `ExecConvGeneral` fallback).
+3. **Parallel single-axis `Gather` fast path** (`internal/gobackend/ops/gather_axis.go`, `ops/gather.go`):
+   - Added `tryExecGatherSingleAxis` handling single-axis `Gather` (`numpy.take` / ONNX `Gather` / nearest-neighbor `Resize`), clamping indices once and parallelizing across outer slices (with a tight 4-byte `uint32` loop for trailing-axis `Float32`/`Int32` gathers). Cut PP-OCRv6 from `1.802s → 1.055s` (`36.7ms` single-threaded `Gather` → `~1.5ms`).
+
+#### End-to-End Vision Models vs Updated `onnx:cpu` (`-limit=512 -batch=16 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd`)
+
+| Model | `go` Before Phase 3 | `go` After Phase 3 | Phase 3 Speedup | Updated `onnx:cpu` (ORT v1.32.0) | `go` vs `onnx:cpu` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `296ms` (`1,730 img/s`) | **`224ms` (`2,281 img/s`)** | **1.32×** | `278ms` (`1,844 img/s`) | **`1.24×` faster** |
+| `Xenova/convnext-tiny-224` | `3.127s` (`163.7 img/s`) | **`2.963s` (`172.8 img/s`)** | **1.06×** | `4.418s` (`115.9 img/s`) | **`1.49×` faster** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `1.413s` (`362.3 img/s`) | **`1.055s` (`485.4 img/s`)** | **1.34×** | `1.233s` (`415.3 img/s`) | **`1.17×` faster** |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `454ms` (`1,128 img/s`) | **`307ms` (`1,667 img/s`)** | **1.48×** | `252ms` (`2,029 img/s`) | **`0.82×`** |
+| `onnx-community/mobilenet_v2_1.0_224` | `1.137s` (`450.3 img/s`) | **`769ms` (`665.9 img/s`)** | **1.48×** | `501ms` (`1,021 img/s`) | **`0.65×`** |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `5.277s` (`97.0 img/s`) | **`4.739s` (`108.0 img/s`)** | **1.11×** | `2.708s` (`189.1 img/s`) | **`0.57×`** |
+
+Parity checks (`-test_backend=onnx:cpu`, batch=16): `16/16` ArgMax matches on all 5 checked models (`max |logit diff|`: MobileNetV3-Small `1.34e-5`, MobileNetV4-Small `3.43e-5`, MobileNetV2 `1.22e-5`, HGNetV2-B4 `8.70e-6`, PP-OCRv6 `1.02e-3`).
