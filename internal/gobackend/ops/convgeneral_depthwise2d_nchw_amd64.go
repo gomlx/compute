@@ -13,8 +13,10 @@ import (
 func init() {
 	if gobackend.IsAVX512Allowed {
 		conv2DDepthwiseNCHWPlaneFn = conv2DDepthwiseNCHWPlaneAVX512
+		conv2DDepthwiseNCHW3x3PlaneFn = conv2DDepthwiseNCHW3x3PlaneAVX512
 	} else if gobackend.IsAVX2Allowed {
 		conv2DDepthwiseNCHWPlaneFn = conv2DDepthwiseNCHWPlaneAVX2
+		conv2DDepthwiseNCHW3x3PlaneFn = conv2DDepthwiseNCHW3x3PlaneAVX2
 	}
 }
 
@@ -93,16 +95,18 @@ func padDeinterleaveNCHWPlaneStride2AVX2(
 }
 
 // conv2DDepthwiseNCHWPlaneAVX512 executes a single (b, c) depthwise plane for dilH=dilW=1
-// and strideW in {1, 2} using horizontally-padded plane + register-hoisted AVX-512/AVX2 kernels.
+// and strideW in {1, 2} using horizontally-padded plane + register-hoisted AVX-512/AVX2 kernels
+// with in-register Bias + Residual + ReLU/Clamp post-op fusion.
 func conv2DDepthwiseNCHWPlaneAVX512(
 	inPlane, kerPlane, outPlane, scratch []float32,
 	inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft int,
+	post dwPlanePostOp,
 ) {
 	rowStride, _ := dwNCHWPlaneScratchSize(inH, inW, outW, kW, strideW, padLeft)
 	if strideW == 1 {
 		padPlane := scratch[:inH*rowStride]
 		padNCHWPlaneStride1(inPlane, padPlane, inH, inW, padLeft, rowStride)
-		conv2DDepthwiseNCHWPaddedStride1AVX512(padPlane, kerPlane, outPlane, inH, rowStride, outH, outW, kH, kW, strideH, padTop)
+		conv2DDepthwiseNCHWPaddedStride1AVX512(padPlane, kerPlane, outPlane, inH, rowStride, outH, outW, kH, kW, strideH, padTop, post)
 		return
 	}
 
@@ -111,13 +115,17 @@ func conv2DDepthwiseNCHWPlaneAVX512(
 	oddPlane := scratch[planeElems : 2*planeElems]
 	tmpRow := scratch[2*planeElems : 2*planeElems+2*rowStride]
 	padDeinterleaveNCHWPlaneStride2AVX512(inPlane, evenPlane, oddPlane, tmpRow, inH, inW, padLeft, rowStride)
-	conv2DDepthwiseNCHWDeintStride2AVX512(evenPlane, oddPlane, kerPlane, outPlane, inH, rowStride, outH, outW, kH, kW, strideH, padTop)
+	conv2DDepthwiseNCHWDeintStride2AVX512(evenPlane, oddPlane, kerPlane, outPlane, inH, rowStride, outH, outW, kH, kW, strideH, padTop, post)
 }
 
 func conv2DDepthwiseNCHWPaddedStride1AVX512(
 	padPlane, kerPlane, outPlane []float32,
 	inH, rowStride, outH, outW, kH, kW, strideH, padTop int,
+	post dwPlanePostOp,
 ) {
+	hasRes := len(post.resPlane) >= outH*outW
+	actKind := post.actKind
+
 	// Narrow width outW <= 8 (e.g. 7x7 in MobileNetV3/V2): 1 Float32x8 per output row,
 	// kernel taps hoisted once per plane, zero border loops, 1 masked store per row.
 	if outW <= 8 {
@@ -128,16 +136,30 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 				wBuf[i] = archsimd.BroadcastFloat32x8(kerPlane[i])
 			}
 		}
+		vInit := archsimd.BroadcastFloat32x8(0)
+		if post.hasBias {
+			vInit = archsimd.BroadcastFloat32x8(post.bias)
+		}
+		vLo := archsimd.BroadcastFloat32x8(0)
+		vHi := archsimd.BroadcastFloat32x8(0)
+		if actKind == Conv1x1DirectActClamp {
+			vLo = archsimd.BroadcastFloat32x8(post.clampMin)
+			vHi = archsimd.BroadcastFloat32x8(post.clampMax)
+		}
 		for outY := range outH {
 			outRow := outPlane[outY*outW : (outY+1)*outW]
+			var resRow []float32
+			if hasRes {
+				resRow = post.resPlane[outY*outW : (outY+1)*outW]
+			}
 			yStart := outY*strideH - padTop
 			kyStart := max(0, -yStart)
 			kyEnd := min(kH, inH-yStart)
 			if kyStart >= kyEnd {
-				clear(outRow)
+				fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 				continue
 			}
-			acc := archsimd.BroadcastFloat32x8(0)
+			acc := vInit
 			if useHoisted && kW == 5 {
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart + ky) * rowStride
@@ -174,7 +196,11 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 					}
 				}
 			}
-			acc.StorePart(outRow)
+			if hasRes {
+				vr, _ := archsimd.LoadFloat32x8Part(resRow)
+				acc = acc.Add(vr)
+			}
+			applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow)
 		}
 		return
 	}
@@ -187,19 +213,33 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 			wBuf[i] = archsimd.BroadcastFloat32x16(kerPlane[i])
 		}
 	}
+	vInit := archsimd.BroadcastFloat32x16(0)
+	if post.hasBias {
+		vInit = archsimd.BroadcastFloat32x16(post.bias)
+	}
+	vLo := archsimd.BroadcastFloat32x16(0)
+	vHi := archsimd.BroadcastFloat32x16(0)
+	if actKind == Conv1x1DirectActClamp {
+		vLo = archsimd.BroadcastFloat32x16(post.clampMin)
+		vHi = archsimd.BroadcastFloat32x16(post.clampMax)
+	}
 
 	// Single-vector width 8 < outW <= 16 (e.g. 14x14 in MobileNetV3): 1 Float32x16 per row!
 	if outW <= 16 {
 		for outY := range outH {
 			outRow := outPlane[outY*outW : (outY+1)*outW]
+			var resRow []float32
+			if hasRes {
+				resRow = post.resPlane[outY*outW : (outY+1)*outW]
+			}
 			yStart := outY*strideH - padTop
 			kyStart := max(0, -yStart)
 			kyEnd := min(kH, inH-yStart)
 			if kyStart >= kyEnd {
-				clear(outRow)
+				fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 				continue
 			}
-			acc := archsimd.BroadcastFloat32x16(0)
+			acc := vInit
 			if useHoisted && kW == 5 {
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart + ky) * rowStride
@@ -236,7 +276,11 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 					}
 				}
 			}
-			acc.StorePart(outRow)
+			if hasRes {
+				vr, _ := archsimd.LoadFloat32x16Part(resRow)
+				acc = acc.Add(vr)
+			}
+			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow)
 		}
 		return
 	}
@@ -244,18 +288,50 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 	// Wide widths (outW > 16, e.g. 28x28, 56x56): 32-wide + 16-wide + StorePart tail, zero scalar pixels!
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
+		var resRow []float32
+		if hasRes {
+			resRow = post.resPlane[outY*outW : (outY+1)*outW]
+		}
 		yStart := outY*strideH - padTop
 		kyStart := max(0, -yStart)
 		kyEnd := min(kH, inH-yStart)
 		if kyStart >= kyEnd {
-			clear(outRow)
+			fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 			continue
 		}
 		x := 0
 		for ; x+32 <= outW; x += 32 {
-			a0 := archsimd.BroadcastFloat32x16(0)
-			a1 := archsimd.BroadcastFloat32x16(0)
-			if useHoisted {
+			a0 := vInit
+			a1 := vInit
+			if useHoisted && kW == 5 {
+				for ky := kyStart; ky < kyEnd; ky++ {
+					rBase := (yStart+ky)*rowStride + x
+					kBase := ky * 5
+					w0, w1, w2, w3, w4 := wBuf[kBase], wBuf[kBase+1], wBuf[kBase+2], wBuf[kBase+3], wBuf[kBase+4]
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase:]).MulAdd(w0, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+16:]).MulAdd(w0, a1)
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase+1:]).MulAdd(w1, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+17:]).MulAdd(w1, a1)
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase+2:]).MulAdd(w2, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+18:]).MulAdd(w2, a1)
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase+3:]).MulAdd(w3, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+19:]).MulAdd(w3, a1)
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase+4:]).MulAdd(w4, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+20:]).MulAdd(w4, a1)
+				}
+			} else if useHoisted && kW == 3 {
+				for ky := kyStart; ky < kyEnd; ky++ {
+					rBase := (yStart+ky)*rowStride + x
+					kBase := ky * 3
+					w0, w1, w2 := wBuf[kBase], wBuf[kBase+1], wBuf[kBase+2]
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase:]).MulAdd(w0, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+16:]).MulAdd(w0, a1)
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase+1:]).MulAdd(w1, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+17:]).MulAdd(w1, a1)
+					a0 = archsimd.LoadFloat32x16(padPlane[rBase+2:]).MulAdd(w2, a0)
+					a1 = archsimd.LoadFloat32x16(padPlane[rBase+18:]).MulAdd(w2, a1)
+				}
+			} else if useHoisted {
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -276,12 +352,34 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 					}
 				}
 			}
-			a0.Store(outRow[x:])
-			a1.Store(outRow[x+16:])
+			if hasRes {
+				a0 = a0.Add(archsimd.LoadFloat32x16(resRow[x:]))
+				a1 = a1.Add(archsimd.LoadFloat32x16(resRow[x+16:]))
+			}
+			applyDWPostOp16(a0, actKind, vLo, vHi).Store(outRow[x:])
+			applyDWPostOp16(a1, actKind, vLo, vHi).Store(outRow[x+16:])
 		}
 		for ; x+16 <= outW; x += 16 {
-			acc := archsimd.BroadcastFloat32x16(0)
-			if useHoisted {
+			acc := vInit
+			if useHoisted && kW == 5 {
+				for ky := kyStart; ky < kyEnd; ky++ {
+					rBase := (yStart+ky)*rowStride + x
+					kBase := ky * 5
+					acc = archsimd.LoadFloat32x16(padPlane[rBase:]).MulAdd(wBuf[kBase], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+1:]).MulAdd(wBuf[kBase+1], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+2:]).MulAdd(wBuf[kBase+2], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+3:]).MulAdd(wBuf[kBase+3], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+4:]).MulAdd(wBuf[kBase+4], acc)
+				}
+			} else if useHoisted && kW == 3 {
+				for ky := kyStart; ky < kyEnd; ky++ {
+					rBase := (yStart+ky)*rowStride + x
+					kBase := ky * 3
+					acc = archsimd.LoadFloat32x16(padPlane[rBase:]).MulAdd(wBuf[kBase], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+1:]).MulAdd(wBuf[kBase+1], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+2:]).MulAdd(wBuf[kBase+2], acc)
+				}
+			} else if useHoisted {
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -299,11 +397,32 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 					}
 				}
 			}
-			acc.Store(outRow[x:])
+			if hasRes {
+				acc = acc.Add(archsimd.LoadFloat32x16(resRow[x:]))
+			}
+			applyDWPostOp16(acc, actKind, vLo, vHi).Store(outRow[x:])
 		}
 		if x < outW {
-			acc := archsimd.BroadcastFloat32x16(0)
-			if useHoisted {
+			acc := vInit
+			if useHoisted && kW == 5 {
+				for ky := kyStart; ky < kyEnd; ky++ {
+					rBase := (yStart+ky)*rowStride + x
+					kBase := ky * 5
+					acc = archsimd.LoadFloat32x16(padPlane[rBase:]).MulAdd(wBuf[kBase], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+1:]).MulAdd(wBuf[kBase+1], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+2:]).MulAdd(wBuf[kBase+2], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+3:]).MulAdd(wBuf[kBase+3], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+4:]).MulAdd(wBuf[kBase+4], acc)
+				}
+			} else if useHoisted && kW == 3 {
+				for ky := kyStart; ky < kyEnd; ky++ {
+					rBase := (yStart+ky)*rowStride + x
+					kBase := ky * 3
+					acc = archsimd.LoadFloat32x16(padPlane[rBase:]).MulAdd(wBuf[kBase], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+1:]).MulAdd(wBuf[kBase+1], acc)
+					acc = archsimd.LoadFloat32x16(padPlane[rBase+2:]).MulAdd(wBuf[kBase+2], acc)
+				}
+			} else if useHoisted {
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -321,7 +440,11 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 					}
 				}
 			}
-			acc.StorePart(outRow[x:])
+			if hasRes {
+				vr, _ := archsimd.LoadFloat32x16Part(resRow[x:])
+				acc = acc.Add(vr)
+			}
+			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:])
 		}
 	}
 }
@@ -329,7 +452,11 @@ func conv2DDepthwiseNCHWPaddedStride1AVX512(
 func conv2DDepthwiseNCHWDeintStride2AVX512(
 	evenPlane, oddPlane, kerPlane, outPlane []float32,
 	inH, halfStride, outH, outW, kH, kW, strideH, padTop int,
+	post dwPlanePostOp,
 ) {
+	hasRes := len(post.resPlane) >= outH*outW
+	actKind := post.actKind
+
 	if outW <= 8 {
 		var wBuf [49]archsimd.Float32x8
 		useHoisted := kH*kW <= len(wBuf)
@@ -338,16 +465,30 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 				wBuf[i] = archsimd.BroadcastFloat32x8(kerPlane[i])
 			}
 		}
+		vInit := archsimd.BroadcastFloat32x8(0)
+		if post.hasBias {
+			vInit = archsimd.BroadcastFloat32x8(post.bias)
+		}
+		vLo := archsimd.BroadcastFloat32x8(0)
+		vHi := archsimd.BroadcastFloat32x8(0)
+		if actKind == Conv1x1DirectActClamp {
+			vLo = archsimd.BroadcastFloat32x8(post.clampMin)
+			vHi = archsimd.BroadcastFloat32x8(post.clampMax)
+		}
 		for outY := range outH {
 			outRow := outPlane[outY*outW : (outY+1)*outW]
+			var resRow []float32
+			if hasRes {
+				resRow = post.resPlane[outY*outW : (outY+1)*outW]
+			}
 			yStart := outY*strideH - padTop
 			kyStart := max(0, -yStart)
 			kyEnd := min(kH, inH-yStart)
 			if kyStart >= kyEnd {
-				clear(outRow)
+				fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 				continue
 			}
-			acc := archsimd.BroadcastFloat32x8(0)
+			acc := vInit
 			if useHoisted && kW == 5 {
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart + ky) * halfStride
@@ -385,7 +526,11 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 					}
 				}
 			}
-			acc.StorePart(outRow)
+			if hasRes {
+				vr, _ := archsimd.LoadFloat32x8Part(resRow)
+				acc = acc.Add(vr)
+			}
+			applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow)
 		}
 		return
 	}
@@ -397,18 +542,32 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 			wBuf[i] = archsimd.BroadcastFloat32x16(kerPlane[i])
 		}
 	}
+	vInit := archsimd.BroadcastFloat32x16(0)
+	if post.hasBias {
+		vInit = archsimd.BroadcastFloat32x16(post.bias)
+	}
+	vLo := archsimd.BroadcastFloat32x16(0)
+	vHi := archsimd.BroadcastFloat32x16(0)
+	if actKind == Conv1x1DirectActClamp {
+		vLo = archsimd.BroadcastFloat32x16(post.clampMin)
+		vHi = archsimd.BroadcastFloat32x16(post.clampMax)
+	}
 
 	if outW <= 16 {
 		for outY := range outH {
 			outRow := outPlane[outY*outW : (outY+1)*outW]
+			var resRow []float32
+			if hasRes {
+				resRow = post.resPlane[outY*outW : (outY+1)*outW]
+			}
 			yStart := outY*strideH - padTop
 			kyStart := max(0, -yStart)
 			kyEnd := min(kH, inH-yStart)
 			if kyStart >= kyEnd {
-				clear(outRow)
+				fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 				continue
 			}
-			acc := archsimd.BroadcastFloat32x16(0)
+			acc := vInit
 			if useHoisted && kW == 5 {
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart + ky) * halfStride
@@ -446,24 +605,32 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 					}
 				}
 			}
-			acc.StorePart(outRow)
+			if hasRes {
+				vr, _ := archsimd.LoadFloat32x16Part(resRow)
+				acc = acc.Add(vr)
+			}
+			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow)
 		}
 		return
 	}
 
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
+		var resRow []float32
+		if hasRes {
+			resRow = post.resPlane[outY*outW : (outY+1)*outW]
+		}
 		yStart := outY*strideH - padTop
 		kyStart := max(0, -yStart)
 		kyEnd := min(kH, inH-yStart)
 		if kyStart >= kyEnd {
-			clear(outRow)
+			fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 			continue
 		}
 		x := 0
 		for ; x+32 <= outW; x += 32 {
-			a0 := archsimd.BroadcastFloat32x16(0)
-			a1 := archsimd.BroadcastFloat32x16(0)
+			a0 := vInit
+			a1 := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*halfStride + x
 				kBase := ky * kW
@@ -485,11 +652,15 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 					}
 				}
 			}
-			a0.Store(outRow[x:])
-			a1.Store(outRow[x+16:])
+			if hasRes {
+				a0 = a0.Add(archsimd.LoadFloat32x16(resRow[x:]))
+				a1 = a1.Add(archsimd.LoadFloat32x16(resRow[x+16:]))
+			}
+			applyDWPostOp16(a0, actKind, vLo, vHi).Store(outRow[x:])
+			applyDWPostOp16(a1, actKind, vLo, vHi).Store(outRow[x+16:])
 		}
 		for ; x+16 <= outW; x += 16 {
-			acc := archsimd.BroadcastFloat32x16(0)
+			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*halfStride + x
 				kBase := ky * kW
@@ -507,10 +678,13 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 					}
 				}
 			}
-			acc.Store(outRow[x:])
+			if hasRes {
+				acc = acc.Add(archsimd.LoadFloat32x16(resRow[x:]))
+			}
+			applyDWPostOp16(acc, actKind, vLo, vHi).Store(outRow[x:])
 		}
 		if x < outW {
-			acc := archsimd.BroadcastFloat32x16(0)
+			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*halfStride + x
 				kBase := ky * kW
@@ -528,16 +702,21 @@ func conv2DDepthwiseNCHWDeintStride2AVX512(
 					}
 				}
 			}
-			acc.StorePart(outRow[x:])
+			if hasRes {
+				vr, _ := archsimd.LoadFloat32x16Part(resRow[x:])
+				acc = acc.Add(vr)
+			}
+			applyDWPostOp16(acc, actKind, vLo, vHi).StorePart(outRow[x:])
 		}
 	}
 }
 
 // conv2DDepthwiseNCHWPlaneAVX2 executes a single (b, c) depthwise plane for dilH=dilW=1
-// and strideW in {1, 2} using AVX2 Float32x8 kernels (zero scalar border/tail loops).
+// and strideW in {1, 2} using AVX2 Float32x8 kernels with in-register post-op fusion.
 func conv2DDepthwiseNCHWPlaneAVX2(
 	inPlane, kerPlane, outPlane, scratch []float32,
 	inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft int,
+	post dwPlanePostOp,
 ) {
 	rowStride, _ := dwNCHWPlaneScratchSize(inH, inW, outW, kW, strideW, padLeft)
 	var wBuf [49]archsimd.Float32x8
@@ -547,23 +726,39 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 			wBuf[i] = archsimd.BroadcastFloat32x8(kerPlane[i])
 		}
 	}
+	hasRes := len(post.resPlane) >= outH*outW
+	actKind := post.actKind
+	vInit := archsimd.BroadcastFloat32x8(0)
+	if post.hasBias {
+		vInit = archsimd.BroadcastFloat32x8(post.bias)
+	}
+	vLo := archsimd.BroadcastFloat32x8(0)
+	vHi := archsimd.BroadcastFloat32x8(0)
+	if actKind == Conv1x1DirectActClamp {
+		vLo = archsimd.BroadcastFloat32x8(post.clampMin)
+		vHi = archsimd.BroadcastFloat32x8(post.clampMax)
+	}
 
 	if strideW == 1 {
 		padPlane := scratch[:inH*rowStride]
 		padNCHWPlaneStride1(inPlane, padPlane, inH, inW, padLeft, rowStride)
 		for outY := range outH {
 			outRow := outPlane[outY*outW : (outY+1)*outW]
+			var resRow []float32
+			if hasRes {
+				resRow = post.resPlane[outY*outW : (outY+1)*outW]
+			}
 			yStart := outY*strideH - padTop
 			kyStart := max(0, -yStart)
 			kyEnd := min(kH, inH-yStart)
 			if kyStart >= kyEnd {
-				clear(outRow)
+				fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 				continue
 			}
 			x := 0
 			for ; x+16 <= outW; x += 16 {
-				a0 := archsimd.BroadcastFloat32x8(0)
-				a1 := archsimd.BroadcastFloat32x8(0)
+				a0 := vInit
+				a1 := vInit
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -578,11 +773,15 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 						a1 = archsimd.LoadFloat32x8(padPlane[rBase+kx+8:]).MulAdd(vw, a1)
 					}
 				}
-				a0.Store(outRow[x:])
-				a1.Store(outRow[x+8:])
+				if hasRes {
+					a0 = a0.Add(archsimd.LoadFloat32x8(resRow[x:]))
+					a1 = a1.Add(archsimd.LoadFloat32x8(resRow[x+8:]))
+				}
+				applyDWPostOp8(a0, actKind, vLo, vHi).Store(outRow[x:])
+				applyDWPostOp8(a1, actKind, vLo, vHi).Store(outRow[x+8:])
 			}
 			for ; x+8 <= outW; x += 8 {
-				acc := archsimd.BroadcastFloat32x8(0)
+				acc := vInit
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -596,10 +795,13 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 						acc = archsimd.LoadFloat32x8(padPlane[rBase+kx:]).MulAdd(vw, acc)
 					}
 				}
-				acc.Store(outRow[x:])
+				if hasRes {
+					acc = acc.Add(archsimd.LoadFloat32x8(resRow[x:]))
+				}
+				applyDWPostOp8(acc, actKind, vLo, vHi).Store(outRow[x:])
 			}
 			if x < outW {
-				acc := archsimd.BroadcastFloat32x8(0)
+				acc := vInit
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -613,7 +815,11 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 						acc = archsimd.LoadFloat32x8(padPlane[rBase+kx:]).MulAdd(vw, acc)
 					}
 				}
-				acc.StorePart(outRow[x:])
+				if hasRes {
+					vr, _ := archsimd.LoadFloat32x8Part(resRow[x:])
+					acc = acc.Add(vr)
+				}
+				applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow[x:])
 			}
 		}
 		return
@@ -626,17 +832,21 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 	padDeinterleaveNCHWPlaneStride2AVX2(inPlane, evenPlane, oddPlane, tmpRow, inH, inW, padLeft, rowStride)
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
+		var resRow []float32
+		if hasRes {
+			resRow = post.resPlane[outY*outW : (outY+1)*outW]
+		}
 		yStart := outY*strideH - padTop
 		kyStart := max(0, -yStart)
 		kyEnd := min(kH, inH-yStart)
 		if kyStart >= kyEnd {
-			clear(outRow)
+			fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 			continue
 		}
 		x := 0
 		for ; x+16 <= outW; x += 16 {
-			a0 := archsimd.BroadcastFloat32x8(0)
-			a1 := archsimd.BroadcastFloat32x8(0)
+			a0 := vInit
+			a1 := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*rowStride + x
 				kBase := ky * kW
@@ -658,11 +868,15 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 					}
 				}
 			}
-			a0.Store(outRow[x:])
-			a1.Store(outRow[x+8:])
+			if hasRes {
+				a0 = a0.Add(archsimd.LoadFloat32x8(resRow[x:]))
+				a1 = a1.Add(archsimd.LoadFloat32x8(resRow[x+8:]))
+			}
+			applyDWPostOp8(a0, actKind, vLo, vHi).Store(outRow[x:])
+			applyDWPostOp8(a1, actKind, vLo, vHi).Store(outRow[x+8:])
 		}
 		for ; x+8 <= outW; x += 8 {
-			acc := archsimd.BroadcastFloat32x8(0)
+			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*rowStride + x
 				kBase := ky * kW
@@ -680,10 +894,13 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 					}
 				}
 			}
-			acc.Store(outRow[x:])
+			if hasRes {
+				acc = acc.Add(archsimd.LoadFloat32x8(resRow[x:]))
+			}
+			applyDWPostOp8(acc, actKind, vLo, vHi).Store(outRow[x:])
 		}
 		if x < outW {
-			acc := archsimd.BroadcastFloat32x8(0)
+			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*rowStride + x
 				kBase := ky * kW
@@ -701,7 +918,11 @@ func conv2DDepthwiseNCHWPlaneAVX2(
 					}
 				}
 			}
-			acc.StorePart(outRow[x:])
+			if hasRes {
+				vr, _ := archsimd.LoadFloat32x8Part(resRow[x:])
+				acc = acc.Add(vr)
+			}
+			applyDWPostOp8(acc, actKind, vLo, vHi).StorePart(outRow[x:])
 		}
 	}
 }

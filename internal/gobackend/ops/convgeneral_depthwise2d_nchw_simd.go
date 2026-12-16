@@ -10,11 +10,23 @@ func init() {
 	conv2DDepthwiseNCHWPlaneFn = conv2DDepthwiseNCHWPlaneSIMD
 }
 
+func applyDWPostOpSIMD(v simd.Float32s, actKind int, vLo, vHi simd.Float32s) simd.Float32s {
+	if actKind == Conv1x1DirectActRelu {
+		return v.Max(vLo)
+	}
+	if actKind == Conv1x1DirectActClamp {
+		return v.Max(vLo).Min(vHi)
+	}
+	return v
+}
+
 // conv2DDepthwiseNCHWPlaneSIMD executes a single (b, c) NCHW depthwise plane for dilH=dilW=1
-// and strideW in {1, 2} using portable Go SIMD (e.g. ARM64 NEON) with zero border/tail scalar loops.
+// and strideW in {1, 2} using portable Go SIMD (e.g. ARM64 NEON) with zero border/tail scalar loops
+// and in-register Bias + Residual + ReLU/Clamp post-op fusion.
 func conv2DDepthwiseNCHWPlaneSIMD(
 	inPlane, kerPlane, outPlane, scratch []float32,
 	inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft int,
+	post dwPlanePostOp,
 ) {
 	rowStride, _ := dwNCHWPlaneScratchSize(inH, inW, outW, kW, strideW, padLeft)
 	vLen := simd.BroadcastFloat32s(0).Len()
@@ -26,23 +38,39 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 			wBuf[i] = simd.BroadcastFloat32s(kerPlane[i])
 		}
 	}
+	hasRes := len(post.resPlane) >= outH*outW
+	actKind := post.actKind
+	vInit := simd.BroadcastFloat32s(0)
+	if post.hasBias {
+		vInit = simd.BroadcastFloat32s(post.bias)
+	}
+	vLo := simd.BroadcastFloat32s(0)
+	vHi := simd.BroadcastFloat32s(0)
+	if actKind == Conv1x1DirectActClamp {
+		vLo = simd.BroadcastFloat32s(post.clampMin)
+		vHi = simd.BroadcastFloat32s(post.clampMax)
+	}
 
 	if strideW == 1 {
 		padPlane := scratch[:inH*rowStride]
 		padNCHWPlaneStride1(inPlane, padPlane, inH, inW, padLeft, rowStride)
 		for outY := range outH {
 			outRow := outPlane[outY*outW : (outY+1)*outW]
+			var resRow []float32
+			if hasRes {
+				resRow = post.resPlane[outY*outW : (outY+1)*outW]
+			}
 			yStart := outY*strideH - padTop
 			kyStart := max(0, -yStart)
 			kyEnd := min(kH, inH-yStart)
 			if kyStart >= kyEnd {
-				clear(outRow)
+				fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 				continue
 			}
 			x := 0
 			for ; x+vLen2 <= outW; x += vLen2 {
-				a0 := simd.BroadcastFloat32s(0)
-				a1 := simd.BroadcastFloat32s(0)
+				a0 := vInit
+				a1 := vInit
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -57,11 +85,15 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 						a1 = simd.LoadFloat32s(padPlane[rBase+kx+vLen:]).MulAdd(vw, a1)
 					}
 				}
-				a0.Store(outRow[x:])
-				a1.Store(outRow[x+vLen:])
+				if hasRes {
+					a0 = a0.Add(simd.LoadFloat32s(resRow[x:]))
+					a1 = a1.Add(simd.LoadFloat32s(resRow[x+vLen:]))
+				}
+				applyDWPostOpSIMD(a0, actKind, vLo, vHi).Store(outRow[x:])
+				applyDWPostOpSIMD(a1, actKind, vLo, vHi).Store(outRow[x+vLen:])
 			}
 			for ; x+vLen <= outW; x += vLen {
-				acc := simd.BroadcastFloat32s(0)
+				acc := vInit
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -75,10 +107,13 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 						acc = simd.LoadFloat32s(padPlane[rBase+kx:]).MulAdd(vw, acc)
 					}
 				}
-				acc.Store(outRow[x:])
+				if hasRes {
+					acc = acc.Add(simd.LoadFloat32s(resRow[x:]))
+				}
+				applyDWPostOpSIMD(acc, actKind, vLo, vHi).Store(outRow[x:])
 			}
 			if x < outW {
-				acc := simd.BroadcastFloat32s(0)
+				acc := vInit
 				for ky := kyStart; ky < kyEnd; ky++ {
 					rBase := (yStart+ky)*rowStride + x
 					kBase := ky * kW
@@ -92,7 +127,11 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 						acc = simd.LoadFloat32s(padPlane[rBase+kx:]).MulAdd(vw, acc)
 					}
 				}
-				acc.StorePart(outRow[x:])
+				if hasRes {
+					vr, _ := simd.LoadFloat32sPart(resRow[x:])
+					acc = acc.Add(vr)
+				}
+				applyDWPostOpSIMD(acc, actKind, vLo, vHi).StorePart(outRow[x:])
 			}
 		}
 		return
@@ -122,17 +161,21 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 
 	for outY := range outH {
 		outRow := outPlane[outY*outW : (outY+1)*outW]
+		var resRow []float32
+		if hasRes {
+			resRow = post.resPlane[outY*outW : (outY+1)*outW]
+		}
 		yStart := outY*strideH - padTop
 		kyStart := max(0, -yStart)
 		kyEnd := min(kH, inH-yStart)
 		if kyStart >= kyEnd {
-			clear(outRow)
+			fillDWZeroRowScalar(outRow, resRow, post, hasRes)
 			continue
 		}
 		x := 0
 		for ; x+vLen2 <= outW; x += vLen2 {
-			a0 := simd.BroadcastFloat32s(0)
-			a1 := simd.BroadcastFloat32s(0)
+			a0 := vInit
+			a1 := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*rowStride + x
 				kBase := ky * kW
@@ -154,11 +197,15 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 					}
 				}
 			}
-			a0.Store(outRow[x:])
-			a1.Store(outRow[x+vLen:])
+			if hasRes {
+				a0 = a0.Add(simd.LoadFloat32s(resRow[x:]))
+				a1 = a1.Add(simd.LoadFloat32s(resRow[x+vLen:]))
+			}
+			applyDWPostOpSIMD(a0, actKind, vLo, vHi).Store(outRow[x:])
+			applyDWPostOpSIMD(a1, actKind, vLo, vHi).Store(outRow[x+vLen:])
 		}
 		for ; x+vLen <= outW; x += vLen {
-			acc := simd.BroadcastFloat32s(0)
+			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*rowStride + x
 				kBase := ky * kW
@@ -176,10 +223,13 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 					}
 				}
 			}
-			acc.Store(outRow[x:])
+			if hasRes {
+				acc = acc.Add(simd.LoadFloat32s(resRow[x:]))
+			}
+			applyDWPostOpSIMD(acc, actKind, vLo, vHi).Store(outRow[x:])
 		}
 		if x < outW {
-			acc := simd.BroadcastFloat32s(0)
+			acc := vInit
 			for ky := kyStart; ky < kyEnd; ky++ {
 				rBase := (yStart+ky)*rowStride + x
 				kBase := ky * kW
@@ -197,7 +247,11 @@ func conv2DDepthwiseNCHWPlaneSIMD(
 					}
 				}
 			}
-			acc.StorePart(outRow[x:])
+			if hasRes {
+				vr, _ := simd.LoadFloat32sPart(resRow[x:])
+				acc = acc.Add(vr)
+			}
+			applyDWPostOpSIMD(acc, actKind, vLo, vHi).StorePart(outRow[x:])
 		}
 	}
 }

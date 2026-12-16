@@ -642,3 +642,51 @@ Profiling MobileNetV2, MobileNetV4-Small, and HGNetV2-B4 after Step 1 showed thr
 Parity checks (`-test_backend=onnx:cpu`, batch=16): `16/16` ArgMax matches on all 4 checked models (`MobileNetV2` `1.19e-5`, `MobileNetV4-Small` `2.86e-5`, `MobileNetV3-Small` `1.76e-5`, `HGNetV2-B4` `9.15e-6`).
 
 
+
+### Phase 4 (Steps 3 & 4): Zero-Copy `3×3` Depthwise + In-Register Post-Ops, Zero-`PackRHS` Winograd & Direct `im2col` GEMM
+
+#### Problem & Diagnosis
+
+Profiling MobileNetV2, MobileNetV4-Small, and HGNetV2-B4 after Step 2 revealed three remaining bottlenecks:
+1. **`NCHW` 2D Depthwise (`8.2 ms/batch` = `39%` of MobileNetV2; `2.65 ms/batch` = `27%` of MobileNetV4-Small)**:
+   - Wide `3×3` `strideW == 2` planes (`[16, 96, 56, 56]` from `112×112` = `2.17 ms`) spent `74%` of CPU time copying and deinterleaving into `evenPlane`/`oddPlane` (`padDeinterleaveNCHWPlaneStride2`).
+   - Wide `3×3` `strideW == 1` planes (`[16, 32, 112, 112]` = `1.15 ms`, `[16, 144, 56, 56]` = `1.13 ms`) invoked per-row functions (`129k` calls/batch) without weight hoisting or fused post-op.
+   - All plane-level depthwise kernels still ran a trailing `ApplyRowPostOpFloat32` pass (`5.9%` CPU on MobileNetV2) and zeroed an `18 KiB` `stackBuf[4608]` on every worker call (`1.6%` CPU in `memclrNoHeapPointers`), even for tiny `7×7`/`14×14` planes.
+2. **Winograd `F(2×2, 3×3)` (`46.4 ms/batch` = `38%` of HGNetV2-B4)**:
+   - The 16 batched GEMMs `M[p] = U[p] @ V[p]` (`48×48` / `96×96` × `chunkTiles`) spent `6.45%` of total HGNetV2-B4 CPU in `avx512PackRHSFullStripsAsm` packing `V[p]` and allocating per-worker matmul scratch buffers.
+   - `winogradTransformOutputPlane` wrote `outRow0`/`outRow1` and immediately re-read them in `ApplyRowPostOpFloat32` (`4.42%` CPU).
+   - `winogradTransformInputPlane` zeroed an `8 KiB` stack `borderStrip` per plane (`~110 MiB/batch`), ran nested `4×4` branch loops (`winogradInputTileBorder`, `2.8%` CPU) on every interior row's left/right border, and fell back to scalar `winogradInputTileInterior` (`2.5%` CPU) on `< 8`-tile remainders.
+3. **Strided `3×3` `im2col` + GEMM (`2.57 ms/batch` = `26%` of MobileNetV4-Small; `1.14 ms` of MobileNetV2; `4.53 ms` of HGNetV2-B4)**:
+   - L2-tiled `im2col` + `matmul.ExecuteWithEpilogue` re-packed kernel weights and `im2col` columns on every `(image, yTile)`, allocated a temporary `outTileBuf`, copied `curOut → outSlice`, and applied `ApplyRowPostOpFloat32` in a second pass.
+
+#### Discarded Experiments & Key Lessons
+
+- **Rolling `kH`-row ring-buffer for `NCHW` 2D depthwise**: Replacing the full-plane `padPlane` with a `kH`-row ring buffer (`padNCHWRowStride1` + `(y % kH)` + `rowOffs` indirection) **regressed all 5 tested models** (`MobileNetV2` `672 → 701ms`, `MobileNetV4-Small` `272 → 292ms`, `MobileNetV3-Small` `199 → 205ms`). Profiling revealed two hardware causes: (1) writing a padded row via `memmove` and immediately loading it unaligned (`rBase+1`, `rBase+2`) ~10 cycles later triggered x86 **store-to-load forwarding (STLF) stalls**, whereas full-plane `padPlane` writes the entire plane before reading so the store buffer drains; and (2) runtime integer modulo `% kH` + `rowOffs[ky]` indirection prevented clean register/address generation.
+- **Zero-copy `3×3` depthwise on narrow maps (`7×7`, `14×14`, `28×28`) & non-inlined border calls**: Applying zero-copy `3×3` to `7×7`/`14×14` regressed MobileNetV2 (`672 → 800ms`) because (a) calling a non-inlined `dw3x3ScalarPixel` inside `for outY` spilled and reloaded all 12–15 caller-saved ZMM registers on every row (`26%` of kernel time), and (b) masked `LoadFloat32x16Part` + 2 border pixels per row was slower than a single unmasked `Float32x8`/`Float32x16` over an L1D-resident `padPlane` (`672 B` / `1.8 KiB`). Gating zero-copy `3×3` to wide maps (`outW > 32` for `strideW == 1`, `outW > 16` for `strideW == 2`) and inlining all per-row borders/tails eliminated every ZMM spill and delivered the full speedup.
+- **16× masked `LoadFloat32x16Part` on Winograd tails**: Using `LoadFloat32x16Part` for all 16 `m0..m15` points on `rem = 2` (`36×36`) and `rem = 4` (`72×72`) cost `3.6%` CPU in Go's `Float32x16.Masked` opmask setup. Adding a `+16`-float trailing guard to `mBuf` let `winogradOutputRowAVX512` use unmasked `LoadFloat32x8` for `3..7` tails (and scalar for `1..2`), and gating the masked input tail to `rem >= 4` recovered the full gain (`HGNetV2-B4` `3.718s → 3.680s`).
+
+#### Changes
+
+- **Zero-copy `3×3` `NCHW` depthwise + in-register post-ops** (`ops/convgeneral_depthwise2d.go`, `ops/convgeneral_depthwise2d_nchw_3x3_amd64.go`, `ops/convgeneral_depthwise2d_nchw_amd64.go`, `ops/convgeneral_depthwise2d_nchw_simd.go`):
+  - Added dedicated zero-copy `3×3` AVX-512 & AVX2 plane kernels (`conv2DDepthwiseNCHW3x3Plane{AVX512,AVX2}`) for wide maps (`strideW == 1 && outW > 32`, `strideW == 2 && outW > 16`): hoists all 9 kernel taps + post-op constants once per plane, reads directly from `inPlane` with zero scratch/copy/STLF stalls (in-register `ConcatPermute` deinterleaving for `strideW == 2`), uses 3 independent row FMA chains for ILP, inlines all per-row borders/tails (zero caller-saved ZMM/YMM spills), and fuses `Bias + Residual + ReLU/Clamp` in SIMD registers.
+  - Added in-register `dwPlanePostOp` (`Bias + Residual + ReLU/Clamp`) across the full-plane padded AVX-512, AVX2, and portable `simd` (ARM64 NEON) kernels, unrolled `kW == 3`/`kW == 5` wide loops, and split worker stack scratch into `smallBuf[512]` vs `medBuf[4608]` to avoid zeroing `18 KiB` for narrow `7×7`/`14×14` planes.
+- **Winograd `F(2×2, 3×3)` zero-`PackRHS` GEMM + fused output post-op + streamlined transforms** (`ops/convgeneral_nchw_winograd.go`, `ops/convgeneral_nchw_winograd_simd_amd64.go`):
+  - Pre-packs `U[16, outC, inC]` once across all chunks and executes the 16 `M[p] = U[p] @ V[p]` GEMMs via `Conv1x1DirectKernel` whenever `canUseDirectConv1x1(chunkTiles)` holds, completely eliminating `avx512PackRHSFullStripsAsm` (`6.45%` CPU) and reducing `HGNetV2-B4` Peak MaxRSS from `2.3 → 2.1 GiB`.
+  - Fused `Bias + Residual + ReLU/Clamp` directly into `winogradOutputRow{AVX512,AVX2}` with unmasked `Float32x8` tail loads (backed by a `+16`-float guard on `mBuf`), eliminating the trailing `ApplyRowPostOpFloat32` pass (`4.42%` CPU).
+  - Hoisted `borderStrip` allocation to worker scope (eliminating per-plane `8 KiB` zeroing), added branchless left/right border tile fast paths for `padLeft == 1`, and added a `4..7`-tile masked AVX-512 input tail.
+- **Direct `im2col` + unpacked-RHS tiled GEMM** (`ops/convgeneral_nchw_im2col_direct.go`, wired into `ops/convgeneral_nchw.go`):
+  - Reuses `Conv1x1DirectKernel` for general `NCHW`/`NCW` convolutions with `canUseDirectConv1x1(outHW) && outW%512 != 0 && outCPerGroup*K <= 262144`: packs weights once across the batch, runs L1D/L2-tiled `im2col` straight into `dk.Panel` (zero `PackRHS`), writes directly into the strided output tensor (`outStride = outHW`, zero `outTileBuf`/copy), and fuses `Bias + Residual + ReLU/Clamp` in registers.
+- **Tests** (`gobackend/conv_postop_fusion_test.go`): Added 7 end-to-end tests covering wide zero-copy `3×3` depthwise (`s=1`, `s=2`, odd widths, large padding), Winograd `72×72` and `64×64` alias fallback with post-ops, and multi-K direct `im2col` strided `3×3`. Verified `-race` on AVX-512 and AVX2, scalar (`GOEXPERIMENT=""`), `GOARCH=arm64` build, and `go vet`.
+
+#### Results (`-dtype=float32 -limit=512 -batch=16 -warmup=5 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd`)
+
+| Model | After Step 2 (`feacd19`) | After Steps 3 & 4 | Steps 3–4 Gain | Cumulative Phase 4 Gain | `onnx:cpu` (ORT v1.32) | `go` vs `onnx:cpu` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Xenova/convnext-tiny-224` | `2.926s` (`175.0 img/s`) | **`2.858s` (`179.2 img/s`)** | **`+2.4%`** | **`+2.5%`** | `4.443s` (`115.2 img/s`) | **`1.55×` faster** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `977ms` (`524.1 img/s`) | **`930ms` (`550.4 img/s`)** | **`+5.0%`** | **`+10.7%`** | `1.137s` (`450.3 img/s`) | **`1.22×` faster** |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `199ms` (`2,576 img/s`) | **`181ms` (`2,830 img/s`)** | **`+9.9%`** | **`+13.4%`** | `216ms` (`2,368 img/s`) | **`1.20×` faster** |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `272ms` (`1,881 img/s`) | **`239ms` (`2,139 img/s`)** | **`+13.7%`** | **`+19.4%`** | `170ms` (`3,018 img/s`) | **`0.71×`** |
+| `onnx-community/mobilenet_v2_1.0_224` | `672ms` (`761.9 img/s`) | **`645ms` (`793.6 img/s`)** | **`+4.2%`** | **`+14.0%`** | `408ms` (`1,254 img/s`) | **`0.63×`** |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `3.997s` (`128.1 img/s`, `2.3 GiB`) | **`3.660s` (`139.9 img/s`, `2.1 GiB`)** | **`+9.2%`** | **`+28.5%`** | `2.619s` (`195.5 img/s`, `1.7 GiB`) | **`0.72×`** |
+
+Parity checks (`-test_backend=onnx:cpu`, `batch=16`): `16/16` ArgMax matches on all 6 models on AVX-512 (`MobileNetV2` `1.24e-5`, `MobileNetV4-Small` `3.24e-5`, `MobileNetV3-Small` `1.60e-5`, `PP-OCRv6` `1.02e-3`, `HGNetV2-B4` `9.33e-6`, `ConvNeXt-Tiny` `2.02e-4`) and on AVX2 (`MobileNetV2` `1.44e-5`, `HGNetV2-B4` `8.85e-6`).

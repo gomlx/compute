@@ -118,6 +118,69 @@ func winogradInputRowAVX512(
 	if tx < txEnd {
 		tx = winogradInputRowAVX2(inPlane, inW, inY0, padLeft, vFlat, vBase, vMatStride, tx, txEnd)
 	}
+	// Handle remaining 4..7 interior tiles with masked AVX-512 loads/stores;
+	// tiny 1..3 tails (e.g. 72x72's rem=2) are faster as scalar than 24 masked ops.
+	if tx < txEnd {
+		rem := txEnd - tx
+		inX0 := 2*tx - padLeft
+		need := 2*rem + 2
+		if rem >= 4 && rem <= 7 && inX0 >= 0 && inX0+need <= inW {
+			a0, _ := archsimd.LoadFloat32x16Part(inPlane[r0Off+inX0 : r0Off+inX0+need])
+			b0, _ := archsimd.LoadFloat32x16Part(inPlane[r0Off+inX0+2 : r0Off+inX0+need])
+			d00 := a0.ConcatPermute(a0, evenIdx)
+			d01 := a0.ConcatPermute(a0, oddIdx)
+			d02 := b0.ConcatPermute(b0, evenIdx)
+			d03 := b0.ConcatPermute(b0, oddIdx)
+
+			a0, _ = archsimd.LoadFloat32x16Part(inPlane[r1Off+inX0 : r1Off+inX0+need])
+			b0, _ = archsimd.LoadFloat32x16Part(inPlane[r1Off+inX0+2 : r1Off+inX0+need])
+			d10 := a0.ConcatPermute(a0, evenIdx)
+			d11 := a0.ConcatPermute(a0, oddIdx)
+			d12 := b0.ConcatPermute(b0, evenIdx)
+			d13 := b0.ConcatPermute(b0, oddIdx)
+
+			a0, _ = archsimd.LoadFloat32x16Part(inPlane[r2Off+inX0 : r2Off+inX0+need])
+			b0, _ = archsimd.LoadFloat32x16Part(inPlane[r2Off+inX0+2 : r2Off+inX0+need])
+			d20 := a0.ConcatPermute(a0, evenIdx)
+			d21 := a0.ConcatPermute(a0, oddIdx)
+			d22 := b0.ConcatPermute(b0, evenIdx)
+			d23 := b0.ConcatPermute(b0, oddIdx)
+
+			a0, _ = archsimd.LoadFloat32x16Part(inPlane[r3Off+inX0 : r3Off+inX0+need])
+			b0, _ = archsimd.LoadFloat32x16Part(inPlane[r3Off+inX0+2 : r3Off+inX0+need])
+			d30 := a0.ConcatPermute(a0, evenIdx)
+			d31 := a0.ConcatPermute(a0, oddIdx)
+			d32 := b0.ConcatPermute(b0, evenIdx)
+			d33 := b0.ConcatPermute(b0, oddIdx)
+
+			vOff := vBase + tx
+
+			t00, t01, t02, t03 := d00.Sub(d20), d01.Sub(d21), d02.Sub(d22), d03.Sub(d23)
+			t00.Sub(t02).StorePart(vFlat[0*vMatStride+vOff : 0*vMatStride+vOff+rem])
+			t01.Add(t02).StorePart(vFlat[1*vMatStride+vOff : 1*vMatStride+vOff+rem])
+			t02.Sub(t01).StorePart(vFlat[2*vMatStride+vOff : 2*vMatStride+vOff+rem])
+			t01.Sub(t03).StorePart(vFlat[3*vMatStride+vOff : 3*vMatStride+vOff+rem])
+
+			t10, t11, t12, t13 := d10.Add(d20), d11.Add(d21), d12.Add(d22), d13.Add(d23)
+			t10.Sub(t12).StorePart(vFlat[4*vMatStride+vOff : 4*vMatStride+vOff+rem])
+			t11.Add(t12).StorePart(vFlat[5*vMatStride+vOff : 5*vMatStride+vOff+rem])
+			t12.Sub(t11).StorePart(vFlat[6*vMatStride+vOff : 6*vMatStride+vOff+rem])
+			t11.Sub(t13).StorePart(vFlat[7*vMatStride+vOff : 7*vMatStride+vOff+rem])
+
+			t20, t21, t22, t23 := d20.Sub(d10), d21.Sub(d11), d22.Sub(d12), d23.Sub(d13)
+			t20.Sub(t22).StorePart(vFlat[8*vMatStride+vOff : 8*vMatStride+vOff+rem])
+			t21.Add(t22).StorePart(vFlat[9*vMatStride+vOff : 9*vMatStride+vOff+rem])
+			t22.Sub(t21).StorePart(vFlat[10*vMatStride+vOff : 10*vMatStride+vOff+rem])
+			t21.Sub(t23).StorePart(vFlat[11*vMatStride+vOff : 11*vMatStride+vOff+rem])
+
+			t30, t31, t32, t33 := d10.Sub(d30), d11.Sub(d31), d12.Sub(d32), d13.Sub(d33)
+			t30.Sub(t32).StorePart(vFlat[12*vMatStride+vOff : 12*vMatStride+vOff+rem])
+			t31.Add(t32).StorePart(vFlat[13*vMatStride+vOff : 13*vMatStride+vOff+rem])
+			t32.Sub(t31).StorePart(vFlat[14*vMatStride+vOff : 14*vMatStride+vOff+rem])
+			t31.Sub(t33).StorePart(vFlat[15*vMatStride+vOff : 15*vMatStride+vOff+rem])
+			tx = txEnd
+		}
+	}
 	return tx
 }
 
@@ -207,11 +270,23 @@ func winogradInputRowAVX2(
 func winogradOutputRowAVX512(
 	mFlat []float32,
 	mBase, mMatStride int,
-	outRow0, outRow1 []float32,
+	outRow0, outRow1, resRow0, resRow1 []float32,
 	txStart, txEnd int,
+	post dwPlanePostOp,
 ) int {
 	loIdx := archsimd.LoadUint32x16Array(&winogradInterleaveLo16)
 	hiIdx := archsimd.LoadUint32x16Array(&winogradInterleaveHi16)
+	hasBias := post.hasBias
+	vBias := archsimd.BroadcastFloat32x16(post.bias)
+	hasRes := len(resRow0) > 0
+	actKind := post.actKind
+	vLo := archsimd.BroadcastFloat32x16(0)
+	vHi := archsimd.BroadcastFloat32x16(0)
+	if actKind == Conv1x1DirectActClamp {
+		vLo = archsimd.BroadcastFloat32x16(post.clampMin)
+		vHi = archsimd.BroadcastFloat32x16(post.clampMax)
+	}
+
 	tx := txStart
 	for ; tx+16 <= txEnd; tx += 16 {
 		mOff := mBase + tx
@@ -246,15 +321,113 @@ func winogradOutputRowAVX512(
 		y01 := s01.Sub(s02).Sub(s03)
 		y10 := s10.Add(s11).Add(s12)
 		y11 := s11.Sub(s12).Sub(s13)
+		if hasBias {
+			y00 = y00.Add(vBias)
+			y01 = y01.Add(vBias)
+			y10 = y10.Add(vBias)
+			y11 = y11.Add(vBias)
+		}
+
+		o0Lo := y00.ConcatPermute(y01, loIdx)
+		o0Hi := y00.ConcatPermute(y01, hiIdx)
+		o1Lo := y10.ConcatPermute(y11, loIdx)
+		o1Hi := y10.ConcatPermute(y11, hiIdx)
 
 		xOff := 2 * tx
-		y00.ConcatPermute(y01, loIdx).Store(outRow0[xOff:])
-		y00.ConcatPermute(y01, hiIdx).Store(outRow0[xOff+16:])
-		y10.ConcatPermute(y11, loIdx).Store(outRow1[xOff:])
-		y10.ConcatPermute(y11, hiIdx).Store(outRow1[xOff+16:])
+		if hasRes {
+			o0Lo = o0Lo.Add(archsimd.LoadFloat32x16(resRow0[xOff:]))
+			o0Hi = o0Hi.Add(archsimd.LoadFloat32x16(resRow0[xOff+16:]))
+			o1Lo = o1Lo.Add(archsimd.LoadFloat32x16(resRow1[xOff:]))
+			o1Hi = o1Hi.Add(archsimd.LoadFloat32x16(resRow1[xOff+16:]))
+		}
+		applyDWPostOp16(o0Lo, actKind, vLo, vHi).Store(outRow0[xOff:])
+		applyDWPostOp16(o0Hi, actKind, vLo, vHi).Store(outRow0[xOff+16:])
+		applyDWPostOp16(o1Lo, actKind, vLo, vHi).Store(outRow1[xOff:])
+		applyDWPostOp16(o1Hi, actKind, vLo, vHi).Store(outRow1[xOff+16:])
 	}
-	if tx < txEnd {
-		tx = winogradOutputRowAVX2(mFlat, mBase, mMatStride, outRow0, outRow1, tx, txEnd)
+	if tx+8 <= txEnd {
+		tx = winogradOutputRowAVX2(mFlat, mBase, mMatStride, outRow0, outRow1, resRow0, resRow1, tx, txEnd, post)
+	}
+	if rem := txEnd - tx; rem >= 3 && 15*mMatStride+mBase+tx+8 <= len(mFlat) {
+		// 3..7 tile tail (6..14 output pixels): unmasked Float32x8 loads (using mFlat's +16 guard),
+		// avoiding 16 masked LoadPart opmask setups.
+		interleaveIdx := archsimd.LoadUint32x8Array(&winogradInterleaveIdx8)
+		vBias8 := archsimd.BroadcastFloat32x8(post.bias)
+		vLo8 := archsimd.BroadcastFloat32x8(0)
+		vHi8 := archsimd.BroadcastFloat32x8(0)
+		if actKind == Conv1x1DirectActClamp {
+			vLo8 = archsimd.BroadcastFloat32x8(post.clampMin)
+			vHi8 = archsimd.BroadcastFloat32x8(post.clampMax)
+		}
+		mOff := mBase + tx
+		m0 := archsimd.LoadFloat32x8(mFlat[0*mMatStride+mOff:])
+		m1 := archsimd.LoadFloat32x8(mFlat[1*mMatStride+mOff:])
+		m2 := archsimd.LoadFloat32x8(mFlat[2*mMatStride+mOff:])
+		m3 := archsimd.LoadFloat32x8(mFlat[3*mMatStride+mOff:])
+		m4 := archsimd.LoadFloat32x8(mFlat[4*mMatStride+mOff:])
+		m5 := archsimd.LoadFloat32x8(mFlat[5*mMatStride+mOff:])
+		m6 := archsimd.LoadFloat32x8(mFlat[6*mMatStride+mOff:])
+		m7 := archsimd.LoadFloat32x8(mFlat[7*mMatStride+mOff:])
+		m8 := archsimd.LoadFloat32x8(mFlat[8*mMatStride+mOff:])
+		m9 := archsimd.LoadFloat32x8(mFlat[9*mMatStride+mOff:])
+		m10 := archsimd.LoadFloat32x8(mFlat[10*mMatStride+mOff:])
+		m11 := archsimd.LoadFloat32x8(mFlat[11*mMatStride+mOff:])
+		m12 := archsimd.LoadFloat32x8(mFlat[12*mMatStride+mOff:])
+		m13 := archsimd.LoadFloat32x8(mFlat[13*mMatStride+mOff:])
+		m14 := archsimd.LoadFloat32x8(mFlat[14*mMatStride+mOff:])
+		m15 := archsimd.LoadFloat32x8(mFlat[15*mMatStride+mOff:])
+
+		s00 := m0.Add(m4).Add(m8)
+		s01 := m1.Add(m5).Add(m9)
+		s02 := m2.Add(m6).Add(m10)
+		s03 := m3.Add(m7).Add(m11)
+
+		s10 := m4.Sub(m8).Sub(m12)
+		s11 := m5.Sub(m9).Sub(m13)
+		s12 := m6.Sub(m10).Sub(m14)
+		s13 := m7.Sub(m11).Sub(m15)
+
+		y00 := s00.Add(s01).Add(s02)
+		y01 := s01.Sub(s02).Sub(s03)
+		y10 := s10.Add(s11).Add(s12)
+		y11 := s11.Sub(s12).Sub(s13)
+		if hasBias {
+			y00 = y00.Add(vBias8)
+			y01 = y01.Add(vBias8)
+			y10 = y10.Add(vBias8)
+			y11 = y11.Add(vBias8)
+		}
+
+		xOff := 2 * tx
+		pix := 2 * rem
+		o0Lo := y00.ConcatPermute128Scalars(0, 2, y01).Permute(interleaveIdx)
+		o1Lo := y10.ConcatPermute128Scalars(0, 2, y11).Permute(interleaveIdx)
+		if pix <= 8 {
+			if hasRes {
+				vr0, _ := archsimd.LoadFloat32x8Part(resRow0[xOff : xOff+pix])
+				vr1, _ := archsimd.LoadFloat32x8Part(resRow1[xOff : xOff+pix])
+				o0Lo = o0Lo.Add(vr0)
+				o1Lo = o1Lo.Add(vr1)
+			}
+			applyDWPostOp8(o0Lo, actKind, vLo8, vHi8).StorePart(outRow0[xOff : xOff+pix])
+			applyDWPostOp8(o1Lo, actKind, vLo8, vHi8).StorePart(outRow1[xOff : xOff+pix])
+		} else {
+			o0Hi := y00.ConcatPermute128Scalars(1, 3, y01).Permute(interleaveIdx)
+			o1Hi := y10.ConcatPermute128Scalars(1, 3, y11).Permute(interleaveIdx)
+			if hasRes {
+				o0Lo = o0Lo.Add(archsimd.LoadFloat32x8(resRow0[xOff:]))
+				vr0, _ := archsimd.LoadFloat32x8Part(resRow0[xOff+8 : xOff+pix])
+				o0Hi = o0Hi.Add(vr0)
+				o1Lo = o1Lo.Add(archsimd.LoadFloat32x8(resRow1[xOff:]))
+				vr1, _ := archsimd.LoadFloat32x8Part(resRow1[xOff+8 : xOff+pix])
+				o1Hi = o1Hi.Add(vr1)
+			}
+			applyDWPostOp8(o0Lo, actKind, vLo8, vHi8).Store(outRow0[xOff:])
+			applyDWPostOp8(o0Hi, actKind, vLo8, vHi8).StorePart(outRow0[xOff+8 : xOff+pix])
+			applyDWPostOp8(o1Lo, actKind, vLo8, vHi8).Store(outRow1[xOff:])
+			applyDWPostOp8(o1Hi, actKind, vLo8, vHi8).StorePart(outRow1[xOff+8 : xOff+pix])
+		}
+		tx = txEnd
 	}
 	return tx
 }
@@ -262,10 +435,21 @@ func winogradOutputRowAVX512(
 func winogradOutputRowAVX2(
 	mFlat []float32,
 	mBase, mMatStride int,
-	outRow0, outRow1 []float32,
+	outRow0, outRow1, resRow0, resRow1 []float32,
 	txStart, txEnd int,
+	post dwPlanePostOp,
 ) int {
 	interleaveIdx := archsimd.LoadUint32x8Array(&winogradInterleaveIdx8)
+	hasBias := post.hasBias
+	vBias := archsimd.BroadcastFloat32x8(post.bias)
+	hasRes := len(resRow0) > 0
+	actKind := post.actKind
+	vLo := archsimd.BroadcastFloat32x8(0)
+	vHi := archsimd.BroadcastFloat32x8(0)
+	if actKind == Conv1x1DirectActClamp {
+		vLo = archsimd.BroadcastFloat32x8(post.clampMin)
+		vHi = archsimd.BroadcastFloat32x8(post.clampMax)
+	}
 	tx := txStart
 	for ; tx+8 <= txEnd; tx += 8 {
 		mOff := mBase + tx
@@ -300,12 +484,29 @@ func winogradOutputRowAVX2(
 		y01 := s01.Sub(s02).Sub(s03)
 		y10 := s10.Add(s11).Add(s12)
 		y11 := s11.Sub(s12).Sub(s13)
+		if hasBias {
+			y00 = y00.Add(vBias)
+			y01 = y01.Add(vBias)
+			y10 = y10.Add(vBias)
+			y11 = y11.Add(vBias)
+		}
+
+		o0Lo := y00.ConcatPermute128Scalars(0, 2, y01).Permute(interleaveIdx)
+		o0Hi := y00.ConcatPermute128Scalars(1, 3, y01).Permute(interleaveIdx)
+		o1Lo := y10.ConcatPermute128Scalars(0, 2, y11).Permute(interleaveIdx)
+		o1Hi := y10.ConcatPermute128Scalars(1, 3, y11).Permute(interleaveIdx)
 
 		xOff := 2 * tx
-		y00.ConcatPermute128Scalars(0, 2, y01).Permute(interleaveIdx).Store(outRow0[xOff:])
-		y00.ConcatPermute128Scalars(1, 3, y01).Permute(interleaveIdx).Store(outRow0[xOff+8:])
-		y10.ConcatPermute128Scalars(0, 2, y11).Permute(interleaveIdx).Store(outRow1[xOff:])
-		y10.ConcatPermute128Scalars(1, 3, y11).Permute(interleaveIdx).Store(outRow1[xOff+8:])
+		if hasRes {
+			o0Lo = o0Lo.Add(archsimd.LoadFloat32x8(resRow0[xOff:]))
+			o0Hi = o0Hi.Add(archsimd.LoadFloat32x8(resRow0[xOff+8:]))
+			o1Lo = o1Lo.Add(archsimd.LoadFloat32x8(resRow1[xOff:]))
+			o1Hi = o1Hi.Add(archsimd.LoadFloat32x8(resRow1[xOff+8:]))
+		}
+		applyDWPostOp8(o0Lo, actKind, vLo, vHi).Store(outRow0[xOff:])
+		applyDWPostOp8(o0Hi, actKind, vLo, vHi).Store(outRow0[xOff+8:])
+		applyDWPostOp8(o1Lo, actKind, vLo, vHi).Store(outRow1[xOff:])
+		applyDWPostOp8(o1Hi, actKind, vLo, vHi).Store(outRow1[xOff+8:])
 	}
 	return tx
 }

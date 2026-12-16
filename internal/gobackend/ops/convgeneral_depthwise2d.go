@@ -33,8 +33,68 @@ var (
 	conv2DDepthwiseNCHWPlaneFn func(
 		inPlane, kerPlane, outPlane, scratch []float32,
 		inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft int,
+		post dwPlanePostOp,
+	)
+	conv2DDepthwiseNCHW3x3PlaneFn func(
+		inPlane, kerPlane, outPlane []float32,
+		inH, inW, outH, outW, strideH, strideW, padTop, padLeft int,
+		post dwPlanePostOp,
 	)
 )
+
+// dwPlanePostOp carries optional in-register Bias + Residual + ReLU/Clamp parameters
+// for NCHW 2D depthwise plane kernels, eliminating the trailing ApplyRowPostOpFloat32 pass.
+type dwPlanePostOp struct {
+	hasBias  bool
+	bias     float32
+	resPlane []float32
+	actKind  int // Conv1x1DirectActNone, Conv1x1DirectActRelu, or Conv1x1DirectActClamp
+	clampMin float32
+	clampMax float32
+}
+
+func makeDWPlanePostOp(postOp *convPostOpRuntime) (hasPost, inlinePost bool, inlineActKind int) {
+	hasPost = postOp != nil && postOp.hasAny
+	inlinePost = hasPost && (postOp.hasClamp || postOp.actType == compute.ActivationNone || postOp.actType == compute.ActivationRelu)
+	if inlinePost {
+		if postOp.hasClamp {
+			inlineActKind = Conv1x1DirectActClamp
+		} else if postOp.actType == compute.ActivationRelu {
+			inlineActKind = Conv1x1DirectActRelu
+		}
+	}
+	return
+}
+
+func fillDWZeroRowScalar(outRow, resRow []float32, post dwPlanePostOp, hasRes bool) {
+	if !post.hasBias && !hasRes && post.actKind == Conv1x1DirectActNone {
+		clear(outRow)
+		return
+	}
+	base := float32(0)
+	if post.hasBias {
+		base = post.bias
+	}
+	for x := range outRow {
+		v := base
+		if hasRes {
+			v += resRow[x]
+		}
+		if post.actKind == Conv1x1DirectActRelu {
+			if v < 0 {
+				v = 0
+			}
+		} else if post.actKind == Conv1x1DirectActClamp {
+			if v < post.clampMin {
+				v = post.clampMin
+			}
+			if v > post.clampMax {
+				v = post.clampMax
+			}
+		}
+		outRow[x] = v
+	}
+}
 
 // dwNCHWPlaneScratchSize returns the padded row stride and total float32 scratch elements needed
 // by conv2DDepthwiseNCHWPlaneFn for a single (b, c) plane with dilH=dilW=1 and strideW in {1, 2}.
@@ -332,46 +392,96 @@ func execConv2DDepthwiseNCHW(
 		minChunkMACs    = 49152
 	)
 
+	// Fast zero-copy 3x3 plane path for wide spatial maps (dilH=dilW=1):
+	//   - strideW == 1 && outW > 32 (e.g. 56x56, 72x72, 112x112): avoids copying large planes into padPlane.
+	//   - strideW == 2 && outW > 16 (e.g. 28x28 from 56x56, 56x56 from 112x112): deinterleaves directly in
+	//     registers from inPlane, avoiding even/odd scratch copies and store-to-load forwarding stalls.
+	// Narrower planes (7x7, 14x14, 28x28 stride-1) stay on the L1D-resident full-plane padded kernel below,
+	// which executes 1-2 unmasked vectors per row with zero scalar border calls and zero masked loads.
+	totalPlanes := B * C
+	effPar := 1
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+		effPar = backend.Scheduler.EffectiveParallelism()
+	}
+	plane3x3Fn := conv2DDepthwiseNCHW3x3PlaneFn
+	if plane3x3Fn != nil && kH == 3 && kW == 3 && dilH == 1 && dilW == 1 &&
+		((strideW == 1 && outW > 32) || (strideW == 2 && outW > 16)) &&
+		(totalPlanes >= effPar || outH < 16 || totalPlanes*outH*outW*9 < minParallelMACs) {
+		hasPost, inlinePost, inlineActKind := makeDWPlanePostOp(postOp)
+		runPlanes := func(pStart, pEnd int) {
+			for bc := pStart; bc < pEnd; bc++ {
+				c := bc % C
+				inPlane := inFlat[bc*inPlaneStride : (bc+1)*inPlaneStride]
+				kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
+				outOff := bc * outPlaneStride
+				outPlane := outFlat[outOff : outOff+outPlaneStride]
+				var dwPost dwPlanePostOp
+				if inlinePost {
+					dwPost.hasBias, dwPost.bias = postOp.channelBiasAt(c)
+					if len(postOp.residual) > 0 {
+						dwPost.resPlane = postOp.residual[outOff : outOff+outPlaneStride]
+					}
+					dwPost.actKind = inlineActKind
+					dwPost.clampMin = postOp.clampMin
+					dwPost.clampMax = postOp.clampMax
+				}
+				plane3x3Fn(inPlane, kerPlane, outPlane, inH, inW, outH, outW, strideH, strideW, padTop, padLeft, dwPost)
+				if hasPost && !inlinePost {
+					hasBias, bVal := postOp.channelBiasAt(c)
+					var resPlane []float32
+					if len(postOp.residual) > 0 {
+						resPlane = postOp.residual[outOff : outOff+outPlaneStride]
+					}
+					matmul.ApplyRowPostOpFloat32(outPlane, outPlane, resPlane, hasBias, bVal,
+						postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+				}
+			}
+		}
+
+		planeMACs := outH * outW * 9
+		totalMACs := totalPlanes * planeMACs
+		if totalPlanes > 1 && totalMACs >= minParallelMACs &&
+			backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			minPlanes := max(1, minChunkMACs/max(1, planeMACs))
+			backend.Scheduler.ParallelizeChunks(totalPlanes, minPlanes, runPlanes)
+		} else {
+			runPlanes(0, totalPlanes)
+		}
+		return
+	}
+
 	// Fast horizontally-padded plane path (dilH=dilW=1, strideW in {1, 2}):
 	//   - For strideW == 2: pads and deinterleaves each input row once into even/odd planes so
 	//     strided depthwise runs as full-width unit-stride SIMD instead of scalar loops.
 	//   - For strideW == 1: eliminates scalar border/tail loops and narrow-row read-modify-write
-	//     when spatial width is small/medium (outW <= 32) or border fraction is high (kW >= 7).
-	//     Wide small-kernel stride-1 planes (e.g. 56x56 k=3x3) stay on the zero-copy direct row kernel.
+	//     when spatial width is small/medium (outW <= 32) or border fraction is high (kW >= 5).
+	//   - Fuses Bias + Residual + ReLU/Clamp directly in SIMD registers.
 	planeFn := conv2DDepthwiseNCHWPlaneFn
-	if planeFn != nil && dilH == 1 && dilW == 1 && (strideW == 2 || (strideW == 1 && (outW <= 32 || kW >= 7))) {
-		totalPlanes := B * C
+	if planeFn != nil && dilH == 1 && dilW == 1 && (strideW == 2 || (strideW == 1 && (outW <= 32 || kW >= 5))) {
 		_, scratchElems := dwNCHWPlaneScratchSize(inH, inW, outW, kW, strideW, padLeft)
-		effPar := 1
-		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
-			effPar = backend.Scheduler.EffectiveParallelism()
-		}
 		// Cap scratch per worker to 256 KiB (65536 float32s) and ensure enough planes to parallelize
 		// when parallel execution is worthwhile.
 		if scratchElems <= 65536 && (totalPlanes >= effPar || outH < 16 || totalPlanes*outH*outW*kH*kW < minParallelMACs) {
-			runPlanes := func(pStart, pEnd int) {
-				var stackBuf [4608]float32
-				var scratch []float32
-				if scratchElems <= len(stackBuf) {
-					scratch = stackBuf[:scratchElems]
-				} else {
-					buf, flat, err := GetScratchFloat32(backend, scratchElems)
-					if err != nil {
-						scratch = make([]float32, scratchElems)
-					} else {
-						defer backend.PutBuffer(buf)
-						scratch = flat
-					}
-				}
-				hasPost := postOp != nil && postOp.hasAny
+			hasPost, inlinePost, inlineActKind := makeDWPlanePostOp(postOp)
+			runPlanesWithScratch := func(pStart, pEnd int, scratch []float32) {
 				for bc := pStart; bc < pEnd; bc++ {
 					c := bc % C
 					inPlane := inFlat[bc*inPlaneStride : (bc+1)*inPlaneStride]
 					kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
 					outOff := bc * outPlaneStride
 					outPlane := outFlat[outOff : outOff+outPlaneStride]
-					planeFn(inPlane, kerPlane, outPlane, scratch, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft)
-					if hasPost {
+					var dwPost dwPlanePostOp
+					if inlinePost {
+						dwPost.hasBias, dwPost.bias = postOp.channelBiasAt(c)
+						if len(postOp.residual) > 0 {
+							dwPost.resPlane = postOp.residual[outOff : outOff+outPlaneStride]
+						}
+						dwPost.actKind = inlineActKind
+						dwPost.clampMin = postOp.clampMin
+						dwPost.clampMax = postOp.clampMax
+					}
+					planeFn(inPlane, kerPlane, outPlane, scratch, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft, dwPost)
+					if hasPost && !inlinePost {
 						hasBias, bVal := postOp.channelBiasAt(c)
 						var resPlane []float32
 						if len(postOp.residual) > 0 {
@@ -380,6 +490,29 @@ func execConv2DDepthwiseNCHW(
 						matmul.ApplyRowPostOpFloat32(outPlane, outPlane, resPlane, hasBias, bVal,
 							postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 					}
+				}
+			}
+			var runPlanes func(pStart, pEnd int)
+			switch {
+			case scratchElems <= 512:
+				runPlanes = func(pStart, pEnd int) {
+					var smallBuf [512]float32
+					runPlanesWithScratch(pStart, pEnd, smallBuf[:scratchElems])
+				}
+			case scratchElems <= 4608:
+				runPlanes = func(pStart, pEnd int) {
+					var medBuf [4608]float32
+					runPlanesWithScratch(pStart, pEnd, medBuf[:scratchElems])
+				}
+			default:
+				runPlanes = func(pStart, pEnd int) {
+					buf, flat, err := GetScratchFloat32(backend, scratchElems)
+					if err != nil {
+						runPlanesWithScratch(pStart, pEnd, make([]float32, scratchElems))
+						return
+					}
+					defer backend.PutBuffer(buf)
+					runPlanesWithScratch(pStart, pEnd, flat)
 				}
 			}
 

@@ -352,6 +352,23 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 		return output, nil
 	}
 
+	// Direct im2col + unpacked-RHS tiled GEMM fast path:
+	// Packs kernel weights once across the batch, eliminates PackRHS and outTile copies,
+	// writes directly into strided output [outC, outHW], and fuses Bias/Residual/ReLU/Clamp.
+	if canUseDirectConv1x1(outHW) && outW%512 != 0 && outCPerGroup*K <= 262144 {
+		if err := execConvNCHWIm2ColDirect(
+			backend, inFlat, kerFlat, outFlat,
+			B, inCPerGroup, inH, inW, outCPerGroup, outH, outW, kH, kW,
+			strideH, strideW, padTop, padLeft, dilH, dilW, groups,
+			inBatchStride, outBatchStride, inGroupStride, outGroupStride, kerGroupStride,
+			&postOp,
+		); err != nil {
+			backend.PutBuffer(output)
+			return nil, err
+		}
+		return output, nil
+	}
+
 	// L2-tiled parallel im2col + SingleThreaded GEMM across (batch, group, yTile):
 	// When the kernel fits comfortably in L2 (<= 512 KiB), tiling output rows so colTile
 	// fits in private L2 cache and parallelizing all (bg, yTile) strips in a single scheduler

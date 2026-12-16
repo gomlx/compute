@@ -4,6 +4,7 @@ package ops
 
 import (
 	"sync"
+	"unsafe"
 
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/dot"
@@ -24,13 +25,15 @@ var (
 	) int
 
 	// winogradOutputRowFn inverse-transforms tiles [txStart, txEnd) of one full 2-row output tile-row
-	// from M[p*mMatStride + oc*chunkTiles + tileRowBase + tx] (p=0..15) directly into outRow0 and outRow1.
+	// from M[p*mMatStride + oc*chunkTiles + tileRowBase + tx] (p=0..15) directly into outRow0 and outRow1,
+	// optionally fusing Bias + Residual + ReLU/Clamp in SIMD registers.
 	// Returns the next tx index not handled by SIMD.
 	winogradOutputRowFn func(
 		mFlat []float32,
 		mBase, mMatStride int,
-		outRow0, outRow1 []float32,
+		outRow0, outRow1, resRow0, resRow1 []float32,
 		txStart, txEnd int,
+		post dwPlanePostOp,
 	) int
 )
 
@@ -83,9 +86,50 @@ func execConvNCHWWinograd3x3(
 	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
 		effPar = backend.Scheduler.EffectiveParallelism()
 	}
-	// When effPar divides 16 cleanly (e.g. 2, 4, 8, 16), running 16 SingleThreaded GEMMs in one
+	// When effPar divides 16 cleanly (e.g. 2, 4, 8, 16), running 16 independent per-point GEMMs in one
 	// parallel wave gives 100% load balance with zero cross-thread panel packing/atomic overhead.
 	usePerPointParallelGEMM := effPar > 1 && 16%effPar == 0
+
+	// Pre-pack U [16, outC, inC] once across all chunks for the zero-PackRHS direct kernel when available.
+	dk := getConv1x1DirectKernel()
+	var uPackedFlat []float32
+	var uPackedPointStride, uPackedPaddedM int
+	if dk != nil {
+		mr := dk.MR
+		kc := dk.KC
+		numStrips := (outC + mr - 1) / mr
+		uPackedPaddedM = numStrips * mr
+		uPackedPointStride = uPackedPaddedM * inC
+		uPackedBuf, packed, packErr := GetScratchFloat32(backend, 16*uPackedPointStride)
+		if packErr == nil {
+			defer backend.PutBuffer(uPackedBuf)
+			uPackedFlat = packed
+			packPoint := func(pStart, pEnd int) {
+				for p := pStart; p < pEnd; p++ {
+					srcOff := p * uMatStride
+					dstPointOff := p * uPackedPointStride
+					for k0 := 0; k0 < inC; k0 += kc {
+						kLen := min(kc, inC-k0)
+						panelOff := dstPointOff + k0*uPackedPaddedM
+						for strip := range numStrips {
+							m0 := strip * mr
+							dstOff := panelOff + strip*kLen*mr
+							packPointwiseStripFloat32(
+								uPackedFlat[dstOff:dstOff+kLen*mr],
+								uFlat[srcOff:srcOff+uMatStride],
+								outC, inC, m0, k0, kLen, mr,
+							)
+						}
+					}
+				}
+			}
+			if effPar > 1 {
+				backend.Scheduler.ParallelizeChunks(16, 1, packPoint)
+			} else {
+				packPoint(0, 16)
+			}
+		}
+	}
 
 	runChunk := func(vFlat, mFlat []float32, bStart, bEnd, tyStart, tyEnd int) error {
 		chunkImgs := bEnd - bStart
@@ -97,7 +141,20 @@ func execConvNCHWWinograd3x3(
 
 		// 2a. Input transform: d -> V [16, inC, chunkTiles].
 		totalInPlanes := chunkImgs * inC
+		padRowW := max(padLeft+inW+4, 2*tilesX+34)
+		canPadBorderRow := winogradInputRowFn != nil && padRowW <= 512
 		transformInRange := func(pStart, pEnd int) {
+			var borderStrip []float32
+			if canPadBorderRow {
+				// Allocate border strip once per worker (not per plane) to avoid repeated stack zeroing.
+				if 4*padRowW <= 512 {
+					var smallStrip [512]float32
+					borderStrip = smallStrip[:4*padRowW]
+				} else {
+					var medStrip [4 * 512]float32
+					borderStrip = medStrip[:4*padRowW]
+				}
+			}
 			for pIdx := pStart; pIdx < pEnd; pIdx++ {
 				bi := pIdx / inC
 				c := pIdx % inC
@@ -108,6 +165,7 @@ func execConvNCHWWinograd3x3(
 					inPlane, inH, inW, padTop, padLeft,
 					vFlat, vChanBase, vMatStride,
 					tyStart, tyEnd, tilesX,
+					borderStrip, padRowW,
 				)
 			}
 		}
@@ -118,7 +176,78 @@ func execConvNCHWWinograd3x3(
 		}
 
 		// 2b. 16 batched GEMMs: M[p] = U[p] @ V[p] for p = 0..15.
-		if usePerPointParallelGEMM {
+		// Prefer the zero-PackRHS direct kernel whenever chunkTiles avoids 4 KiB set-aliasing.
+		if dk != nil && uPackedFlat != nil && canUseDirectConv1x1(chunkTiles) {
+			mr := dk.MR
+			kc := dk.KC
+			const mcBase = 256
+			mc := ((mcBase + mr - 1) / mr) * mr
+			colTile := choosePointwiseColTile(chunkTiles, min(inC, kc))
+			uBasePtr := unsafe.Pointer(unsafe.SliceData(uPackedFlat))
+			vBasePtr := unsafe.Pointer(unsafe.SliceData(vFlat))
+			mBasePtr := unsafe.Pointer(unsafe.SliceData(mFlat))
+			var zeroPostOp Conv1x1DirectPostOp
+
+			runPointCols := func(p, colStart, colEnd int) {
+				uPointOff := p * uPackedPointStride
+				vPointOff := p * vMatStride
+				mPointOff := p * mMatStride
+				if inC <= kc {
+					for col0 := colStart; col0 < colEnd; col0 += colTile {
+						curCols := min(colTile, colEnd-col0)
+						rhsPtr := unsafe.Add(vBasePtr, uintptr(vPointOff+col0)*4)
+						for m0 := 0; m0 < outC; m0 += mr {
+							mRows := min(mr, outC-m0)
+							wPtr := unsafe.Add(uBasePtr, uintptr(uPointOff+(m0/mr)*inC*mr)*4)
+							outPtr := unsafe.Add(mBasePtr, uintptr(mPointOff+m0*chunkTiles+col0)*4)
+							dk.Panel(wPtr, rhsPtr, outPtr, mRows, curCols, inC, chunkTiles, chunkTiles, false, false, zeroPostOp)
+						}
+					}
+					return
+				}
+				for col0 := colStart; col0 < colEnd; col0 += colTile {
+					curCols := min(colTile, colEnd-col0)
+					for mc0 := 0; mc0 < outC; mc0 += mc {
+						mcEnd := min(outC, mc0+mc)
+						for k0 := 0; k0 < inC; k0 += kc {
+							kLen := min(kc, inC-k0)
+							accum := k0 > 0
+							panelOff := uPointOff + k0*uPackedPaddedM
+							rhsPtr := unsafe.Add(vBasePtr, uintptr(vPointOff+k0*chunkTiles+col0)*4)
+							for m0 := mc0; m0 < mcEnd; m0 += mr {
+								mRows := min(mr, mcEnd-m0)
+								wPtr := unsafe.Add(uBasePtr, uintptr(panelOff+(m0/mr)*kLen*mr)*4)
+								outPtr := unsafe.Add(mBasePtr, uintptr(mPointOff+m0*chunkTiles+col0)*4)
+								dk.Panel(wPtr, rhsPtr, outPtr, mRows, curCols, kLen, chunkTiles, chunkTiles, accum, false, zeroPostOp)
+							}
+						}
+					}
+				}
+			}
+
+			if usePerPointParallelGEMM {
+				backend.Scheduler.ParallelizeChunks(16, 1, func(pStart, pEnd int) {
+					for p := pStart; p < pEnd; p++ {
+						runPointCols(p, 0, chunkTiles)
+					}
+				})
+			} else if effPar > 1 {
+				numColTiles := (chunkTiles + colTile - 1) / colTile
+				totalTasks := 16 * numColTiles
+				backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(tStart, tEnd int) {
+					for t := tStart; t < tEnd; t++ {
+						p := t / numColTiles
+						ct := t % numColTiles
+						col0 := ct * colTile
+						runPointCols(p, col0, min(chunkTiles, col0+colTile))
+					}
+				})
+			} else {
+				for p := range 16 {
+					runPointCols(p, 0, chunkTiles)
+				}
+			}
+		} else if usePerPointParallelGEMM {
 			serialNodeData := &dot.NodeData{SingleThreaded: true}
 			var errMu sync.Mutex
 			var firstErr error
@@ -196,7 +325,8 @@ func execConvNCHWWinograd3x3(
 			return err
 		}
 		defer backend.PutBuffer(vBuf)
-		mBuf, mFlat, err := GetScratchFloat32(backend, 16*outC*maxTiles)
+		// Allocate +16 trailing guard floats so winogradOutputRowAVX512 can use unmasked SIMD loads on tails.
+		mBuf, mFlat, err := GetScratchFloat32(backend, 16*outC*maxTiles+16)
 		if err != nil {
 			return err
 		}
@@ -219,7 +349,8 @@ func execConvNCHWWinograd3x3(
 		return err
 	}
 	defer backend.PutBuffer(vBuf)
-	mBuf, mFlat, err := GetScratchFloat32(backend, 16*outC*maxTiles)
+	// Allocate +16 trailing guard floats so winogradOutputRowAVX512 can use unmasked SIMD loads on tails.
+	mBuf, mFlat, err := GetScratchFloat32(backend, 16*outC*maxTiles+16)
 	if err != nil {
 		return err
 	}
@@ -298,6 +429,8 @@ func winogradTransformInputPlane(
 	vFlat []float32,
 	vChanBase, vMatStride int,
 	tyStart, tyEnd, tilesX int,
+	borderStrip []float32,
+	padRowW int,
 ) {
 	// Interior tx range where 0 <= 2*tx - padLeft and 2*tx - padLeft + 3 < inW.
 	txIntStart := 0
@@ -312,18 +445,31 @@ func winogradTransformInputPlane(
 		txIntStart = txIntEnd
 	}
 	rowSIMDFn := winogradInputRowFn
-
-	var borderStrip [4 * 512]float32
-	padRowW := max(padLeft+inW+4, 2*tilesX+34)
-	canPadBorderRow := rowSIMDFn != nil && padRowW <= 512
+	canPadBorderRow := rowSIMDFn != nil && len(borderStrip) >= 4*padRowW
+	fastLeftBorder := padLeft == 1 && txIntStart == 1 && inW >= 3
+	fastRightBorder := txIntEnd == tilesX-1 && 2*txIntEnd-padLeft == inW-3 && inW >= 3
 
 	for ty := tyStart; ty < tyEnd; ty++ {
 		inY0 := 2*ty - padTop
 		rowBase := vChanBase + (ty-tyStart)*tilesX
 		if inY0 >= 0 && inY0+3 < inH {
 			// Left border tiles.
-			for tx := 0; tx < txIntStart; tx++ {
-				winogradInputTileBorder(inPlane, inH, inW, inY0, 2*tx-padLeft, vFlat, rowBase+tx, vMatStride)
+			if fastLeftBorder {
+				r0 := inY0 * inW
+				r1 := r0 + inW
+				r2 := r1 + inW
+				r3 := r2 + inW
+				winogradStoreInputTile(
+					0, inPlane[r0], inPlane[r0+1], inPlane[r0+2],
+					0, inPlane[r1], inPlane[r1+1], inPlane[r1+2],
+					0, inPlane[r2], inPlane[r2+1], inPlane[r2+2],
+					0, inPlane[r3], inPlane[r3+1], inPlane[r3+2],
+					vFlat, rowBase, vMatStride,
+				)
+			} else {
+				for tx := 0; tx < txIntStart; tx++ {
+					winogradInputTileBorder(inPlane, inH, inW, inY0, 2*tx-padLeft, vFlat, rowBase+tx, vMatStride)
+				}
 			}
 			// Interior tiles (SIMD if available, scalar remainder).
 			tx := txIntStart
@@ -334,11 +480,25 @@ func winogradTransformInputPlane(
 				winogradInputTileInterior(inPlane, inW, inY0, 2*tx-padLeft, vFlat, rowBase+tx, vMatStride)
 			}
 			// Right border tiles.
-			for tx := txIntEnd; tx < tilesX; tx++ {
-				winogradInputTileBorder(inPlane, inH, inW, inY0, 2*tx-padLeft, vFlat, rowBase+tx, vMatStride)
+			if fastRightBorder {
+				r0 := inY0*inW + inW - 3
+				r1 := r0 + inW
+				r2 := r1 + inW
+				r3 := r2 + inW
+				winogradStoreInputTile(
+					inPlane[r0], inPlane[r0+1], inPlane[r0+2], 0,
+					inPlane[r1], inPlane[r1+1], inPlane[r1+2], 0,
+					inPlane[r2], inPlane[r2+1], inPlane[r2+2], 0,
+					inPlane[r3], inPlane[r3+1], inPlane[r3+2], 0,
+					vFlat, rowBase+txIntEnd, vMatStride,
+				)
+			} else {
+				for tx := txIntEnd; tx < tilesX; tx++ {
+					winogradInputTileBorder(inPlane, inH, inW, inY0, 2*tx-padLeft, vFlat, rowBase+tx, vMatStride)
+				}
 			}
 		} else if canPadBorderRow {
-			// Top/bottom border tile-row: pad 4 rows into stack scratch and run full-width SIMD.
+			// Top/bottom border tile-row: pad 4 rows into worker scratch and run full-width SIMD.
 			strip := borderStrip[:4*padRowW]
 			clear(strip)
 			for r := range 4 {
@@ -447,11 +607,46 @@ func winogradTransformOutputPlane(
 ) {
 	fullCols := outW / 2
 	rowSIMDFn := winogradOutputRowFn
-	hasPost := postOp != nil && postOp.hasAny
+	hasPost, inlinePost, inlineActKind := makeDWPlanePostOp(postOp)
 	var hasBias bool
 	var bVal float32
 	if hasPost {
 		hasBias, bVal = postOp.channelBiasAt(oc)
+	}
+	var inlineDWPost dwPlanePostOp
+	if inlinePost {
+		inlineDWPost = dwPlanePostOp{
+			hasBias:  hasBias,
+			bias:     bVal,
+			actKind:  inlineActKind,
+			clampMin: postOp.clampMin,
+			clampMax: postOp.clampMax,
+		}
+	}
+	hasRes := len(resPlane) > 0
+	biasAdd := float32(0)
+	if inlinePost && hasBias {
+		biasAdd = bVal
+	}
+
+	applyScalarPost := func(v float32, resRow []float32, x int) float32 {
+		v += biasAdd
+		if hasRes {
+			v += resRow[x]
+		}
+		if inlineActKind == Conv1x1DirectActRelu {
+			if v < 0 {
+				v = 0
+			}
+		} else if inlineActKind == Conv1x1DirectActClamp {
+			if v < inlineDWPost.clampMin {
+				v = inlineDWPost.clampMin
+			}
+			if v > inlineDWPost.clampMax {
+				v = inlineDWPost.clampMax
+			}
+		}
+		return v
 	}
 
 	for ty := tyStart; ty < tyEnd; ty++ {
@@ -464,54 +659,80 @@ func winogradTransformOutputPlane(
 			row1Off := (outY0 + 1) * outW
 			outRow0 := outPlane[row0Off : row0Off+outW]
 			outRow1 := outPlane[row1Off : row1Off+outW]
+			var r0, r1 []float32
+			if hasRes {
+				r0 = resPlane[row0Off : row0Off+outW]
+				r1 = resPlane[row1Off : row1Off+outW]
+			}
 			tx := 0
 			if rowSIMDFn != nil && fullCols > 0 {
-				tx = rowSIMDFn(mFlat, rowBase, mMatStride, outRow0, outRow1, 0, fullCols)
+				tx = rowSIMDFn(mFlat, rowBase, mMatStride, outRow0, outRow1, r0, r1, 0, fullCols, inlineDWPost)
 			}
-			for ; tx < fullCols; tx++ {
-				y00, y01, y10, y11 := winogradOutputTileScalar(mFlat, rowBase+tx, mMatStride)
-				outRow0[2*tx] = y00
-				outRow0[2*tx+1] = y01
-				outRow1[2*tx] = y10
-				outRow1[2*tx+1] = y11
-			}
-			if fullCols < tilesX {
-				// Last column when outW is odd.
-				y00, _, y10, _ := winogradOutputTileScalar(mFlat, rowBase+fullCols, mMatStride)
-				outRow0[2*fullCols] = y00
-				outRow1[2*fullCols] = y10
-			}
-			if hasPost {
-				var r0, r1 []float32
-				if len(resPlane) > 0 {
-					r0 = resPlane[row0Off : row0Off+outW]
-					r1 = resPlane[row1Off : row1Off+outW]
+			if inlinePost {
+				for ; tx < fullCols; tx++ {
+					y00, y01, y10, y11 := winogradOutputTileScalar(mFlat, rowBase+tx, mMatStride)
+					outRow0[2*tx] = applyScalarPost(y00, r0, 2*tx)
+					outRow0[2*tx+1] = applyScalarPost(y01, r0, 2*tx+1)
+					outRow1[2*tx] = applyScalarPost(y10, r1, 2*tx)
+					outRow1[2*tx+1] = applyScalarPost(y11, r1, 2*tx+1)
 				}
-				matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
-					postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
-				matmul.ApplyRowPostOpFloat32(outRow1, outRow1, r1, hasBias, bVal,
-					postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+				if fullCols < tilesX {
+					y00, _, y10, _ := winogradOutputTileScalar(mFlat, rowBase+fullCols, mMatStride)
+					outRow0[2*fullCols] = applyScalarPost(y00, r0, 2*fullCols)
+					outRow1[2*fullCols] = applyScalarPost(y10, r1, 2*fullCols)
+				}
+			} else {
+				for ; tx < fullCols; tx++ {
+					y00, y01, y10, y11 := winogradOutputTileScalar(mFlat, rowBase+tx, mMatStride)
+					outRow0[2*tx] = y00
+					outRow0[2*tx+1] = y01
+					outRow1[2*tx] = y10
+					outRow1[2*tx+1] = y11
+				}
+				if fullCols < tilesX {
+					y00, _, y10, _ := winogradOutputTileScalar(mFlat, rowBase+fullCols, mMatStride)
+					outRow0[2*fullCols] = y00
+					outRow1[2*fullCols] = y10
+				}
+				if hasPost {
+					matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
+						postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+					matmul.ApplyRowPostOpFloat32(outRow1, outRow1, r1, hasBias, bVal,
+						postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+				}
 			}
 		} else {
 			// Last row when outH is odd.
 			row0Off := outY0 * outW
 			outRow0 := outPlane[row0Off : row0Off+outW]
-			for tx := range fullCols {
-				y00, y01, _, _ := winogradOutputTileScalar(mFlat, rowBase+tx, mMatStride)
-				outRow0[2*tx] = y00
-				outRow0[2*tx+1] = y01
+			var r0 []float32
+			if hasRes {
+				r0 = resPlane[row0Off : row0Off+outW]
 			}
-			if fullCols < tilesX {
-				y00, _, _, _ := winogradOutputTileScalar(mFlat, rowBase+fullCols, mMatStride)
-				outRow0[2*fullCols] = y00
-			}
-			if hasPost {
-				var r0 []float32
-				if len(resPlane) > 0 {
-					r0 = resPlane[row0Off : row0Off+outW]
+			if inlinePost {
+				for tx := range fullCols {
+					y00, y01, _, _ := winogradOutputTileScalar(mFlat, rowBase+tx, mMatStride)
+					outRow0[2*tx] = applyScalarPost(y00, r0, 2*tx)
+					outRow0[2*tx+1] = applyScalarPost(y01, r0, 2*tx+1)
 				}
-				matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
-					postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+				if fullCols < tilesX {
+					y00, _, _, _ := winogradOutputTileScalar(mFlat, rowBase+fullCols, mMatStride)
+					outRow0[2*fullCols] = applyScalarPost(y00, r0, 2*fullCols)
+				}
+			} else {
+				for tx := range fullCols {
+					y00, y01, _, _ := winogradOutputTileScalar(mFlat, rowBase+tx, mMatStride)
+					outRow0[2*tx] = y00
+					outRow0[2*tx+1] = y01
+				}
+				if fullCols < tilesX {
+					y00, _, _, _ := winogradOutputTileScalar(mFlat, rowBase+fullCols, mMatStride)
+					outRow0[2*fullCols] = y00
+				}
+				if hasPost {
+					matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
+						postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+				}
 			}
 		}
 	}
