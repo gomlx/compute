@@ -95,11 +95,35 @@ type NCHWcReduceWindowPlaneFn func(
 	redType compute.ReduceOpType, initVal float32,
 )
 
+// NCHWcDirectConvParams holds the flattened parameters for an NCHWc Standard,
+// Pointwise 1x1, or Concat-1x1 convolution, allowing architecture backends
+// (such as ARM64 SME) to run custom multi-OC tiling and dynamic work-stealing.
+type NCHWcDirectConvParams struct {
+	BlockSize        int
+	Batch            int
+	InH, InW         int
+	OutC             int
+	OutH, OutW       int
+	KH, KW           int
+	StrideH, StrideW int
+	PadTop, PadLeft  int
+	Inputs           [][]float32 // len == 1 for Standard/Pointwise1x1, len >= 1 for Concat1x1
+	BranchICBlocks   []int       // channel blocks per input branch
+	PackedW          []float32   // [ocBlocks, totalICBlocks, kH, kW, cBlk, cBlk]
+	OutFlat          []float32
+	Bias             []float32
+	ResFlat          []float32
+	Flags            int64
+	ClampMin         float32
+	ClampMax         float32
+}
+
 // NCHWcKernelSet bundles a channel block size (e.g. 16 for AVX-512 / ARM64 SME,
 // 8 for AVX2 / ARM64 NEON) with its matching architecture kernels so the block size
 // and every kernel are guaranteed to agree.
 type NCHWcKernelSet struct {
 	BlockSize      int
+	DirectConvExec func(backend *gobackend.Backend, p *NCHWcDirectConvParams) bool
 	DirectRow      NCHWcDirectRowFn
 	StemRow        NCHWcStemRowFn
 	DepthwisePlane NCHWcDepthwisePlaneFn
@@ -489,15 +513,45 @@ func (d *nchwcConvData) execStandard(
 	}
 
 	cBlk := d.cBlk
-	cBlkSq := cBlk * cBlk
 	inFlat := inputs[0].Flat.([]float32)
 	B := inputs[0].RawShape.Dimensions[0]
+	icBlocks := nchwcBlocks(d.inC, cBlk)
+	if d.ks.DirectConvExec != nil {
+		p := NCHWcDirectConvParams{
+			BlockSize:      cBlk,
+			Batch:          B,
+			InH:            d.inH,
+			InW:            d.inW,
+			OutC:           d.outC,
+			OutH:           d.outH,
+			OutW:           d.outW,
+			KH:             d.kH,
+			KW:             d.kW,
+			StrideH:        d.strideH,
+			StrideW:        d.strideW,
+			PadTop:         d.padTop,
+			PadLeft:        d.padLeft,
+			Inputs:         [][]float32{inFlat},
+			BranchICBlocks: []int{icBlocks},
+			PackedW:        packedW,
+			OutFlat:        outFlat,
+			Bias:           biasSlice,
+			ResFlat:        resFlat,
+			Flags:          flags,
+			ClampMin:       clampMin,
+			ClampMax:       clampMax,
+		}
+		if d.ks.DirectConvExec(backend, &p) {
+			return nil
+		}
+	}
+
+	cBlkSq := cBlk * cBlk
 	inH, inW := d.inH, d.inW
 	outH, outW := d.outH, d.outW
 	kH, kW := d.kH, d.kW
 	strideH, strideW := d.strideH, d.strideW
 	padTop, padLeft := d.padTop, d.padLeft
-	icBlocks := nchwcBlocks(d.inC, cBlk)
 	ocBlocks := nchwcBlocks(d.outC, cBlk)
 
 	inRowStrideElems := inW * cBlk
@@ -749,6 +803,33 @@ func (d *nchwcConvData) execPointwise1x1(
 	B := inputs[0].RawShape.Dimensions[0]
 	hw := d.outH * d.outW
 	icBlocks := nchwcBlocks(d.inC, cBlk)
+	if d.ks.DirectConvExec != nil {
+		p := NCHWcDirectConvParams{
+			BlockSize:      cBlk,
+			Batch:          B,
+			InH:            d.inH,
+			InW:            d.inW,
+			OutC:           d.outC,
+			OutH:           d.outH,
+			OutW:           d.outW,
+			KH:             1,
+			KW:             1,
+			StrideH:        1,
+			StrideW:        1,
+			Inputs:         [][]float32{inFlat},
+			BranchICBlocks: []int{icBlocks},
+			PackedW:        packedW,
+			OutFlat:        outFlat,
+			Bias:           biasSlice,
+			ResFlat:        resFlat,
+			Flags:          flags,
+			ClampMin:       clampMin,
+			ClampMax:       clampMax,
+		}
+		if d.ks.DirectConvExec(backend, &p) {
+			return nil
+		}
+	}
 	ocBlocks := nchwcBlocks(d.outC, cBlk)
 
 	inBlockStrideElems := hw * cBlk
@@ -884,6 +965,7 @@ func (d *nchwcConvData) execConcat1x1(
 	numBranches := len(d.branchInCs)
 
 	branchPtrs := make([]unsafe.Pointer, numBranches)
+	branchFlats := make([][]float32, numBranches)
 	branchICBlocks := make([]int, numBranches)
 	branchWBlockOffs := make([]int, numBranches)
 	branchBatchStrides := make([]int, numBranches)
@@ -897,12 +979,40 @@ func (d *nchwcConvData) execConcat1x1(
 			buf = inputs[d.orig.concatExtraStartIdx+brIdx-1]
 		}
 		flat := buf.Flat.([]float32)
+		branchFlats[brIdx] = flat
 		branchPtrs[brIdx] = unsafe.Pointer(unsafe.SliceData(flat))
 		brBlocks := d.branchInCs[brIdx] / cBlk
 		branchICBlocks[brIdx] = brBlocks
 		branchWBlockOffs[brIdx] = icBlockCursor
 		branchBatchStrides[brIdx] = brBlocks * hw * cBlk
 		icBlockCursor += brBlocks
+	}
+	if d.ks.DirectConvExec != nil {
+		p := NCHWcDirectConvParams{
+			BlockSize:      cBlk,
+			Batch:          B,
+			InH:            d.inH,
+			InW:            d.inW,
+			OutC:           d.outC,
+			OutH:           d.outH,
+			OutW:           d.outW,
+			KH:             1,
+			KW:             1,
+			StrideH:        1,
+			StrideW:        1,
+			Inputs:         branchFlats,
+			BranchICBlocks: branchICBlocks,
+			PackedW:        packedW,
+			OutFlat:        outFlat,
+			Bias:           biasSlice,
+			ResFlat:        resFlat,
+			Flags:          flags,
+			ClampMin:       clampMin,
+			ClampMax:       clampMax,
+		}
+		if d.ks.DirectConvExec(backend, &p) {
+			return nil
+		}
 	}
 
 	outBlockStrideElems := hw * cBlk

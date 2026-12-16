@@ -748,3 +748,72 @@ Side-by-side profiling of GoMLX (`go`) vs ONNX Runtime v1.32.0 (`onnx:cpu`) afte
 | `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `3.660s` (`140 img/s`) | **`2.506s` (`204 img/s`)** | **`+46.0%`** | `2.619s` (`196 img/s`) | **`1.05×` faster** |
 
 *\*Note*: Under AVX2 `NCHW8c` (`limit=128`), `PP-OCRv6` jumps `+16.5%` (`450 → 524 img/s`, faster than AVX-512 `NCHW16c`'s `471 img/s`) because its four `Concat(24, 24)` branches are natively aligned at `cBlk=8`; `MobileNetV4-Small` jumps `+71%` (`1,439 → 2,457 img/s`). Unaligned-`C` `Concat` directly in `NCHWc`, handwritten `3×3` `NCHWc` depthwise assembly, and SIMD weight packing for non-constant `Parameter` weights remain high-leverage follow-ups.
+
+### Phase 5b: ARM64 NEON (`NCHW8c`) & ARM64 NEON+SME (`NCHW16c`) + Native AVX2 (`wallabi`) Verification
+
+Extended the parameterized `NCHWc` layout pipeline to ARM64 (both pure NEON `cBlk=8` and Apple Silicon SME `cBlk=16`) and benchmarked AVX2 `NCHW8c` on native AVX2-only hardware (`Intel Core i9-12900K`).
+
+#### Changes Made
+- **Optional whole-conv `DirectConvExec` hook** (`internal/gobackend/conv/nchwc.go`): Added `NCHWcDirectConvParams` and optional `NCHWcKernelSet.DirectConvExec`, called at the top of `execStandard`, `execPointwise1x1`, and `execConcat1x1` (falling back to `DirectRow` when nil or returning `false`) so SME can sweep all `ocBlocks` over flat 32-pixel tiles in a single `SMSTART`/`SMSTOP`.
+- **ARM64 Pure NEON `NCHW8c` (`BlockSize: 8`, `PriorityNEON`)** (`internal/gobackend/conv/neon/nchwc_neon_*`):
+  - Zero-stack-frame (`$0-16`) direct conv assembly (`nchwc_neon_arm64.s`): `convNCHW8cRow16NEONAsm` (`4×16`/`2×16`/2-way-ILP `1×16`, 32 V-regs, zero spills, `FMLA_4S_LANE`) and `convNCHW8cRow8NEONAsm` (`8×8`/`4×8`/2-way-ILP `1×8`, 30 V-regs).
+  - Zero-spill 32-V-reg `3×3` (`s=1,2`) depthwise assembly pinning all `9×2=18` weights + bias + 4 pixel accumulators + sliding input pair, plus `4×4` NEON `ZIP1/ZIP2` `NCHW ↔ NCHW8c` reorder assembly (`nchwc_neon_aux_arm64.s`).
+  - 4-pixel-unrolled `StemRow`, `ReduceSumBlock`, and NaN-aware `ReduceWinPlane` (using `v.NotEqual(v)` since ARM64 `Float32x4` has no `IsNaN`).
+- **ARM64 NEON+SME `NCHW16c` (`BlockSize: 16`, `PrioritySME`)** (`internal/gobackend/conv/neon/nchwc_sme_*`):
+  - `convNCHW16cSMEAllOCAsm` (`nchwc_sme_arm64.s`): single `SMSTART`/`SMSTOP` sweeping all `ocBlocks` (`32×32` pairs via `ZA0..ZA3` + odd final `32×16` via `ZA0`+`ZA2`), per-tile Darwin signal canary (`Z31` + `LASTB`) retry, and in-register SVE `Bias + Residual + ReLU/Clamp` (`FADD`/`FMAX`/`FMIN`/`ST1W`). Raw single-thread throughput reaches **`1,334–1,623 GFlops/s`** (`BenchmarkNCHW16cSMEKernel`).
+  - Unified flat 32-pixel tiles spanning row boundaries (`execConvDirectNCHW16cSME` + `packNCHW16cKx32NEONAsm` using 4× `TRANSPOSE_4x4_32`), packing padded borders into the same `[kxCount, 16_ic, 32_pix]` buffer so 100% of pixels execute on SME (eliminating the `140 GF/s` NEON border bottleneck). Unpacked NEON `convNCHW16cRow16NEONAsm` handles tiny / `1×1` spatial SE layers.
+  - 2-pass 8-channel zero-spill 32-V-reg `3×3` depthwise + `16c` reorder assembly (`nchwc_sme_aux_arm64.s`) running in parallel across all cores with zero SME contention.
+  - Scheduling: inline single-worker fast path for `flops <= 8M` on fast cluster; `WholeChip` + 1-cycle `TPIDR_EL0` `refreshSME()` (avoiding `runtime.LockOSThread()` which caused 73% `pthread_cond_wait` thrashing); adaptive `fastLimit = 3` (`numTiles > 128 && kTotal <= 512`) or `2` otherwise, plus mid-loop `!useSME` exit guard.
+
+#### Discarded SME Experiments & Key Lessons
+- **`runtime.LockOSThread()` inside `Scheduler.SaturateUpTo`**: caused 73% CPU time in `pthread_cond_wait`/`signal` worker-pool thrashing; replacing with 1-cycle `TPIDR_EL0` `refreshSME()` eliminated it cleanly.
+- **Per-tile `AcquireSMEWithSpin(1, 1, 65536)` (1-thread SME serialization)**: **1.3×–1.7× slower** than `AcquireSMEWithLimit(2..3, 1)` because Apple M6 hardware pipelines `FMOPA` on Core A with `ST1W`/DRAM/packing on Core B.
+- **Capping `maxWorkers = 5`**: risked all workers landing on Cluster 0 (E-cores) while leaving the SME cluster idle; always wake `AdjustedMaxParallelism()`.
+- **`fastLimit = 4` on high-`K` / small-tile convs**: triggered occasional SME arbitration spikes (`HGNetV2_Block_Stage2` `102ms`, `16x14x14_64to384` `4.29ms`); adaptive `fastLimit = 3` (wide low-`K`) / `2` (otherwise) eliminated all spikes.
+
+#### Results on Apple M6 (`pea`, `darwin/arm64`, `Float32`, `batch=16`)
+
+##### End-to-End 5 Vision Models (`-dtype=float32 -limit=128 -batch=16 -preload`)
+
+| Model | Pure NEON Baseline (`SME=0`) | Pure NEON `NCHW8c` | NEON Speedup | SME Baseline | SME `NCHW16c` | SME Speedup |
+| :--- | ---: | ---: | :---: | ---: | ---: | :---: |
+| `onnx-community/mobilenet_v2_1.0_224` | `541ms` (`236.5 img/s`) | **`220ms` (`582.5 img/s`)** | **2.46×** | `570ms` (`224.7 img/s`) | **`164ms` (`781.7 img/s`)** | **3.48×** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `894ms` (`143.1 img/s`) | **`662ms` (`193.5 img/s`)** | **1.35×** | `859ms` (`149.0 img/s`) | **`419ms` (`305.4 img/s`)** | **2.05×** |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` | `2.89s` (`44.3 img/s`) | `2.93s` (`43.7 img/s`) | `0.99×` | `2.87s` (`44.6 img/s`) | **`1.444s` (`88.6 img/s`)** | **1.99×** |
+| `onnx-community/mobilenetv4_conv_small` | `205ms` (`625.2 img/s`) | **`118ms` (`1,081.6 img/s`)** | **1.73×** | `138ms` (`924.4 img/s`) | **`93ms` (`1,373.3 img/s`)** | **1.49×** |
+| `onnx-community/mobilenetv3_small_100` | `103ms` (`1,245.6 img/s`) | **`80ms` (`1,605.1 img/s`)** | **1.29×** | `83ms` (`1,534.0 img/s`) | **`57ms` (`2,229.7 img/s`)** | **1.45×** |
+
+##### Selected Vision Microbenchmarks (`BenchmarkCompliance/ConvGeneral/Vision`, Apple M6)
+
+| Benchmark | Pure NEON Base → `NCHW8c` | NEON Gain | SME Base → `NCHW16c` | SME Gain |
+| :--- | :---: | :---: | :---: | :---: |
+| `Conv3x3_S1_4x:16x48x72x72` | — | — | `20.32 ms (677 GF/s)` → **`16.91 ms (814 GF/s)`** | **1.20×** |
+| `DW3x3_S1_4x:16x32x112x112` | `6.55 ms` → **`3.70 ms`** | **1.77×** | `6.51 ms` → **`3.87 ms`** | **1.68×** |
+| `DW3x3_S1_4x:16x144x56x56` | — | — | `8.01 ms` → **`4.76 ms`** | **1.68×** |
+| `DW3x3_S1_4x:16x384x14x14` | `2.04 ms` → **`1.04 ms`** | **1.96×** | `2.05 ms` → **`899 µs`** | **2.28×** |
+| `DW5x5_S1_4x:16x192x18x18` | — | — | `2.82 ms (7.0 MB)` → **`1.72 ms (15 KB)`** | **1.64×** |
+| `Pointwise1x1_4x:16x112x112_16to96` | — | — | `15.75 ms` → **`10.14 ms`** | **1.55×** |
+| `Pointwise1x1_4x:16x56x56_24to144` | — | — | `5.84 ms` → **`3.76 ms`** | **1.55×** |
+| `Pointwise1x1_4x:16x14x14_64to384` | `3.26 ms` → **`1.38 ms`** | **2.36×** | `1.83 ms` → **`950 µs`** | **1.93×** |
+| `Pointwise1x1_4x:16x18x18_192to384` | — | — | `4.53 ms (675 GF/s)` → **`2.75 ms (1,113 GF/s)`** | **1.65×** |
+| `MobileNetV2_IRB_Residual_2x` | `11.15 ms` → **`6.33 ms`** | **1.76×** | `10.28 ms` → **`5.12 ms`** | **2.01×** |
+| `MobileNetV4_UIB_Residual_2x` | `8.42 ms` → **`4.77 ms`** | **1.76×** | `5.40 ms (7.0 MB)` → **`4.42 ms (11 KB)`** | **1.22×** |
+
+#### Results on Native AVX2 Hardware (`wallabi`, Intel Core i9-12900K, `linux/amd64`, `Float32`, `batch=16`)
+
+| Benchmark (`BenchmarkCompliance/ConvGeneral/Vision`) | AVX2 Baseline (`NCHWC=0`) | AVX2 `NCHW8c` | Speedup |
+| :--- | ---: | ---: | :---: |
+| `DW3x3_S1_4x:16x384x14x14` | `2.26 ms` | **`329 µs`** | **6.86×** |
+| `DW3x3_S1_4x:16x144x56x56` | `50.38 ms` | **`9.04 ms`** | **5.57×** |
+| `DW5x5_S1_4x:16x192x18x18` | `2.59 ms` (`11.6 MB`) | **`679 µs` (`15 KB`)** | **3.82×** |
+| `DW3x3_S1_4x:16x32x112x112` | `26.74 ms` | **`7.22 ms`** | **3.71×** |
+| `MobileNetV2_IRB_Residual_2x:16x24x56x56` | `29.12 ms` | **`9.33 ms`** | **3.12×** |
+| `MobileNetV2_IRB_Residual_3x:16x64x14x14` | `3.22 ms` | **`1.07 ms`** | **3.02×** |
+| `MobileNetV4_UIB_Residual_2x:16x64x28x28` | `4.12 ms` (`11.4 MB`) | **`1.79 ms` (`77 KB`)** | **2.31×** |
+| `Pointwise1x1_4x:16x14x14_64to384` | `1.12 ms` (`550 GF/s`) | **`569 µs` (`1,084 GF/s`)** | **1.97×** |
+| `Pointwise1x1_4x:16x18x18_192to384` | `4.01 ms` (`763 GF/s`) | **`2.36 ms` (`1,298 GF/s`)** | **1.70×** |
+| `DW3x3_S2_Chain:16x144x56x56` | `4.29 ms` | **`2.57 ms`** | **1.67×** |
+| `Conv3x3_S2_Chain:16x3x224x224` | `4.34 ms` | **`2.60 ms`** | **1.67×** |
+| `MobileNetV2_IRB_Downsample:16x16x112x112` | `13.40 ms` | **`9.73 ms`** | **1.38×** |
+| `Conv3x3_S1_4x:16x48x72x72` | `10.38 ms` (`4.76 MB`) | **`10.06 ms` (`93 KB`, `1,367 GF/s`)** | `1.03×` (`51×` less mem) |
+

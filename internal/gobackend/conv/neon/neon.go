@@ -15,9 +15,11 @@ func init() {
 		if !simdarch.IsSMEAllowed {
 			registerConv1x1DirectNEON()
 		}
+		registerNCHWcNEON()
 		gobackend.SetNodeExecutor(compute.OpTypeConvGeneral, gobackend.PriorityNEON, execConvGeneralNEON)
 	}
 	if simdarch.IsSMEAllowed {
+		registerNCHWcSME()
 		gobackend.SetNodeExecutor(compute.OpTypeConvGeneral, gobackend.PrioritySME, execConvGeneralSME)
 	}
 }
