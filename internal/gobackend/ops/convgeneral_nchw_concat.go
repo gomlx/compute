@@ -240,6 +240,20 @@ func execConvNCHWConcat1x1(
 		effPar = backend.Scheduler.EffectiveParallelism()
 	}
 
+	// Path 2: Direct unpacked-RHS tiled 1x1 pointwise fast path (zero Concat buffer, zero
+	// spatial tile copy, zero PackRHS, W packed once across all branches).
+	if canUseDirectConv1x1(outHW) {
+		if err := execConvNCHWConcat1x1Direct(
+			backend, kerFlat, outFlat,
+			branchFlats, branchC, branchCOff, branchBatchStrides,
+			B, inC, outC, outHW, outBatchStride, effPar, &postOp,
+		); err != nil {
+			backend.PutBuffer(output)
+			return nil, err
+		}
+		return output, nil
+	}
+
 	// Path 2: Very large weights (> 8 MiB) with B > 1: gather into a transient pooled scratch
 	// buffer in parallel across batch items and run a single Multi-RHS matmul so packed W panels
 	// are shared across all B images instead of packed B times.

@@ -67,6 +67,9 @@ func registerNEON() {
 		DispatchConcat2StridedBytesNEON,
 	)
 	ops.SetWhereFloat32ArchDispatcher(gobackend.PriorityNEON, DispatchWhereFloat32NEON)
+	if !simdarch.IsSMEAllowed {
+		registerConv1x1DirectNEON()
+	}
 	gobackend.SetNodeExecutor(compute.OpTypeConvGeneral, gobackend.PriorityNEON, execConvGeneralNEON)
 }
 

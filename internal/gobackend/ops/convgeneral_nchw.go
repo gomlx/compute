@@ -212,6 +212,21 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 			return output, nil
 		}
 
+		// Direct unpacked-RHS tiled 1x1 pointwise fast path (eliminates PackRHS and
+		// ApplyPackedOutput across AVX-512, AVX2, and ARM64 NEON).
+		if canUseDirectConv1x1(outHW) {
+			if err := execConvNCHWPointwise1x1Direct(
+				backend, inFlat, kerFlat, outFlat,
+				B, outCPerGroup, inCPerGroup, outHW, groups,
+				inBatchStride, outBatchStride, inGroupStride, outGroupStride, kerGroupStride,
+				&postOp,
+			); err != nil {
+				backend.PutBuffer(output)
+				return nil, err
+			}
+			return output, nil
+		}
+
 		// Batch/group-parallel 1x1 pointwise convs with SingleThreaded matmul:
 		//   1. Small per-(batch, group) convs (perItemFlops < SmallMatMulSizeThreshold): each worker runs
 		//      the zero-packing Small SIMD/asm kernel directly on its own image.

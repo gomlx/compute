@@ -112,6 +112,7 @@ type convPostOpRuntime struct {
 	hasAny      bool
 	bias        []float32 // nil, len 1 (scalar), or len outC (per-channel)
 	residual    []float32 // nil or len B*outC*outHW
+	actType     compute.ActivationType
 	actFn       activations.InPlaceFn[float32]
 	rowPostOpFn activations.RowPostOpFn[float32]
 	biasTileFn  activations.BiasTileFn[float32]
@@ -141,6 +142,7 @@ func resolveConvPostOpFloat32(params *convNode, inputs []*gobackend.Buffer) (con
 		rt.clampMax = inputs[p.clampMaxInputIdx].Flat.([]float32)[0]
 	}
 	if p.activation.Type != compute.ActivationNone {
+		rt.actType = p.activation.Type
 		actFn, meta := activations.GetForConfig[float32](p.activation)
 		if actFn == nil {
 			return convPostOpRuntime{}, errors.Wrapf(compute.ErrNotImplemented,

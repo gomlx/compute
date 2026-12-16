@@ -607,3 +607,38 @@ We also tested slicing large $W$ into $k$ contiguous `[outC, c_j]` chunks and ac
 - **Per-node highlights**: Stage 1 `[B, 336, 72, 72] → [B, 64, 72, 72]` `9.70 → 4.33 ms` (**2.24×**), Stage 2 `[B, 704, 36, 36] → [B, 256, 36, 36]` `6.74 → 3.87 ms` (**1.74×**), Stage 3 `[B, 2176, 18, 18] → [B, 512, 18, 18]` (×2) `~8.85 → 6.83 & 6.46 ms`.
 - **Parity vs `onnx:cpu` (`batch=16`)**: `16/16` ArgMax matches, `max |logit diff| = 8.67e-6`.
 
+### Phase 4 (Step 2): Zero-`PackRHS` Direct Tiled `1×1` Pointwise Kernels with In-Register Epilogue
+
+#### Problem & Diagnosis
+
+Profiling MobileNetV2, MobileNetV4-Small, and HGNetV2-B4 after Step 1 showed three recurring bottlenecks in `1×1` pointwise `NCHW` convolutions:
+1. **`PackRHS` (`10–13%` CPU)** and **`ApplyPackedOutput` (`2.6%` CPU)** inside `Large` GEMM: for small/medium `M = outC` (`16..256`), packing the full `[K, HW]` activation plane only to reuse it `M / 8` times doubled activation traffic, and spatial sizes with `HW % 32 != 0` (`7×7=49`, `9×9=81`, `14×14=196`, `18×18=324`, `28×28=784`, `36×36=1296`) fell back to temporary accumulation buffers.
+2. **Separate post-op pass (`15.9%` CPU on MobileNetV2, `4.8%` on HGNetV2-B4)**: storing `8 × colTile` GEMM outputs to memory and immediately calling `ApplyRowPostOpFloat32` per row to add bias + residual + ReLU/Clamp doubled output memory traffic and incurred millions of Go calls on large spatial planes (`112×112`).
+3. **Concat tile copy (`Step 1`)**: even with L2-tiled streaming, Step 1 still copied `[inC, tileHW]` from the `k` branch buffers into `inTileBuf` and scattered `outTileBuf → outFlat`.
+
+#### Changes
+
+- **Direct unpacked-RHS `1×1` microkernel registry & dispatcher** (`internal/gobackend/ops/convgeneral_nchw_pointwise.go`, wired into `convgeneral_nchw.go` and `convgeneral_nchw_concat.go`):
+  - Packs `W` once across all `(group/branch, kPanel, mStrip)` tasks in a single balanced parallel wave (fixing multi-core underutilization when `numKPanels < effPar`), shared read-only across all workers.
+  - Tiles spatial columns to target a `~16 KiB` L1D-resident `[min(K, 64), colTile]` RHS strip (`colTile ∈ [64..256]`, multiple of 32; skips `outHW % 512 == 0` to avoid L1D power-of-2 set-associativity aliasing) and tiles `M` in `MC = 256` chunks for large `M`.
+  - Passes `Conv1x1DirectPostOp` **by value** into `Panel(...)` (fixing a `15.3%` CPU heap-escape trap observed during initial profiling when passed as `&dp` to a function value) so the final `K`-panel fuses `Bias + Residual + ReLU/Clamp` in SIMD registers with zero heap allocations.
+  - For fused `Concatenate(axis=C) → 1×1 Conv`, reads each branch `x_j` directly in place across all $k$ branches with zero `inTileBuf`, zero `outTileBuf`, and zero `PackRHS`.
+- **Architecture microkernels**:
+  - **AVX-512** (`ops/avx512/conv1x1_amd64.{go,s}`, `conv1x1_test.go`): `MR=8, NR=32, KC=64`, 2-stage ping-pong `8×32` FMA pipeline reading unpacked `rhs` with `ADDQ rhsByteStride`, AVX-512 opmask tails for `17..31` and `1..16` cols (zero `ApplyPackedOutput`), and 5-stage in-register `accumulate + Bias + Residual + ReLU/Clamp + Store`.
+  - **AVX2** (`ops/avx2/conv1x1_amd64.{go,s}`, `conv1x1_test.go`): `MR=4, NR=16, KC=64` with `4×16` + `4×8` assembly loops, in-register `Bias + Residual + ReLU/Clamp`, and Go scalar `1..7` col tail.
+  - **ARM64 NEON** (`ops/neon/conv1x1_arm64.{go,s}`, registered when `!simdarch.IsSMEAllowed` so Apple Silicon SME retains its SME GEMM path): `MR=8, NR=8, KC=64` with `8×8` + `8×4` `FMLA_4S_LANE` assembly loops and Go scalar `1..3` col tail.
+
+#### Results (`-dtype=float32 -limit=512 -batch=16 -warmup=5 -preload`, Ryzen 9 9950X3D, `GOEXPERIMENT=simd`)
+
+| Model | Baseline (Pre-Phase 4) | After Step 1 | After Step 2 | Step 2 Gain | `onnx:cpu` (ORT v1.32) | `go` vs `onnx:cpu` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Xenova/convnext-tiny-224` | `2.929s` (`174.8`) | `2.929s` | **`2.926s` (`175.0 img/s`)** | `1.00×` | `4.443s` (`115.2`) | **`1.52×` faster** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `1.029s` (`497.4`) | `1.029s` | **`977ms` (`524.1 img/s`)** | **1.05×** | `1.137s` (`450.3`) | **`1.16×` faster** |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `205ms` (`2,495`) | `205ms` | **`199ms` (`2,576 img/s`)** | **1.03×** | `216ms` (`2,368`) | **`1.09×` faster** |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `286ms` (`1,791`) | `286ms` | **`272ms` (`1,881 img/s`)** | **1.05×** | `170ms` (`3,018`) | **`0.62×`** |
+| `onnx-community/mobilenet_v2_1.0_224` | `736ms` (`696.0`) | `736ms` | **`672ms` (`761.9 img/s`)** | **1.10×** | `408ms` (`1,254`) | **`0.61×`** |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `4.701s` (`108.9`, `3.2 GiB`) | `4.297s` (`119.1`, `2.6 GiB`) | **`3.997s` (`128.1 img/s`, `2.3 GiB`)** | **1.08×** (**1.18×** cum.) | `2.619s` (`195.5`, `1.7 GiB`) | **`0.66×`** |
+
+Parity checks (`-test_backend=onnx:cpu`, batch=16): `16/16` ArgMax matches on all 4 checked models (`MobileNetV2` `1.19e-5`, `MobileNetV4-Small` `2.86e-5`, `MobileNetV3-Small` `1.76e-5`, `HGNetV2-B4` `9.15e-6`).
+
+
