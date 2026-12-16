@@ -186,6 +186,19 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		}
 	}
 
+	// Fuse single-consumer Concatenate(axis=C) -> 1x1 NCHW/NCW Float32 ConvGeneral pairs into
+	// the ConvGeneral node (preserving any post-ops fused above) so the concatenated activation
+	// tensor is never materialized in DRAM.
+	if fe.fuseConvConcatInputs() {
+		clear(fe.NumUses)
+		for i := range fe.Dependents {
+			fe.Dependents[i] = fe.Dependents[i][:0]
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
+
 	// Fuse sibling FusedDense / FusedQuantizedDense projections sharing the same activation
 	// input x (e.g., gate_proj + up_proj, or q_proj + k_proj + v_proj) into a single
 	// multi-output node so LHS is read/packed/quantized once and M<=6 decode runs all
@@ -986,6 +999,14 @@ type ConvPostOpFusionTarget interface {
 	WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.ActivationConfig, clampMinIdx, clampMaxIdx int) any
 }
 
+// ConvConcatInputFusionTarget is implemented by convNode so compile-time graph optimization can
+// fuse single-consumer Concatenate(axis=C) -> 1x1 NCHW/NCW Float32 ConvGeneral pairs without
+// materializing the concatenated activation tensor.
+type ConvConcatInputFusionTarget interface {
+	CanFuseConvConcatInput(concatShape, kernelShape, outShape shapes.Shape) bool
+	WithFusedConvConcatInput(extraStartIdx, extraCount int) any
+}
+
 func isNCHWChannelBiasShape(biasShape, convOutShape shapes.Shape) bool {
 	if biasShape.DType != dtypes.Float32 || biasShape.IsDynamic() {
 		return false
@@ -1160,6 +1181,87 @@ func (fe *FunctionExecutable) fuseConvPostOps() bool {
 			totalCaptured += len(closureCaptures)
 		}
 		fe.MaxInputs = max(fe.MaxInputs, len(cur.Inputs)+totalCaptured)
+		rewired = true
+	}
+	return rewired
+}
+
+// fuseConvConcatInputs folds single-consumer Concatenate(axis=1, x_0, x_1, ..., x_{k-1}) into a
+// consuming 1x1 NCHW/NCW Float32 ConvGeneral node (which may already carry fused post-ops).
+//
+// Inputs[0] is replaced with x_0, Inputs[1] (kernel) and any existing post-op inputs remain at
+// their exact indices, and x_1..x_{k-1} are appended at [extraStartIdx : extraStartIdx+extraCount].
+// Because every x_j precedes the Concatenate node, topological DAG order is strictly preserved.
+func (fe *FunctionExecutable) fuseConvConcatInputs() bool {
+	f := fe.Function
+	isOutput := make([]bool, fe.NumNodesToProcess)
+	for _, out := range f.Outputs {
+		if out != nil && out.Index >= 0 && out.Index < fe.NumNodesToProcess {
+			isOutput[out.Index] = true
+		}
+	}
+
+	rewired := false
+	for nodeIdx := range fe.NumNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		convNode := f.Nodes[nodeIdx]
+		if convNode.OpType != compute.OpTypeConvGeneral || len(convNode.Inputs) < 2 {
+			continue
+		}
+		convTarget, ok := convNode.Data.(ConvConcatInputFusionTarget)
+		if !ok {
+			continue
+		}
+		concatNode := convNode.Inputs[0]
+		if concatNode == nil || concatNode.OpType != compute.OpTypeConcatenate || len(concatNode.Inputs) < 2 {
+			continue
+		}
+		concatIdx := concatNode.Index
+		if concatIdx < 0 || concatIdx >= fe.NumNodesToProcess || isOutput[concatIdx] {
+			continue
+		}
+		if fe.NumUses[concatIdx] != 1 || len(fe.Dependents[concatIdx]) != 1 || fe.Dependents[concatIdx][0] != nodeIdx {
+			continue
+		}
+		axis, ok := concatNode.Data.(int)
+		if !ok || axis != 1 {
+			continue
+		}
+		if !convTarget.CanFuseConvConcatInput(concatNode.Shape, convNode.Inputs[1].Shape, convNode.Shape) {
+			continue
+		}
+		expectedRank := concatNode.Shape.Rank()
+		totalC := 0
+		validBranches := true
+		for _, br := range concatNode.Inputs {
+			if br == nil || br.Shape.DType != dtypes.Float32 || br.Shape.Rank() != expectedRank || br.Shape.Dimensions[1] <= 0 {
+				validBranches = false
+				break
+			}
+			totalC += br.Shape.Dimensions[1]
+		}
+		if !validBranches || totalC != concatNode.Shape.Dimensions[1] {
+			continue
+		}
+
+		origLen := len(convNode.Inputs)
+		extraCount := len(concatNode.Inputs) - 1
+		newInputs := make([]*Node, origLen+extraCount)
+		copy(newInputs, convNode.Inputs)
+		newInputs[0] = concatNode.Inputs[0]
+		copy(newInputs[origLen:], concatNode.Inputs[1:])
+
+		convNode.Inputs = newInputs
+		convNode.Data = convTarget.WithFusedConvConcatInput(origLen, extraCount)
+		convNode.Annotations = profile.MergeAnnotations(convNode.Annotations, concatNode.Annotations, concatNode.OpType)
+
+		totalCaptured := 0
+		for _, closureCaptures := range convNode.CapturedInputs {
+			totalCaptured += len(closureCaptures)
+		}
+		fe.MaxInputs = max(fe.MaxInputs, len(convNode.Inputs)+totalCaptured)
 		rewired = true
 	}
 	return rewired

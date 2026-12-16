@@ -101,6 +101,8 @@ func (c *convNode) WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.
 			clampMinInputIdx: clampMinIdx,
 			clampMaxInputIdx: clampMaxIdx,
 		},
+		concatExtraStartIdx: c.concatExtraStartIdx,
+		concatExtraCount:    c.concatExtraCount,
 	}
 	return clone
 }

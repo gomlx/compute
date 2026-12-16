@@ -39,6 +39,9 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 	if !ok || params.batchGroupCount != 1 {
 		return nil, gobackend.ErrFallback
 	}
+	if params.hasConcatInputs() {
+		return execConvNCHWConcat1x1(backend, node, params, inputs)
+	}
 	rank := input.RawShape.Rank()
 	if (rank != 3 && rank != 4) || kernel.RawShape.Rank() != rank || node.Shape.Rank() != rank || node.Shape.IsDynamic() {
 		return nil, gobackend.ErrFallback

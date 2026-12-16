@@ -72,7 +72,7 @@ func execConv2DDepthwise(backend *gobackend.Backend, node *gobackend.Node, input
 		return nil, gobackend.ErrFallback
 	}
 	params, ok := node.Data.(*convNode)
-	if !ok || params.batchGroupCount != 1 || params.hasInputDilations {
+	if !ok || params.batchGroupCount != 1 || params.hasInputDilations || params.hasConcatInputs() {
 		return nil, gobackend.ErrFallback
 	}
 	if input.RawShape.Rank() != 4 || kernel.RawShape.Rank() != 4 || node.Shape.Rank() != 4 || node.Shape.IsDynamic() {

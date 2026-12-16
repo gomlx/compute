@@ -579,3 +579,31 @@ The initial `applyRowPostOpFloat32SIMD` in `dot/matmul/epilogue_simd.go` only fu
 *(When `avx512`/`avx2`/`neon` are linked, assembly-backed transcendentals automatically override via priority, e.g. AVX-512 `Silu`/`Sigmoid`/`Tanh` at `~76 ns`.)*
 
 - **Standalone `PortableSIMD` speedups**: `Softplus` (`512` elems) `6,866 → 184.4 ns` (**37.2×**; `65,536` elems `1.57 ms → 39.8 µs`, **39.6×**), `Selu` `217.2 → 110.1 ns` (**1.97×**), `HardSwish` `38.49 → 32.90 ns` (**1.17×**).
+
+### Phase 4 (Step 1): Compile-Time `Concatenate(axis=C) → 1×1 ConvGeneral` Fusion
+
+#### Problem & Diagnosis
+
+Multi-branch / dense-block vision architectures (HGNetV2, DenseNet, Inception, U-Net, FPN/YOLO) concatenate $k$ feature maps `[B, c_j, H, W]` along `axis=1` into a large `[B, sum(c_j), H, W]` tensor and immediately project it with a `1×1` pointwise convolution. Profiling `bwbrook/tasmania-mewc-hgnetv2-b4` (`batch=16`, `288×288`) showed 7 `Concatenate` ops per forward pass consuming `18.0 ms/batch` (`12.2%` of wall time) and `360 MiB/batch` of transient DRAM traffic (`3.2 GiB` Peak MaxRSS), with 6 of the 7 feeding `1×1` convs directly (e.g. `[16, 336, 72, 72]` = `111 MiB` → `6.16 ms`).
+
+#### Changes
+
+- **Compile-time fusion pass (`fuseConvConcatInputs`)** (`internal/gobackend/executable.go`, `ops/convgeneral.go`, `ops/convgeneral_postop.go`, `ops/convgeneral_nchw.go`, `ops/convgeneral_depthwise2d.go`):
+  - Added `ConvConcatInputFusionTarget` on `convNode` and `fe.fuseConvConcatInputs()` running immediately after `fe.fuseConvPostOps()`. Replaces `Inputs[0]` with `x_0`, leaves `Inputs[1]` (`kernel`) and any fused post-op inputs at their exact indices, and appends `x_1..x_{k-1}` at `[concatExtraStartIdx : concatExtraStartIdx+concatExtraCount]` (strictly preserving topological DAG order and supporting dynamic batch/spatial axes via `Recompute`).
+- **Fused executor (`execConvNCHWConcat1x1`)** (`internal/gobackend/ops/convgeneral_nchw_concat.go`, `gobackend/conv_concat_fusion_test.go`):
+  - **Spatial `1×1` (`outHW == 1`)**: gathers tiny `[B, inC]` and runs a single `LayoutTransposed` GEMM with `matmulEpilogueForSpatial1x1`.
+  - **Small/medium weights (`W ≤ 1 MiB`)**: L2-tiled spatial streaming (`targetTileElems = 131072` floats = `512 KiB` combined input+output tile, multiple of 32), gathering `[inC, tileHW]` directly into private L2 cache, running `SingleThreaded` GEMM with full $K = C_{\text{in}}$, and scattering to `outFlat` while fusing `Bias + Residual + Activation/Clamp` via `matmul.ApplyRowPostOpFloat32`.
+  - **Medium weights (`1 MiB < W ≤ 8 MiB`)**: per-image `SingleThreaded` streaming (`numTiles = 1`), gathering one image `[inC, HW]` into a worker-local pooled buffer and writing directly into `out[b]` with inline epilogue (also avoiding `MultiRHS` atomic panel-sync overhead).
+  - **Very large weights (`W > 8 MiB`, `B > 1`)**: parallel per-batch gather into a transient pooled scratch buffer followed by `ExecuteMultiRHSWithEpilogue` so packed `W` panels are shared across all $B$ images.
+
+#### Discarded Experiment: K-Branch Ping-Pong Multi-RHS
+
+We also tested slicing large $W$ into $k$ contiguous `[outC, c_j]` chunks and accumulating $\sum_{j=0}^{k-1} W_j x_j$ via `k` ping-pong `ExecuteMultiRHSWithEpilogue` calls using `Epilogue.Residual`. On HGNetV2-B4 (`k = 7`, `outC ≈ inC / 3`), ping-ponging the output buffer $k-1 = 6$ times plus $k$ scheduler barriers and $W$ slicing generated ~2× more memory traffic than `Concatenate` (`[B, 512, 18, 18]` regressed from `6.5 ms → 7.4 ms`, `[B, 1024, 9, 9]` `5.2 ms → 5.65 ms`). Per-image/L2-tiled streaming beat it decisively (`5.5 ms` and `6.5–6.8 ms` — matching or beating unfused conv alone).
+
+#### Results (`bwbrook/tasmania-mewc-hgnetv2-b4`, `-dtype=float32 -limit=512 -batch=16 -warmup=5 -preload`, Ryzen 9 9950X3D)
+
+- **Wall / inference time**: `4.701s` (`108.9 img/s`, `146.9 ms/batch`) → **`4.297s` (`119.1 img/s`, `134.3 ms/batch`)** (**`+9.4%` throughput**, `-404 ms`).
+- **Peak MaxRSS**: `3.2 GiB` → **`2.6 GiB`** (`-0.6 GiB`, `-19%`).
+- **Per-node highlights**: Stage 1 `[B, 336, 72, 72] → [B, 64, 72, 72]` `9.70 → 4.33 ms` (**2.24×**), Stage 2 `[B, 704, 36, 36] → [B, 256, 36, 36]` `6.74 → 3.87 ms` (**1.74×**), Stage 3 `[B, 2176, 18, 18] → [B, 512, 18, 18]` (×2) `~8.85 → 6.83 & 6.46 ms`.
+- **Parity vs `onnx:cpu` (`batch=16`)**: `16/16` ArgMax matches, `max |logit diff| = 8.67e-6`.
+

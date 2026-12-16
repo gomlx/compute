@@ -163,11 +163,34 @@ type convNode struct {
 
 	// postOp holds optional compile-time fused Bias/Residual/Activation/Clamp post-ops.
 	postOp convPostOp
+
+	// Optional compile-time fused Concatenate(axis=1) inputs for 1x1 NCHW/NCW Float32 convs:
+	// branch 0 is Inputs[0], and branches 1..concatExtraCount are at
+	// Inputs[concatExtraStartIdx : concatExtraStartIdx+concatExtraCount].
+	concatExtraStartIdx int
+	concatExtraCount    int
 }
 
 // Recompute implements gobackend.RecomputableNodeData for convNode.
 func (c *convNode) Recompute(backend *gobackend.Backend, resolvedNodes []*gobackend.Node, originalNode *gobackend.Node) (any, error) {
 	inputShape := resolvedNodes[originalNode.Inputs[0].Index].Shape
+	if c.hasConcatInputs() {
+		concatShape := inputShape.Clone()
+		totalC := inputShape.Dimensions[1]
+		for i := range c.concatExtraCount {
+			branchShape := resolvedNodes[originalNode.Inputs[c.concatExtraStartIdx+i].Index].Shape
+			for d := range concatShape.Rank() {
+				if d != 1 && branchShape.Dimensions[d] != concatShape.Dimensions[d] {
+					return nil, errors.Errorf(
+						"ConvGeneral (fused Concatenate) runtime dimension mismatch at axis %d: expected %d, branch #%d has %d (shapes %s vs %s)",
+						d, concatShape.Dimensions[d], i+1, branchShape.Dimensions[d], concatShape, branchShape)
+				}
+			}
+			totalC += branchShape.Dimensions[1]
+		}
+		concatShape.Dimensions[1] = totalC
+		inputShape = concatShape
+	}
 	kernelShape := resolvedNodes[originalNode.Inputs[1].Index].Shape
 	outputShape, err := shapeinference.ConvGeneral(inputShape, kernelShape, c.axes, c.strides, c.paddings, c.inputDilations, c.kernelDilations, c.channelGroupCount, c.batchGroupCount)
 	if err != nil {
@@ -176,16 +199,18 @@ func (c *convNode) Recompute(backend *gobackend.Backend, resolvedNodes []*goback
 	resolvedNodes[originalNode.Index].Shape = outputShape
 
 	newData := &convNode{
-		axes:               c.axes,
-		strides:            slices.Clone(c.strides),
-		paddings:           slices.Clone(c.paddings),
-		inputDilations:     slices.Clone(c.inputDilations),
-		kernelDilations:    slices.Clone(c.kernelDilations),
-		channelGroupCount:  c.channelGroupCount,
-		batchGroupCount:    c.batchGroupCount,
-		hasInputDilations:  c.hasInputDilations,
-		hasKernelDilations: c.hasKernelDilations,
-		postOp:             c.postOp,
+		axes:                c.axes,
+		strides:             slices.Clone(c.strides),
+		paddings:            slices.Clone(c.paddings),
+		inputDilations:      slices.Clone(c.inputDilations),
+		kernelDilations:     slices.Clone(c.kernelDilations),
+		channelGroupCount:   c.channelGroupCount,
+		batchGroupCount:     c.batchGroupCount,
+		hasInputDilations:   c.hasInputDilations,
+		hasKernelDilations:  c.hasKernelDilations,
+		postOp:              c.postOp,
+		concatExtraStartIdx: c.concatExtraStartIdx,
+		concatExtraCount:    c.concatExtraCount,
 	}
 
 	newData.inputStrides = inputShape.Strides()
@@ -218,6 +243,8 @@ func (c *convNode) EqualNodeData(other gobackend.NodeDataComparable) bool {
 		c.batchGroupCount != o.batchGroupCount ||
 		c.hasInputDilations != o.hasInputDilations ||
 		c.hasKernelDilations != o.hasKernelDilations ||
+		c.concatExtraStartIdx != o.concatExtraStartIdx ||
+		c.concatExtraCount != o.concatExtraCount ||
 		!c.postOp.equal(o.postOp) {
 		return false
 	}
