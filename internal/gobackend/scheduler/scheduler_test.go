@@ -529,6 +529,86 @@ func TestScheduler_CloseIdempotent(t *testing.T) {
 	}
 }
 
+func TestScheduler_ParallelizeChunksAffineAndGuided(t *testing.T) {
+	s := New()
+	s.SetMaxParallelism(8)
+	defer s.Close()
+
+	exit := s.EnterExecution()
+	defer exit()
+
+	cases := []struct {
+		total, minChunk int
+	}{
+		{0, 1},
+		{1, 1},
+		{5, 1},
+		{8, 1},
+		{16, 1},
+		{17, 1},
+		{64, 3},
+		{512, 1},
+		{1000, 17},
+	}
+
+	for _, tc := range cases {
+		for _, guided := range []bool{false, true} {
+			counts := make([]atomic.Int32, tc.total)
+			fn := func(start, end int) {
+				if start < 0 || end > tc.total || start >= end {
+					t.Errorf("invalid range [%d, %d) for total=%d", start, end, tc.total)
+					return
+				}
+				for i := start; i < end; i++ {
+					counts[i].Add(1)
+				}
+			}
+			if guided {
+				s.ParallelizeChunksGuided(tc.total, tc.minChunk, fn)
+			} else {
+				s.ParallelizeChunks(tc.total, tc.minChunk, fn)
+			}
+			for i := range counts {
+				if got := counts[i].Load(); got != 1 {
+					t.Fatalf("guided=%v total=%d minChunk=%d item %d: executed %d times, want 1",
+						guided, tc.total, tc.minChunk, i, got)
+				}
+			}
+		}
+	}
+
+	// Verify nested ParallelizeChunks (exercises affineSlotsPool fallback while fastAffineInUse is held)
+	// and work-stealing when one home slot is artificially slow (simulating a hybrid E-core).
+	const outerN = 64
+	outerCounts := make([]atomic.Int32, outerN)
+	s.ParallelizeChunks(outerN, 1, func(start, end int) {
+		for i := start; i < end; i++ {
+			if i == 0 {
+				// Artificially stall slot 0 so helpers steal remaining work from slot 0.
+				time.Sleep(2 * time.Millisecond)
+			}
+			outerCounts[i].Add(1)
+			// Nested ParallelizeChunks call: must safely fall back to affineSlotsPool without race.
+			innerCounts := make([]atomic.Int32, 16)
+			s.ParallelizeChunks(16, 1, func(is, ie int) {
+				for j := is; j < ie; j++ {
+					innerCounts[j].Add(1)
+				}
+			})
+			for j := range innerCounts {
+				if got := innerCounts[j].Load(); got != 1 {
+					t.Errorf("nested item (%d,%d): executed %d times, want 1", i, j, got)
+				}
+			}
+		}
+	})
+	for i := range outerCounts {
+		if got := outerCounts[i].Load(); got != 1 {
+			t.Fatalf("outer item %d: executed %d times, want 1", i, got)
+		}
+	}
+}
+
 func BenchmarkScheduler_SaturateDispatch(b *testing.B) {
 	p := DefaultPhysicalParallelism()
 	for _, useSpin := range []bool{false, true} {

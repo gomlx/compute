@@ -1211,7 +1211,8 @@ func (d *nchwcConvData) execConcat1x1(
 	}
 
 	if backend.Scheduler != nil && totalTasks > 1 {
-		backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(start, end int) {
+		totalInBytes := B * totalICBlocks * hw * cBlk * 4
+		runRange := func(start, end int) {
 			var args NCHWcTileArgs
 			for task := start; task < end; task++ {
 				b := task / (numOCGroups * numPixTiles)
@@ -1220,7 +1221,15 @@ func (d *nchwcConvData) execConcat1x1(
 				pt := rem % numPixTiles
 				runTask(&args, b, ocg, pt)
 			}
-		})
+		}
+		// When multi-branch concat inputs across all batches exceed typical L3 (> 24 MiB) and
+		// multiple OC groups reuse the same input image, sweep batches together with shared-front
+		// guided scheduling so workers share the active image's branches in LLC.
+		if totalInBytes > 24*1024*1024 && numOCGroups >= 4 {
+			backend.Scheduler.ParallelizeChunksGuided(totalTasks, 1, runRange)
+		} else {
+			backend.Scheduler.ParallelizeChunks(totalTasks, 1, runRange)
+		}
 	} else {
 		var args NCHWcTileArgs
 		for b := range B {

@@ -109,8 +109,20 @@ type Scheduler struct {
 	// xsync.DefaultSpinEnabled: true on amd64, false on arm64/other).
 	spinPoolEnabled bool
 
+	// affinePartitioning controls whether ParallelizeChunks partitions [0, totalItems) into
+	// worker-affine home ranges (indexed by persistent workerID) with lock-free work-stealing
+	// fallback, preserving per-core L2 / local-CCD L3 cache affinity across consecutive layers.
+	affinePartitioning bool
+
+	// fastAffineSlots is a pre-allocated, zero-alloc slot array used by ParallelizeChunksUpTo
+	// when uncontended (acquired via fastAffineInUse CAS); concurrent/nested calls fall back
+	// to affineSlotsPool.
+	fastAffineInUse atomic.Bool
+	fastAffineSlots [maxAffineSlots]affineSlot
+	affineSlotsPool sync.Pool
+
 	initOnce      sync.Once
-	intraOpQueue  *xsync.SpinChan[func() bool]
+	intraOpQueue  *xsync.SpinChan[func(int) bool]
 	interOpQueue  chan func()
 	wholeChipGate chan struct{}
 
@@ -130,7 +142,8 @@ func (s *Scheduler) SetWaveProfileHook(hook *WaveProfileHook) *WaveProfileHook {
 func New() *Scheduler {
 	procs := max(runtime.GOMAXPROCS(0), 1)
 	s := &Scheduler{
-		spinPoolEnabled: envutil.MustReadBool(envutil.GoBackendSpinPool, xsync.DefaultSpinEnabled),
+		spinPoolEnabled:    envutil.MustReadBool(envutil.GoBackendSpinPool, xsync.DefaultSpinEnabled),
+		affinePartitioning: envutil.MustReadBool(envutil.GoBackendAffineSched, true),
 	}
 	s.maxParallelism.Store(int32(procs))
 	s.gomaxprocs.Store(int32(procs))
@@ -173,7 +186,7 @@ func (s *Scheduler) cachedGOMAXPROCS() int {
 // ensureWorkersStarted lazily starts the persistent worker goroutines on first parallel use.
 func (s *Scheduler) ensureWorkersStarted() {
 	s.initOnce.Do(func() {
-		q := xsync.NewSpinChan[func() bool](defaultQueueSize).
+		q := xsync.NewSpinChan[func(int) bool](defaultQueueSize).
 			WithShouldSpin(func() bool {
 				return s.numActiveCalls.Load() == 1
 			})
@@ -184,7 +197,7 @@ func (s *Scheduler) ensureWorkersStarted() {
 		s.interOpQueue = make(chan func(), defaultQueueSize)
 		s.wholeChipGate = make(chan struct{}, 1)
 		// Size the intra-op pool strictly to maxInterCallParallelism()-1 helpers (the calling
-		// goroutine is 1 worker itself) so we never keep excess parked goroutines on SMT sibling
+		// goroutine is worker 0) so we never keep excess parked goroutines on SMT sibling
 		// threads. If SetMaxParallelism later increases the limit, additional helpers are spawned
 		// on demand.
 		numIntra := max(s.maxInterCallParallelism()-1, 1)
@@ -193,8 +206,8 @@ func (s *Scheduler) ensureWorkersStarted() {
 		s.execGateMu.Lock()
 		s.spawnedIntraWorkers = numIntra
 		s.execGateMu.Unlock()
-		for range numIntra {
-			go s.workerLoop()
+		for workerID := 1; workerID <= numIntra; workerID++ {
+			go s.workerLoop(workerID)
 		}
 		for range numInter {
 			go s.interOpWorkerLoop()
@@ -203,14 +216,16 @@ func (s *Scheduler) ensureWorkersStarted() {
 }
 
 // workerLoop is the main loop of each persistent intra-op worker goroutine.
+// Each worker has a stable 1-based workerID (caller goroutine is 0) used for
+// worker-affine home-range partitioning across consecutive graph layers.
 // Workers only spin between waves when they actually participated in the previous task
 // (task() returned true); workers that received a cancelled helper park immediately so
 // unneeded workers on partial-width waves do not burn CPU/power headroom.
-func (s *Scheduler) workerLoop() {
+func (s *Scheduler) workerLoop(workerID int) {
 	participated := false
 	for {
 		var (
-			task func() bool
+			task func(int) bool
 			ok   bool
 		)
 		if participated {
@@ -221,7 +236,7 @@ func (s *Scheduler) workerLoop() {
 		if !ok {
 			return
 		}
-		participated = task()
+		participated = task(workerID)
 	}
 }
 
@@ -262,10 +277,11 @@ func (s *Scheduler) SetMaxParallelism(maxParallelism int) {
 	if s.intraOpQueue != nil && !s.intraOpQueue.IsClosed() {
 		want := max(s.maxInterCallParallelism()-1, 1)
 		if want > s.spawnedIntraWorkers {
-			extra := want - s.spawnedIntraWorkers
+			prev := s.spawnedIntraWorkers
+			extra := want - prev
 			s.spawnedIntraWorkers = want
-			for range extra {
-				go s.workerLoop()
+			for i := range extra {
+				go s.workerLoop(prev + 1 + i)
 			}
 		}
 	}
@@ -462,11 +478,24 @@ func (s *Scheduler) ParallelizeChunks(totalItems, minChunkSize int, fn func(star
 	s.ParallelizeChunksUpTo(totalItems, minChunkSize, 0, fn)
 }
 
+// ParallelizeChunksGuided partitions [0, totalItems) using shared-front guided self-scheduling
+// without worker-affine home ranges. Use this for high-reuse multi-branch ops (such as large
+// Concat->1x1 projections) whose aggregate input across all batch items exceeds L3, so all
+// workers sweep the same batch item together and share its input in LLC instead of streaming
+// all batch items concurrently from DRAM.
+func (s *Scheduler) ParallelizeChunksGuided(totalItems, minChunkSize int, fn func(start, end int)) {
+	s.parallelizeChunks(totalItems, minChunkSize, 0, false, fn)
+}
+
 // ParallelizeChunksUpTo is like ParallelizeChunks, but caps the total number of participating
 // workers (including the calling goroutine) to maxWorkers when maxWorkers > 0.
 // This is used by memory-bandwidth-bound ops (e.g. M == 1 decode) to avoid waking extra workers
 // past DRAM saturation.
 func (s *Scheduler) ParallelizeChunksUpTo(totalItems, minChunkSize, maxWorkers int, fn func(start, end int)) {
+	s.parallelizeChunks(totalItems, minChunkSize, maxWorkers, s.affinePartitioning, fn)
+}
+
+func (s *Scheduler) parallelizeChunks(totalItems, minChunkSize, maxWorkers int, useAffine bool, fn func(start, end int)) {
 	if totalItems <= 0 {
 		return
 	}
@@ -496,8 +525,91 @@ func (s *Scheduler) ParallelizeChunksUpTo(totalItems, minChunkSize, maxWorkers i
 
 	s.ensureWorkersStarted()
 
-	var nextIdx atomic.Int64
 	numHelpers := min(maxChunksBySize-1, numWorkers-1)
+	numSlots := numHelpers + 1
+
+	// Worker-affine partitioning with lock-free work-stealing fallback:
+	// Partition [0, totalItems) into numSlots contiguous home ranges so persistent worker k
+	// consistently processes the same slice (e.g., same batch items b or channel blocks cb)
+	// across consecutive layers, preserving private L2 and local-CCD L3 cache residency.
+	// Fast cores that finish their home range steal remaining chunks from slower cores
+	// (preventing straggler tails on hybrid P+E CPUs).
+	// Only active on full-width waves (numSlots == numWorkers) so persistent workerIDs
+	// map 1-to-1 to slots with zero modulo collisions on tiny partial waves.
+	if useAffine && s.numActiveCalls.Load() <= 1 && numSlots == numWorkers && numSlots <= maxAffineSlots {
+		var slots *[maxAffineSlots]affineSlot
+		usingFast := s.fastAffineInUse.CompareAndSwap(false, true)
+		if usingFast {
+			slots = &s.fastAffineSlots
+		} else if pooled := s.affineSlotsPool.Get(); pooled != nil {
+			slots = pooled.(*[maxAffineSlots]affineSlot)
+		} else {
+			slots = new([maxAffineSlots]affineSlot)
+		}
+		defer func() {
+			if usingFast {
+				s.fastAffineInUse.Store(false)
+			} else {
+				s.affineSlotsPool.Put(slots)
+			}
+		}()
+
+		for w := range numSlots {
+			start := (w * totalItems) / numSlots
+			end := ((w + 1) * totalItems) / numSlots
+			slots[w].cur.Store(int64(start))
+			slots[w].end = int64(end)
+		}
+
+		claimFrom := func(slotIdx int) (int, int, bool) {
+			sl := &slots[slotIdx]
+			end := sl.end
+			for {
+				cur := sl.cur.Load()
+				rem := int(end - cur)
+				if rem <= 0 {
+					return 0, 0, false
+				}
+				chunk := max(minChunkSize, rem/8)
+				if chunk > rem {
+					chunk = rem
+				}
+				if sl.cur.CompareAndSwap(cur, cur+int64(chunk)) {
+					return int(cur), int(cur) + chunk, true
+				}
+			}
+		}
+
+		drainAffine := func(workerID int) {
+			home := workerID
+			if home >= numSlots {
+				home = workerID % numSlots
+			}
+			// Phase 1: drain this worker's own affine home range.
+			for {
+				start, end, ok := claimFrom(home)
+				if !ok {
+					break
+				}
+				fn(start, end)
+			}
+			// Phase 2: work-steal remaining chunks from other slots (staggered by home).
+			for off := 1; off < numSlots; off++ {
+				victim := (home + off) % numSlots
+				for {
+					start, end, ok := claimFrom(victim)
+					if !ok {
+						break
+					}
+					fn(start, end)
+				}
+			}
+		}
+		s.fanOutWithID(numHelpers, drainAffine)
+		return
+	}
+
+	var nextIdx atomic.Int64
 
 	// Guided self-scheduling (tapered chunks): early chunks are ~remaining/(2*numWorkers)
 	// for cache locality and low atomic traffic, tapering down to minChunkSize at the tail
@@ -564,12 +676,26 @@ func (s *Scheduler) SaturateUpTo(maxWorkers int, workerFn func()) {
 	s.fanOut(limit-1, workerFn)
 }
 
+const maxAffineSlots = 64
+
+type affineSlot struct {
+	cur atomic.Int64
+	end int64
+	_   [48]byte // cache-line padding to prevent false sharing between workers
+}
+
 // fanOut dispatches workerFn across the calling goroutine plus up to numHelpers persistent
 // intra-op workers via s.intraOpQueue, cancels any unstarted helper slots once the caller
 // finishes its share, and waits for all active helpers to finish before returning.
 func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
-	if numHelpers <= 0 {
+	s.fanOutWithID(numHelpers, func(_ int) {
 		workerFn()
+	})
+}
+
+func (s *Scheduler) fanOutWithID(numHelpers int, workerFn func(workerID int)) {
+	if numHelpers <= 0 {
+		workerFn(0)
 		return
 	}
 	s.activeIntraOp.Add(1)
@@ -586,7 +712,7 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 		if hook.OnConcurrency != nil && hook.NowNs != nil {
 			hook.OnConcurrency(hook.NowNs(), 1)
 		}
-		helperWorkerFn = func() {
+		helperWorkerFn = func(workerID int) {
 			if hook.LabelCtx != nil {
 				pprof.SetGoroutineLabels(hook.LabelCtx)
 				defer pprof.SetGoroutineLabels(emptyLabelCtx)
@@ -600,7 +726,7 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 				startNs = hook.NowNs()
 			}
 			t0 := time.Now()
-			workerFn()
+			workerFn(workerID)
 			durNs := time.Since(t0).Nanoseconds()
 			if hook.WorkerCPUNs != nil {
 				hook.WorkerCPUNs.Add(durNs)
@@ -622,14 +748,14 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 		// cancelled == true and exits without invoking workerFn (zero CAS retry loops).
 		var active atomic.Int32
 		var cancelled atomic.Bool
-		helperFn := func() bool {
+		helperFn := func(workerID int) bool {
 			active.Add(1)
 			if cancelled.Load() {
 				active.Add(-1)
 				return false
 			}
 			defer active.Add(-1)
-			helperWorkerFn()
+			helperWorkerFn(workerID)
 			return true
 		}
 		s.intraOpQueue.TrySendMany(helperFn, numHelpers)
@@ -644,7 +770,7 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 				}
 			}
 		}()
-		workerFn()
+		workerFn(0)
 		return
 	}
 
@@ -678,12 +804,12 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 		}
 	}
 
-	helperFn := func() bool {
+	helperFn := func(workerID int) bool {
 		if !decrementUnstarted() {
 			return false
 		}
 		defer wg.Done()
-		helperWorkerFn()
+		helperWorkerFn(workerID)
 		return true
 	}
 	sent := s.intraOpQueue.TrySendMany(helperFn, numHelpers)
@@ -697,7 +823,7 @@ func (s *Scheduler) fanOut(numHelpers int, workerFn func()) {
 		cancelUnstarted()
 		wg.Wait()
 	}()
-	workerFn()
+	workerFn(0)
 }
 
 // SubmitInterOp enqueues a coarse-grained inter-op task (such as a ready branch in executeParallel)
@@ -747,7 +873,7 @@ func (s *Scheduler) WaitToStart(task func()) {
 		return
 	}
 	s.ensureWorkersStarted()
-	if !s.intraOpQueue.TrySend(func() bool {
+	if !s.intraOpQueue.TrySend(func(_ int) bool {
 		task()
 		return true
 	}) {

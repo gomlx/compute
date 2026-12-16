@@ -887,5 +887,31 @@ To eliminate cross-size fragmentation and dTLB misses **without restricting exec
   - `HGNetV2-B4`: `1.704s → 1.479s` (**`+15.2%`**, eliminated `520ms` p95 GC pause)
   - `MobileNetV2`: `138ms → 138ms` (`926 img/s`), `PP-OCRv6`: `473ms → 473ms` (`271 img/s`), `MobileNetV3-Small`: `58/68/86ms → 57/66/86ms` across P/E cluster states.
 
+### Phase 7: Worker-Affine Partitioning with Work-Stealing Fallback (`scheduler.ParallelizeChunks`)
+
+#### Motivation & Design
+Because `NCHWc` and standard tensor ops already lay out `[0, totalItems)` with the outermost dimension (`batch b`, or `ocBlock` at `batch=1`) contiguous in memory, assigning each persistent intra-op worker a **stable 1-based `workerID`** (caller = `0`) and partitioning `[0, totalItems)` into `numWorkers` contiguous **home ranges** gives automatic cross-layer L2 and local-CCD L3 cache affinity across consecutive layers (`Stem → 1×1 Expand → DW3×3 → 1×1 Project → Residual Add → ReduceWindow → Unary/Binary`) — **without** compile-time pattern matching or restricting op schedules:
+- **Worker-affine home ranges + lock-free work-stealing** (`internal/gobackend/scheduler/scheduler.go`, enabled by default; toggle: `GOMLX_GO_AFFINE_SCHED=0`):
+  - On full-width waves (`numSlots == numWorkers`, `numActiveCalls <= 1`), each worker `w` first drains its own cache-line-padded home slot `[w*N/W, (w+1)*N/W)` in chunks of `max(minChunkSize, rem/8)`, using a zero-alloc pre-allocated `fastAffineSlots` array on `Scheduler` (with `sync.Pool` fallback for nested calls).
+  - Once a worker finishes its own home range, it work-steals remaining chunks from other slots in staggered order `(w + off) % numSlots`, preventing straggler tails on hybrid P+E CPUs (Intel i9-12900K, Apple M6).
+  - Partial waves (`numSlots < numWorkers`, e.g., tiny `batch=1` layers) fall back directly to the single-atomic guided path to avoid modulo-slot collisions.
+- **LLC-sharing escape hatch (`ParallelizeChunksGuided`)** (`conv/nchwc.go:execConcat1x1`):
+  - Profiling `HGNetV2-B4` on Intel i9-12900K (`30 MiB` L3) revealed that multi-branch `Concat→1×1` layers whose aggregate input across all batches exceeds L3 (`> 24 MiB`, e.g., `16 × 2176 × 18 × 18 = 45 MiB`, `numOCGroups = 32`) benefit from sweeping batches together so all workers share the active image's branches in LLC instead of streaming all 16 images concurrently from DRAM. `execConcat1x1` dispatches those layers to `ParallelizeChunksGuided`.
+
+#### Results (`Ryzen 9 9950X3D`, AVX-512 `NCHW16c` + `activation_arena`, `-limit=512 -batch=16 -warmup=5 -preload`, `GOEXPERIMENT=simd`)
+
+| Model | `affine=0` | **`affine=1` (Default)** | Affine Speedup | `onnx:cpu` (ORT v1.32.0) | **`go` vs `onnx:cpu`** |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `166ms` (`3,088 img/s`) | **`122ms` (`4,203 img/s`)** | **+36.1%** | `216ms` (`2,368 img/s`) | **`1.77×` faster** |
+| `onnx-community/mobilenet_v2_1.0_224` (`batch=16`) | `445ms` (`1,151 img/s`) | **`338ms` (`1,514 img/s`)** | **+31.6%** | `408ms` (`1,254 img/s`) | **`1.21×` faster** |
+| `onnx-community/mobilenetv4_conv_small` | `158ms` (`3,242 img/s`) | **`127ms` (`4,046 img/s`)** | **+24.8%** | `170ms` (`3,018 img/s`) | **`1.34×` faster** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `820ms` (`625 img/s`) | **`682ms` (`751 img/s`)** | **+20.3%** | `1.137s` (`450 img/s`) | **`1.67×` faster** |
+| `Xenova/convnext-tiny-224` | `2.839s` (`180 img/s`) | **`2.508s` (`204 img/s`)** | **+13.2%** | `4.443s` (`115 img/s`) | **`1.77×` faster** |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` | `2.220s` (`231 img/s`) | **`2.091s` (`245 img/s`)** | **+6.2%** | `2.619s` (`196 img/s`) | **`1.25×` faster** |
+| `onnx-community/mobilenet_v2_1.0_224` (`batch=1`) | `148ms` (`862 img/s`) | **`139ms` (`923 img/s`)** | **+7.1%** | `271ms` (`473 img/s`) | **`1.95×` faster** |
+
+- **Intel Core i9-12900K (`wallabi`, hybrid AVX2 `NCHW8c`, `-limit=128 -batch=16`)**: `PP-OCRv6 +5.7%` (`537 → 508ms`), `MobileNetV2 +4.3%` (`631 → 605ms`), `MobileNetV4-Small +2.6%` (`76 → 74ms`), `MobileNetV3-Small +1.1%` (`122 → 121ms`), `HGNetV2-B4` `1.353s → 1.392s` (with `Concat→1×1` guided LLC sharing).
+- **Apple M6 (`pea`, hybrid SME `NCHW16c`, `-limit=128 -batch=16`)**: `MobileNetV2 +13.0%` (`156 → 138ms`, `926 img/s`), `HGNetV2-B4 +6.7%` (`1.603 → 1.502s`), `MobileNetV3/V4` neutral.
+
 
 

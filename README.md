@@ -195,6 +195,7 @@ some of the example models to benchmark your backend against some of the others.
   - `GOMLX_GO_DOT_MATMUL`: set to `0` or `false` to disable the default matrix multiplication implementation in the native Go backend. The default is enabled.
   - `GOMLX_GO_FUSION`: if set to `0`, `false` to disable fused operations in the native Go backend. The default is enabled.
   - `GOMLX_GO_SPIN_POOL`: set to `1`/`true` or `0`/`false` to enable or disable adaptive hardware spin-waiting (`PAUSE` on `amd64`, `ISB` on `arm64`) in the intra-op scheduler queue (`xsync.SpinChan`) between tight back-to-back parallel waves (such as LLM autoregressive decode). Defaults to **enabled on `amd64`** and **disabled on `arm64` and other architectures** (where LIFO-parked wakeups avoid keeping E-cores awake on heterogeneous SoCs; see [`docs/GoBackendScheduler.md`](docs/GoBackendScheduler.md)).
+  - `GOMLX_GO_AFFINE_SCHED`: set to `0`/`false` to disable worker-affine home-range partitioning (with lock-free work-stealing) in `Scheduler.ParallelizeChunks` and fall back to shared-front guided self-scheduling. Default is `true`.
 
 ## WebAssembly (WASM) Support
 
