@@ -287,6 +287,7 @@ func execFusedMultiDenseFloat[T float32 | float64](
 		}
 		var actFn activations.InPlaceFn[T]
 		var biasTileFn activations.BiasTileFn[T]
+		var rowPostOpFn activations.RowPostOpFn[T]
 		var actMinChunk int
 		if sib.options.Activation.Type != compute.ActivationNone {
 			var actMeta *activations.KernelMetadata
@@ -298,6 +299,7 @@ func execFusedMultiDenseFloat[T float32 | float64](
 			}
 			actMinChunk = actMeta.EffectiveMinParallelChunk()
 			biasTileFn = activations.GetBiasTileForConfig[T](sib.options.Activation)
+			rowPostOpFn = activations.GetRowPostOpForConfig[T](sib.options.Activation)
 		}
 		targets[i] = matmul.MultiRHSTarget[T, T]{
 			RHS:          wFlat,
@@ -306,6 +308,7 @@ func execFusedMultiDenseFloat[T float32 | float64](
 			Epilogue: matmul.Epilogue[T]{
 				Bias:                       biasFlat,
 				Activation:                 actFn,
+				RowPostOp:                  rowPostOpFn,
 				BiasTileActivation:         biasTileFn,
 				ActivationMinParallelChunk: actMinChunk,
 			},
@@ -385,6 +388,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 
 			var actFn activations.InPlaceFn[float32]
 			var biasTileFn activations.BiasTileFn[float32]
+			var rowPostOpFn activations.RowPostOpFn[float32]
 			var actMinChunk int
 			if sib.options.Activation.Type != compute.ActivationNone {
 				var actMeta *activations.KernelMetadata
@@ -400,11 +404,13 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 				}
 				actMinChunk = actMeta.EffectiveMinParallelChunk()
 				biasTileFn = activations.GetBiasTileForConfig[float32](sib.options.Activation)
+				rowPostOpFn = activations.GetRowPostOpForConfig[float32](sib.options.Activation)
 			}
 
 			epilogue := matmul.Epilogue[float32]{
 				Bias:                       biasF32,
 				Activation:                 actFn,
+				RowPostOp:                  rowPostOpFn,
 				BiasTileActivation:         biasTileFn,
 				ActivationMinParallelChunk: actMinChunk,
 			}
@@ -493,6 +499,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 
 		var actFn activations.InPlaceFn[float32]
 		var biasTileFn activations.BiasTileFn[float32]
+		var rowPostOpFn activations.RowPostOpFn[float32]
 		var actMinChunk int
 		if sib.options.Activation.Type != compute.ActivationNone {
 			var actMeta *activations.KernelMetadata
@@ -504,11 +511,13 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 			}
 			actMinChunk = actMeta.EffectiveMinParallelChunk()
 			biasTileFn = activations.GetBiasTileForConfig[float32](sib.options.Activation)
+			rowPostOpFn = activations.GetRowPostOpForConfig[float32](sib.options.Activation)
 		}
 
 		epilogue := matmul.Epilogue[float32]{
 			Bias:                       biasF32,
 			Activation:                 actFn,
+			RowPostOp:                  rowPostOpFn,
 			BiasTileActivation:         biasTileFn,
 			ActivationMinParallelChunk: actMinChunk,
 		}

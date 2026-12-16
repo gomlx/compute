@@ -539,3 +539,43 @@ In `gobackend`, per-op profiles showed:
 | `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `5.277s` (`97.0 img/s`) | **`4.739s` (`108.0 img/s`)** | **1.11×** | `2.708s` (`189.1 img/s`) | **`0.57×`** |
 
 Parity checks (`-test_backend=onnx:cpu`, batch=16): `16/16` ArgMax matches on all 5 checked models (`max |logit diff|`: MobileNetV3-Small `1.34e-5`, MobileNetV4-Small `3.43e-5`, MobileNetV2 `1.22e-5`, HGNetV2-B4 `8.70e-6`, PP-OCRv6 `1.02e-3`).
+
+### Phase 3b: Unified `RowPostOp` Epilogues for All Element-Wise Activations & Portable SIMD `Softplus`
+
+#### Problem & Diagnosis
+
+The initial `applyRowPostOpFloat32SIMD` in `dot/matmul/epilogue_simd.go` only fused `ActivationNone`, `ActivationRelu`, and `Clamp` in a single register pass, falling back to a two-pass `RowAdd` + `actFn` sequence for all other element-wise activations (such as `HardSwish`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Softplus`, and non-asm `Sigmoid`/`Tanh`), while `FusedDense` only fused `Bias + Activation` for the 3 activations with 2D-tile assembly (`Silu`, `Gelu`, `GeluApproximate`). In addition, `ActivationSoftplus` had no SIMD implementation at all (falling back to scalar `math.Log1p(math.Exp(...))`), and `SeluFloat32SIMD` called un-hoisted `simdmath.ExpFloat32` inside its loop.
+
+#### Changes
+
+1. **Unified `activations.RowPostOpFn[T]` registry** (`internal/gobackend/activations/activations.go`, `simd_rowpostop_base.go`, `gen_simd_rowpostop_float64.go`, `simd_full_base.go`, `simd.go`):
+   - Added `RowPostOpFn[T]` (`dst[i] = act(src[i] + bias + res[i])`, supporting in-place and out-of-place) with hoisted-constant single-pass portable SIMD implementations for **all 11 element-wise activations** (`Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, and `Softplus` including custom `Beta`) in `Float32` and `Float64`.
+   - Delegated standalone portable SIMD forward activations (`simd_full_base.go`) to `RowPostOp*SIMD(out, in, nil, false, 0)`, eliminating ~475 lines of duplicate polynomial/loop code while hoisting constants for `Selu` and `Softplus`.
+   - In arch packages (`activations/{avx512,avx2,neon}`), registered `MakeTwoPassRowPostOp(asmKernel)` at `PriorityAVX512`/`PriorityAVX2`/`PriorityNEON` **only** where handwritten assembly beats portable SIMD (`Silu`, `Sigmoid`, `Tanh`, `Gelu`, `GeluApproximate` on AVX-512; `Silu`, `Gelu`, `GeluApproximate` on AVX2/NEON); all other activations run single-pass portable SIMD automatically.
+2. **Portable SIMD `Softplus` & `SoftplusBeta`** (`support/simdmath/simdmath.go`, `activations/simd_{full,half,rowpostop}_base.go`):
+   - Implemented `SoftplusFloat32/64` and `SoftplusBetaFloat32/64` using `max(x, 0) + (1/beta) * log1p(exp(-|beta*x|))` with a branchless `< 1 ULP` polynomial `log1p(u) = 2t(1 + t^2/3 + ...)` for `t = u/(2+u) ∈ [0, 1/3]`, plus forward & VJP SIMD registrations across `Float32`, `Float64`, `BFloat16`, and `Float16`.
+3. **Activation-agnostic `matmul.Epilogue[T]` shared by `ConvGeneral` and `FusedDense`** (`dot/matmul/epilogue.go`, `epilogue_simd.go`, `fusedops/dense/{dense,multidense}.go`, `fusedops/quantizeddense_float_matmul.go`, `ops/convgeneral*.go`):
+   - Replaced `Epilogue.ActivationType` with `Epilogue.RowPostOp`, trimming `epilogue_simd.go` to only `Add` and `Clamp`, and wired `RowPostOp` into `FusedDense`, `FusedMultiDense`, `FusedQuantizedDense` (passing column bias as `res` when no `BiasTileActivation` applies), and `ConvGeneral`.
+   - Documented the new-`ActivationType` implementation checklist in `ops_fused.go`, `activations/activations.go`, and `.agents/AGENTS.md`.
+
+#### Micro-Benchmarks (`Ryzen 9 9950X3D`, `n = 512` `Float32`, `GOEXPERIMENT=simd`)
+
+- **Fused `RowPostOp` (`dst = act(src + bias + res)`) vs Two-Pass (`RowAdd` + `PortableSIMD`)**:
+
+| Activation | Two-Pass | Single-Pass `FusedRowPostOp` | Speedup |
+| :--- | ---: | ---: | ---: |
+| `Relu` | `76.0 ns` | **`41.8 ns`** | **1.82×** |
+| `LeakyRelu` | `76.6 ns` | **`45.1 ns`** | **1.70×** |
+| `HardSigmoid` | `70.6 ns` | **`41.0 ns`** | **1.72×** |
+| `HardSwish` | `76.9 ns` | **`47.7 ns`** | **1.61×** |
+| `Selu` | `148.7 ns` | **`133.3 ns`** | **1.12×** |
+| `Tanh` | `176.3 ns` | **`150.3 ns`** | **1.17×** |
+| `Gelu` | `189.3 ns` | **`160.6 ns`** | **1.18×** |
+| `Sigmoid` | `208.9 ns` | **`180.5 ns`** | **1.16×** |
+| `Silu` | `207.1 ns` | **`179.5 ns`** | **1.15×** |
+| `GeluApprox` | `220.6 ns` | **`205.7 ns`** | **1.07×** |
+| `Softplus` | `235.0 ns` | **`211.4 ns`** | **1.11×** (**32×** vs scalar) |
+
+*(When `avx512`/`avx2`/`neon` are linked, assembly-backed transcendentals automatically override via priority, e.g. AVX-512 `Silu`/`Sigmoid`/`Tanh` at `~76 ns`.)*
+
+- **Standalone `PortableSIMD` speedups**: `Softplus` (`512` elems) `6,866 → 184.4 ns` (**37.2×**; `65,536` elems `1.57 ms → 39.8 µs`, **39.6×**), `Selu` `217.2 → 110.1 ns` (**1.97×**), `HardSwish` `38.49 → 32.90 ns` (**1.17×**).

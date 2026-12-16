@@ -3,19 +3,17 @@
 package matmul
 
 import (
-	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 )
 
 // SIMD hook set by epilogue_simd.go when built with Go SIMD.
-var applyRowPostOpFloat32SIMDFn func(
+var applyRowAddOrClampFloat32SIMDFn func(
 	dst, src, res []float32,
 	hasBias bool, bias float32,
-	actType compute.ActivationType,
 	hasClamp bool, clampMin, clampMax float32,
-) bool
+)
 
 // Epilogue specifies post-processing operations (optional per-column bias, per-row bias,
 // elementwise residual addition, and optional activation/clamp) executed while output data
@@ -41,9 +39,12 @@ type Epilogue[T any] struct {
 	// Matmul remains completely agnostic to the specific activation implementation.
 	Activation func(data []T)
 
-	// ActivationType optionally identifies a simple activation (e.g. ActivationRelu) so
-	// ApplyEpilogueTile can fuse RowBias/Residual + Activation in a single SIMD register pass.
-	ActivationType compute.ActivationType
+	// RowPostOp is an optional fused row post-op applying copy/in-place scalar bias,
+	// elementwise vector addition (ConvGeneral residual or FusedDense column bias), and activation:
+	//   dst[i] = act(src[i] + (bias if hasBias) + (res[i] if len(res) >= len(dst)))
+	// Populated via activations.GetRowPostOpForConfig[T] so all element-wise activation logic
+	// lives in internal/gobackend/activations.
+	RowPostOp func(dst, src, res []T, hasBias bool, bias T)
 
 	// HasClamp fuses Clamp(ClampMin, x, ClampMax) after Bias/RowBias/Residual (e.g. ReLU6).
 	HasClamp bool
@@ -70,7 +71,7 @@ type Epilogue[T any] struct {
 // HasWork returns true if the epilogue contains any bias, residual, activation, clamp, or post-store hook.
 func (e Epilogue[T]) HasWork() bool {
 	return len(e.Bias) > 0 || len(e.RowBias) > 0 || len(e.Residual) > 0 ||
-		e.Activation != nil || e.HasClamp || e.BiasTileActivation != nil || e.TilePostStore != nil
+		e.Activation != nil || e.RowPostOp != nil || e.HasClamp || e.BiasTileActivation != nil || e.TilePostStore != nil
 }
 
 // ApplyEpilogue applies the epilogue across output.
@@ -95,7 +96,7 @@ func ApplyEpilogue[T any](
 	postStore := epilogue.TilePostStore
 
 	minChunkElements := 16384
-	if (act != nil || biasTileAct != nil) && epilogue.ActivationMinParallelChunk > 0 {
+	if (act != nil || biasTileAct != nil || epilogue.RowPostOp != nil) && epilogue.ActivationMinParallelChunk > 0 {
 		minChunkElements = epilogue.ActivationMinParallelChunk
 	}
 	minElementsThreshold := minChunkElements * 2
@@ -186,12 +187,37 @@ func ApplyEpilogueTile[T any](
 		resStride = rhsCrossSize
 	}
 	act := epilogue.Activation
+	rowPostOp := epilogue.RowPostOp
 	biasTileAct := epilogue.BiasTileActivation
 	postStore := epilogue.TilePostStore
 
-	// Fast path when RowBias / Residual / Clamp are used on Float32 without column Bias
+	// Fast path when RowBias / Residual / Clamp are used without column Bias
 	// (the NCHW ConvGeneral + Bias + Residual + Activation/Clamp epilogue).
 	if !hasBias && (hasRowBias || hasResidual || epilogue.HasClamp) {
+		if !epilogue.HasClamp && rowPostOp != nil {
+			for r := rowStart; r < rowEnd; r++ {
+				rowOff := r*rhsCrossSize + colStart
+				row := outputMatrix[rowOff : rowOff+width]
+				var bVal T
+				if hasRowBias {
+					if len(rowBias) == 1 {
+						bVal = rowBias[0]
+					} else {
+						bVal = rowBias[r]
+					}
+				}
+				var resRow []T
+				if hasResidual {
+					resOff := r*resStride + colStart
+					resRow = residual[resOff : resOff+width]
+				}
+				rowPostOp(row, row, resRow, hasRowBias, bVal)
+			}
+			if postStore != nil {
+				postStore(outputMatrix, rhsCrossSize, rowStart, rowEnd, colStart, colEnd)
+			}
+			return
+		}
 		if outF32, ok := any(outputMatrix).([]float32); ok {
 			var rbF32, resF32 []float32
 			if hasRowBias {
@@ -199,10 +225,6 @@ func ApplyEpilogueTile[T any](
 			}
 			if hasResidual {
 				resF32 = any(residual).([]float32)
-			}
-			var actF32 func([]float32)
-			if act != nil {
-				actF32 = any(act).(func([]float32))
 			}
 			clampLo := any(epilogue.ClampMin).(float32)
 			clampHi := any(epilogue.ClampMax).(float32)
@@ -222,7 +244,7 @@ func ApplyEpilogueTile[T any](
 					resOff := r*resStride + colStart
 					resRow = resF32[resOff : resOff+width]
 				}
-				ApplyRowPostOpFloat32(row, row, resRow, hasRowBias, bVal, epilogue.ActivationType, actF32, epilogue.HasClamp, clampLo, clampHi)
+				ApplyRowPostOpFloat32(row, row, resRow, hasRowBias, bVal, nil, epilogue.HasClamp, clampLo, clampHi)
 			}
 			if postStore != nil {
 				postStore(outputMatrix, rhsCrossSize, rowStart, rowEnd, colStart, colEnd)
@@ -241,6 +263,18 @@ func ApplyEpilogueTile[T any](
 					act(outputMatrix[rowOff : rowOff+width])
 				}
 			}
+		} else if rowPostOp != nil {
+			var zero T
+			if colStart == 0 && width == rhsCrossSize {
+				s := outputMatrix[rowStart*rhsCrossSize : rowEnd*rhsCrossSize]
+				rowPostOp(s, s, nil, false, zero)
+			} else {
+				for r := rowStart; r < rowEnd; r++ {
+					rowOff := r*rhsCrossSize + colStart
+					row := outputMatrix[rowOff : rowOff+width]
+					rowPostOp(row, row, nil, false, zero)
+				}
+			}
 		}
 		if postStore != nil {
 			postStore(outputMatrix, rhsCrossSize, rowStart, rowEnd, colStart, colEnd)
@@ -248,14 +282,32 @@ func ApplyEpilogueTile[T any](
 		return
 	}
 
-	if hasBias && !hasRowBias && !hasResidual && !epilogue.HasClamp && biasTileAct != nil {
-		biasSlice := bias[colStart:colEnd]
-		outOff := rowStart*rhsCrossSize + colStart
-		biasTileAct(outputMatrix[outOff:outOff+(numRows-1)*rhsCrossSize+width], rhsCrossSize, numRows, width, biasSlice)
-		if postStore != nil {
-			postStore(outputMatrix, rhsCrossSize, rowStart, rowEnd, colStart, colEnd)
+	// Column-bias + activation fast path (used by FusedDense / FusedQuantizedDense):
+	// prefer a specialized 2D tile kernel (BiasTileActivation) when available, otherwise fuse
+	// column-bias addition + activation per row via RowPostOp (passing biasSlice as res).
+	if hasBias && !hasRowBias && !hasResidual && !epilogue.HasClamp {
+		if biasTileAct != nil {
+			biasSlice := bias[colStart:colEnd]
+			outOff := rowStart*rhsCrossSize + colStart
+			biasTileAct(outputMatrix[outOff:outOff+(numRows-1)*rhsCrossSize+width], rhsCrossSize, numRows, width, biasSlice)
+			if postStore != nil {
+				postStore(outputMatrix, rhsCrossSize, rowStart, rowEnd, colStart, colEnd)
+			}
+			return
 		}
-		return
+		if rowPostOp != nil {
+			biasSlice := bias[colStart:colEnd]
+			var zero T
+			for r := rowStart; r < rowEnd; r++ {
+				rowOff := r*rhsCrossSize + colStart
+				row := outputMatrix[rowOff : rowOff+width]
+				rowPostOp(row, row, biasSlice, false, zero)
+			}
+			if postStore != nil {
+				postStore(outputMatrix, rhsCrossSize, rowStart, rowEnd, colStart, colEnd)
+			}
+			return
+		}
 	}
 
 	var biasSlice []T
@@ -293,34 +345,28 @@ func ApplyEpilogueTile[T any](
 }
 
 // ApplyRowPostOpFloat32 copies src to dst (which may alias src for in-place execution) while
-// applying optional scalar row bias, optional elementwise residual, and optional activation or
-// scalar Clamp bounds in a single SIMD pass when possible.
+// applying optional scalar row bias, optional elementwise residual, and either a fused
+// rowPostOp activation kernel (from activations.GetRowPostOpForConfig) or scalar Clamp bounds.
 func ApplyRowPostOpFloat32(
 	dst, src, res []float32,
 	hasBias bool, bias float32,
-	actType compute.ActivationType,
-	actFn func([]float32),
+	rowPostOp func(dst, src, res []float32, hasBias bool, bias float32),
 	hasClamp bool, clampMin, clampMax float32,
 ) {
 	n := len(dst)
 	if n == 0 {
 		return
 	}
-	if fn := applyRowPostOpFloat32SIMDFn; fn != nil {
-		if fn(dst, src, res, hasBias, bias, actType, hasClamp, clampMin, clampMax) {
-			return
-		}
-		// General activation (e.g. HardSwish, Swish, Gelu): apply copy+bias+residual in one SIMD pass,
-		// then invoke the shared registered activation kernel in-place.
-		fn(dst, src, res, hasBias, bias, compute.ActivationNone, false, 0, 0)
-		if actFn != nil {
-			actFn(dst)
-		}
+	if !hasClamp && rowPostOp != nil {
+		rowPostOp(dst, src, res, hasBias, bias)
+		return
+	}
+	if fn := applyRowAddOrClampFloat32SIMDFn; fn != nil {
+		fn(dst, src, res, hasBias, bias, hasClamp, clampMin, clampMax)
 		return
 	}
 
 	hasRes := len(res) >= n
-	doRelu := !hasClamp && actType == compute.ActivationRelu
 	for i := range n {
 		v := src[i]
 		if hasBias {
@@ -336,15 +382,8 @@ func ApplyRowPostOpFloat32(
 			if v > clampMax {
 				v = clampMax
 			}
-		} else if doRelu {
-			if v < 0 {
-				v = 0
-			}
 		}
 		dst[i] = v
-	}
-	if !hasClamp && !doRelu && actFn != nil {
-		actFn(dst)
 	}
 }
 

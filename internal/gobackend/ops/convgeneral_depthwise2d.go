@@ -378,7 +378,7 @@ func execConv2DDepthwiseNCHW(
 							resPlane = postOp.residual[outOff : outOff+outPlaneStride]
 						}
 						matmul.ApplyRowPostOpFloat32(outPlane, outPlane, resPlane, hasBias, bVal,
-							postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+							postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 					}
 				}
 			}
@@ -427,7 +427,7 @@ func execConv2DDepthwiseNCHW(
 					resRow = postOp.residual[outRowBase : outRowBase+outW]
 				}
 				matmul.ApplyRowPostOpFloat32(outRow, outRow, resRow, hasBias, bVal,
-					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+					postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 			}
 		}
 	}

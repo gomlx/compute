@@ -349,3 +349,153 @@ func TestVJPFromOutput(t *testing.T) {
 	})
 }
 
+func TestRowPostOpAllElementwiseActivations(t *testing.T) {
+	configs := []struct {
+		name string
+		cfg  compute.ActivationConfig
+	}{
+		{"Relu", compute.ActivationConfig{Type: compute.ActivationRelu}},
+		{"Sigmoid", compute.ActivationConfig{Type: compute.ActivationSigmoid}},
+		{"HardSigmoid", compute.ActivationConfig{Type: compute.ActivationHardSigmoid}},
+		{"LeakyRelu", compute.ActivationConfig{Type: compute.ActivationLeakyRelu}},
+		{"Selu", compute.ActivationConfig{Type: compute.ActivationSelu}},
+		{"Silu", compute.ActivationConfig{Type: compute.ActivationSilu}},
+		{"HardSwish", compute.ActivationConfig{Type: compute.ActivationHardSwish}},
+		{"Tanh", compute.ActivationConfig{Type: compute.ActivationTanh}},
+		{"Gelu", compute.ActivationConfig{Type: compute.ActivationGelu}},
+		{"GeluApprox", compute.ActivationConfig{Type: compute.ActivationGeluApproximate}},
+		{"Softplus", compute.ActivationConfig{Type: compute.ActivationSoftplus}},
+		{"SoftplusBeta2_5", compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: 2.5}},
+	}
+	sizes := []int{0, 1, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 129}
+
+	t.Run("Float32", func(t *testing.T) {
+		for _, tc := range configs {
+			t.Run(tc.name, func(t *testing.T) {
+				rowFn := activations.GetRowPostOpForConfig[float32](tc.cfg)
+				if rowFn == nil {
+					t.Fatalf("GetRowPostOpForConfig(%v) returned nil", tc.cfg)
+				}
+				refKernel, _ := activations.GetKernelForConfig[float32](tc.cfg)
+				if refKernel == nil {
+					t.Fatalf("GetKernelForConfig(%v) returned nil", tc.cfg)
+				}
+				for _, sz := range sizes {
+					src := make([]float32, sz)
+					res := make([]float32, sz)
+					for i := range sz {
+						src[i] = float32((i%23)-11) * 0.35
+						res[i] = float32((i%13)-6) * 0.25
+					}
+					const bias = float32(-0.4)
+					for _, hasBias := range []bool{false, true} {
+						for _, hasRes := range []bool{false, true} {
+							var resIn []float32
+							if hasRes {
+								resIn = res
+							}
+							// Reference: add bias/res then apply standalone kernel.
+							tmp := make([]float32, sz)
+							for i := range sz {
+								v := src[i]
+								if hasBias {
+									v += bias
+								}
+								if hasRes {
+									v += res[i]
+								}
+								tmp[i] = v
+							}
+							want := make([]float32, sz)
+							refKernel(tmp, want)
+
+							// Out-of-place
+							gotOut := make([]float32, sz)
+							rowFn(gotOut, src, resIn, hasBias, bias)
+							for i := range sz {
+								if math.Abs(float64(gotOut[i]-want[i])) > 1e-4*(1+math.Abs(float64(want[i]))) {
+									t.Fatalf("out-of-place sz=%d hasBias=%v hasRes=%v [%d]: got %v, want %v",
+										sz, hasBias, hasRes, i, gotOut[i], want[i])
+								}
+							}
+
+							// In-place (dst == src)
+							gotInPlace := append([]float32(nil), src...)
+							rowFn(gotInPlace, gotInPlace, resIn, hasBias, bias)
+							for i := range sz {
+								if math.Abs(float64(gotInPlace[i]-want[i])) > 1e-4*(1+math.Abs(float64(want[i]))) {
+									t.Fatalf("in-place sz=%d hasBias=%v hasRes=%v [%d]: got %v, want %v",
+										sz, hasBias, hasRes, i, gotInPlace[i], want[i])
+								}
+							}
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("Float64", func(t *testing.T) {
+		for _, tc := range configs {
+			t.Run(tc.name, func(t *testing.T) {
+				rowFn := activations.GetRowPostOpForConfig[float64](tc.cfg)
+				if rowFn == nil {
+					t.Fatalf("GetRowPostOpForConfig(%v) returned nil", tc.cfg)
+				}
+				refKernel, _ := activations.GetKernelForConfig[float64](tc.cfg)
+				if refKernel == nil {
+					t.Fatalf("GetKernelForConfig(%v) returned nil", tc.cfg)
+				}
+				for _, sz := range sizes {
+					src := make([]float64, sz)
+					res := make([]float64, sz)
+					for i := range sz {
+						src[i] = float64((i%23)-11) * 0.35
+						res[i] = float64((i%13)-6) * 0.25
+					}
+					const bias = -0.4
+					for _, hasBias := range []bool{false, true} {
+						for _, hasRes := range []bool{false, true} {
+							var resIn []float64
+							if hasRes {
+								resIn = res
+							}
+							tmp := make([]float64, sz)
+							for i := range sz {
+								v := src[i]
+								if hasBias {
+									v += bias
+								}
+								if hasRes {
+									v += res[i]
+								}
+								tmp[i] = v
+							}
+							want := make([]float64, sz)
+							refKernel(tmp, want)
+
+							gotOut := make([]float64, sz)
+							rowFn(gotOut, src, resIn, hasBias, bias)
+							for i := range sz {
+								if math.Abs(gotOut[i]-want[i]) > 1e-5*(1+math.Abs(want[i])) {
+									t.Fatalf("out-of-place sz=%d hasBias=%v hasRes=%v [%d]: got %v, want %v",
+										sz, hasBias, hasRes, i, gotOut[i], want[i])
+								}
+							}
+
+							gotInPlace := append([]float64(nil), src...)
+							rowFn(gotInPlace, gotInPlace, resIn, hasBias, bias)
+							for i := range sz {
+								if math.Abs(gotInPlace[i]-want[i]) > 1e-5*(1+math.Abs(want[i])) {
+									t.Fatalf("in-place sz=%d hasBias=%v hasRes=%v [%d]: got %v, want %v",
+										sz, hasBias, hasRes, i, gotInPlace[i], want[i])
+								}
+							}
+						}
+					}
+				}
+			})
+		}
+	})
+}
+

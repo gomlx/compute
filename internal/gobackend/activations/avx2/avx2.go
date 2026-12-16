@@ -216,6 +216,11 @@ func registerAVX2() {
 	activations.RegisterBiasTile[float32]("avx2:silu", compute.ActivationSilu, SiluBiasTileAVX2, PriorityAVX2)
 	activations.RegisterBiasTile[float32]("avx2:gelu", compute.ActivationGelu, GeluExactBiasTileAVX2, PriorityAVX2)
 	activations.RegisterBiasTile[float32]("avx2:geluapprox", compute.ActivationGeluApproximate, GeluApproxBiasTileAVX2, PriorityAVX2)
+	// For activations backed by handwritten AVX2 assembly, two-pass SIMD bias/residual + asm
+	// beats single-pass portable SIMD even on L1-resident rows.
+	activations.RegisterRowPostOp[float32]("avx2:row_silu", compute.ActivationSilu, activations.MakeTwoPassRowPostOp(SiluKernelAVX2), PriorityAVX2)
+	activations.RegisterRowPostOp[float32]("avx2:row_gelu", compute.ActivationGelu, activations.MakeTwoPassRowPostOp(GeluExactAVX2), PriorityAVX2)
+	activations.RegisterRowPostOp[float32]("avx2:row_geluapprox", compute.ActivationGeluApproximate, activations.MakeTwoPassRowPostOp(GeluAVX2), PriorityAVX2)
 	activations.RegisterKernel[float32]("avx2:tanh", compute.ActivationTanh, TanhKernelAVX2, PriorityAVX2, &AVX2TranscendentalMetadata)
 	activations.RegisterVJPKernel[float32]("avx2:vjp_silu", compute.ActivationSilu, SiluVJPAVX2, PriorityAVX2, &AVX2TranscendentalMetadata)
 	activations.RegisterSwiGLU[float32]("avx2:swiglu", SwiGLUFloat32AVX2, PriorityAVX2, &AVX2SimpleMetadata)

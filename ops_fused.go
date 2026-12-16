@@ -10,6 +10,21 @@ import (
 )
 
 // ActivationType specifies the activation function for fused operations.
+//
+// When adding a new element-wise ActivationType:
+//   1. Add the enum constant below, update ActivationType.VJPRequiresInput(), and run `go generate .`.
+//   2. Scalar fallback: implement & register forward and VJP kernels for Float32, Float64, BFloat16,
+//      Float16 in internal/gobackend/activations/nosimd.go.
+//   3. Portable SIMD: implement forward & VJP kernels in internal/gobackend/activations/simd_full_base.go
+//      and simd_half_base.go (adding vector math helpers to support/simdmath/simdmath.go if needed),
+//      implement the single-pass fused bias+residual+activation RowPostOp kernel in
+//      internal/gobackend/activations/simd_rowpostop_base.go, register all of them in
+//      internal/gobackend/activations/simd.go, and run `go generate ./internal/gobackend/activations/...`.
+//   4. Optional arch assembly: if handwritten assembly in internal/gobackend/activations/{avx512,avx2,neon}
+//      beats portable SIMD, register KernelFn, BiasTileFn, and/or activations.MakeTwoPassRowPostOp(kernel)
+//      at PriorityAVX512/PriorityAVX2/PriorityNEON.
+//   5. Tests: add unit tests in internal/gobackend/activations/activations_test.go and compliance tests
+//      in support/backendtest/fusedops.go.
 type ActivationType int
 
 //go:generate go tool enumer -type ActivationType -trimprefix=Activation -output=gen_activationtype_enumer.go ops_fused.go

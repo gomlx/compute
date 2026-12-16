@@ -488,9 +488,9 @@ func winogradTransformOutputPlane(
 					r1 = resPlane[row1Off : row1Off+outW]
 				}
 				matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
-					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+					postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 				matmul.ApplyRowPostOpFloat32(outRow1, outRow1, r1, hasBias, bVal,
-					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+					postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 			}
 		} else {
 			// Last row when outH is odd.
@@ -511,7 +511,7 @@ func winogradTransformOutputPlane(
 					r0 = resPlane[row0Off : row0Off+outW]
 				}
 				matmul.ApplyRowPostOpFloat32(outRow0, outRow0, r0, hasBias, bVal,
-					postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+					postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 			}
 		}
 	}

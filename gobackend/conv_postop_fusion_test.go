@@ -30,7 +30,7 @@ func TestConvPostOpFusion(t *testing.T) {
 		groups    int
 		withBias  bool
 		withRes   bool
-		actType   compute.ActivationType
+		actCfg    compute.ActivationConfig
 		withClamp bool
 		clampLo   float32
 		clampHi   float32
@@ -43,7 +43,7 @@ func TestConvPostOpFusion(t *testing.T) {
 			kerDims:  []int{24, 16, 1, 1},
 			strides:  []int{1, 1},
 			withBias: true,
-			actType:  compute.ActivationRelu,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationRelu},
 		},
 		{
 			name:     "Pointwise1x1_Large_Bias_Residual_Relu",
@@ -52,7 +52,7 @@ func TestConvPostOpFusion(t *testing.T) {
 			strides:  []int{1, 1},
 			withBias: true,
 			withRes:  true,
-			actType:  compute.ActivationRelu,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationRelu},
 		},
 		{
 			name:     "Pointwise1x1_Spatial1x1_Bias_HardSwish",
@@ -60,7 +60,7 @@ func TestConvPostOpFusion(t *testing.T) {
 			kerDims:  []int{16, 24, 1, 1},
 			strides:  []int{1, 1},
 			withBias: true,
-			actType:  compute.ActivationHardSwish,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationHardSwish},
 		},
 		{
 			name:      "Winograd3x3_Bias_Residual_ClampReLU6",
@@ -81,7 +81,7 @@ func TestConvPostOpFusion(t *testing.T) {
 			strides:  []int{1, 1},
 			paddings: [][2]int{{1, 1}, {1, 1}},
 			withBias: true,
-			actType:  compute.ActivationRelu,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationRelu},
 		},
 		{
 			name:     "Im2col_Strided3x3_s2_Bias_Relu",
@@ -90,7 +90,7 @@ func TestConvPostOpFusion(t *testing.T) {
 			strides:  []int{2, 2},
 			paddings: [][2]int{{1, 1}, {1, 1}},
 			withBias: true,
-			actType:  compute.ActivationRelu,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationRelu},
 		},
 		{
 			name:      "Depthwise2D_s1_Padded_Bias_ClampReLU6",
@@ -113,7 +113,7 @@ func TestConvPostOpFusion(t *testing.T) {
 			groups:   16,
 			withBias: true,
 			withRes:  true,
-			actType:  compute.ActivationSilu,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationSilu},
 		},
 		{
 			name:     "Depthwise2D_s2_Bias_HardSwish",
@@ -123,7 +123,7 @@ func TestConvPostOpFusion(t *testing.T) {
 			paddings: [][2]int{{1, 1}, {1, 1}},
 			groups:   16,
 			withBias: true,
-			actType:  compute.ActivationHardSwish,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationHardSwish},
 		},
 		{
 			name:     "ConvTranspose_inDil2_Bias_Relu",
@@ -132,8 +132,32 @@ func TestConvPostOpFusion(t *testing.T) {
 			paddings: [][2]int{{1, 1}, {1, 1}},
 			inDils:   []int{2, 2},
 			withBias: true,
-			actType:  compute.ActivationRelu,
+			actCfg:   compute.ActivationConfig{Type: compute.ActivationRelu},
 		},
+	}
+	for _, actTC := range []struct {
+		name string
+		cfg  compute.ActivationConfig
+	}{
+		{"LeakyRelu", compute.ActivationConfig{Type: compute.ActivationLeakyRelu}},
+		{"HardSigmoid", compute.ActivationConfig{Type: compute.ActivationHardSigmoid}},
+		{"Sigmoid", compute.ActivationConfig{Type: compute.ActivationSigmoid}},
+		{"Selu", compute.ActivationConfig{Type: compute.ActivationSelu}},
+		{"Tanh", compute.ActivationConfig{Type: compute.ActivationTanh}},
+		{"Gelu", compute.ActivationConfig{Type: compute.ActivationGelu}},
+		{"GeluApprox", compute.ActivationConfig{Type: compute.ActivationGeluApproximate}},
+		{"Softplus", compute.ActivationConfig{Type: compute.ActivationSoftplus}},
+		{"SoftplusBeta2_5", compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: 2.5}},
+	} {
+		cases = append(cases, testCase{
+			name:     "Pointwise1x1_Bias_Res_" + actTC.name,
+			inDims:   []int{2, 16, 7, 11},
+			kerDims:  []int{16, 16, 1, 1},
+			strides:  []int{1, 1},
+			withBias: true,
+			withRes:  true,
+			actCfg:   actTC.cfg,
+		})
 	}
 
 	rng := rand.New(rand.NewPCG(2026, 1216))
@@ -199,8 +223,8 @@ func TestConvPostOpFusion(t *testing.T) {
 						t.Fatalf("Add res: %+v", err)
 					}
 				}
-				if tc.actType != compute.ActivationNone {
-					cur, err = f.FusedActivation(cur, compute.ActivationConfig{Type: tc.actType})
+				if tc.actCfg.Type != compute.ActivationNone {
+					cur, err = f.FusedActivation(cur, tc.actCfg)
 					if err != nil {
 						t.Fatalf("FusedActivation: %+v", err)
 					}

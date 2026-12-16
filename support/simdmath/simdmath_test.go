@@ -119,6 +119,50 @@ func TestFloat32Math(t *testing.T) {
 	if !math.IsNaN(float64(outTanhNaN32[0])) {
 		t.Errorf("TanhFloat32(NaN) = %v, expected NaN", outTanhNaN32[0])
 	}
+
+	// Softplus (default beta=1 and custom beta=2.5) + edge cases.
+	softplusCases32 := []float32{-inf32, -100, -10, -2, -0.5, 0, 0.5, 2, 10, 100, inf32, nan32}
+	for _, x := range softplusCases32 {
+		out := make([]float32, vLen)
+		simdmath.SoftplusFloat32(simd.BroadcastFloat32s(x)).Store(out)
+		got := out[0]
+		var want float64
+		switch {
+		case math.IsNaN(float64(x)):
+			if !math.IsNaN(float64(got)) {
+				t.Errorf("SoftplusFloat32(NaN) = %v, expected NaN", got)
+			}
+			continue
+		case x > 0:
+			want = float64(x) + math.Log1p(math.Exp(-float64(x)))
+		default:
+			want = math.Log1p(math.Exp(float64(x)))
+		}
+		if math.IsInf(want, 1) {
+			if !math.IsInf(float64(got), 1) {
+				t.Errorf("SoftplusFloat32(+Inf) = %v, expected +Inf", got)
+			}
+			continue
+		}
+		if math.Abs(float64(got)-want) > 1e-5*(1+math.Abs(want)) {
+			t.Errorf("SoftplusFloat32(%v) = %v, expected %v", x, got, want)
+		}
+
+		// Beta = 2.5
+		const beta = float32(2.5)
+		simdmath.SoftplusBetaFloat32(simd.BroadcastFloat32s(x), simd.BroadcastFloat32s(beta), simd.BroadcastFloat32s(1/beta)).Store(out)
+		gotB := out[0]
+		z := float64(beta) * float64(x)
+		var wantB float64
+		if z > 0 {
+			wantB = (z + math.Log1p(math.Exp(-z))) / float64(beta)
+		} else {
+			wantB = math.Log1p(math.Exp(z)) / float64(beta)
+		}
+		if math.Abs(float64(gotB)-wantB) > 1e-5*(1+math.Abs(wantB)) {
+			t.Errorf("SoftplusBetaFloat32(%v, 2.5) = %v, expected %v", x, gotB, wantB)
+		}
+	}
 }
 
 func TestFloat64Math(t *testing.T) {
@@ -204,6 +248,49 @@ func TestFloat64Math(t *testing.T) {
 	simdmath.TanhFloat64(simd.BroadcastFloat64s(math.NaN())).Store(outTanhNaN64)
 	if !math.IsNaN(outTanhNaN64[0]) {
 		t.Errorf("TanhFloat64(NaN) = %v, expected NaN", outTanhNaN64[0])
+	}
+
+	// Softplus (default beta=1 and custom beta=2.5) + edge cases.
+	softplusCases64 := []float64{math.Inf(-1), -100, -10, -2, -0.5, 0, 0.5, 2, 10, 100, math.Inf(1), math.NaN()}
+	for _, x := range softplusCases64 {
+		out := make([]float64, vLen)
+		simdmath.SoftplusFloat64(simd.BroadcastFloat64s(x)).Store(out)
+		got := out[0]
+		var want float64
+		switch {
+		case math.IsNaN(x):
+			if !math.IsNaN(got) {
+				t.Errorf("SoftplusFloat64(NaN) = %v, expected NaN", got)
+			}
+			continue
+		case x > 0:
+			want = x + math.Log1p(math.Exp(-x))
+		default:
+			want = math.Log1p(math.Exp(x))
+		}
+		if math.IsInf(want, 1) {
+			if !math.IsInf(got, 1) {
+				t.Errorf("SoftplusFloat64(+Inf) = %v, expected +Inf", got)
+			}
+			continue
+		}
+		if math.Abs(got-want) > 1e-10*(1+math.Abs(want)) {
+			t.Errorf("SoftplusFloat64(%v) = %v, expected %v", x, got, want)
+		}
+
+		const beta = 2.5
+		simdmath.SoftplusBetaFloat64(simd.BroadcastFloat64s(x), simd.BroadcastFloat64s(beta), simd.BroadcastFloat64s(1/beta)).Store(out)
+		gotB := out[0]
+		z := beta * x
+		var wantB float64
+		if z > 0 {
+			wantB = (z + math.Log1p(math.Exp(-z))) / beta
+		} else {
+			wantB = math.Log1p(math.Exp(z)) / beta
+		}
+		if math.Abs(gotB-wantB) > 1e-10*(1+math.Abs(wantB)) {
+			t.Errorf("SoftplusBetaFloat64(%v, 2.5) = %v, expected %v", x, gotB, wantB)
+		}
 	}
 }
 

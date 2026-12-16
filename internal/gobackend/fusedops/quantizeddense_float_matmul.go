@@ -40,11 +40,12 @@ func quantizedFloatChunkSize(totalCols, rowLen, maxScratchFloats int) int {
 func buildQuantizedFloatMatmulEpilogue(actCfg compute.ActivationConfig, bias []float32) (epilogue matmul.Epilogue[float32], appliedAct bool) {
 	epilogue.Bias = bias
 	if actCfg.Type != compute.ActivationNone && actCfg.Type != compute.ActivationSwiGLU {
-		actFn, actMeta := activations.GetWithMetadata[float32](actCfg.Type)
+		actFn, actMeta := activations.GetForConfig[float32](actCfg)
 		if actFn != nil {
 			epilogue.Activation = actFn
 			epilogue.ActivationMinParallelChunk = actMeta.EffectiveMinParallelChunk()
-			epilogue.BiasTileActivation = activations.GetBiasTile[float32](actCfg.Type)
+			epilogue.BiasTileActivation = activations.GetBiasTileForConfig[float32](actCfg)
+			epilogue.RowPostOp = activations.GetRowPostOpForConfig[float32](actCfg)
 			appliedAct = true
 		}
 	}

@@ -5,8 +5,6 @@ package matmul
 import (
 	"math"
 	"testing"
-
-	"github.com/gomlx/compute"
 )
 
 func TestAddBiasFloat32(t *testing.T) {
@@ -58,7 +56,7 @@ func TestApplyEpilogueRowBiasResidualActClamp(t *testing.T) {
 		return out, res, rb
 	}
 
-	t.Run("RowBias_Residual_Relu", func(t *testing.T) {
+	t.Run("RowBias_Residual_RowPostOp", func(t *testing.T) {
 		out, res, rb := makeBase()
 		want := make([]float32, len(out))
 		for r := range rows {
@@ -70,10 +68,67 @@ func TestApplyEpilogueRowBiasResidualActClamp(t *testing.T) {
 				want[r*cols+c] = v
 			}
 		}
+		reluRowPostOp := func(dst, src, resRow []float32, hasBias bool, bias float32) {
+			for i := range dst {
+				v := src[i]
+				if hasBias {
+					v += bias
+				}
+				if len(resRow) >= len(dst) {
+					v += resRow[i]
+				}
+				if v < 0 {
+					v = 0
+				}
+				dst[i] = v
+			}
+		}
 		ApplyEpilogueTile(out, cols, 0, rows, 0, cols, Epilogue[float32]{
-			RowBias:        rb,
-			Residual:       res,
-			ActivationType: compute.ActivationRelu,
+			RowBias:   rb,
+			Residual:  res,
+			RowPostOp: reluRowPostOp,
+		})
+		for i := range out {
+			if math.Abs(float64(out[i]-want[i])) > 1e-5 {
+				t.Fatalf("idx %d: got %v, want %v", i, out[i], want[i])
+			}
+		}
+	})
+
+	t.Run("ColBias_RowPostOp", func(t *testing.T) {
+		out, _, _ := makeBase()
+		colBias := make([]float32, cols)
+		for c := range cols {
+			colBias[c] = float32(c-cols/2) * 0.25
+		}
+		want := make([]float32, len(out))
+		for r := range rows {
+			for c := range cols {
+				v := out[r*cols+c] + colBias[c]
+				if v < 0 {
+					v = 0
+				}
+				want[r*cols+c] = v
+			}
+		}
+		reluRowPostOp := func(dst, src, resRow []float32, hasBias bool, bias float32) {
+			for i := range dst {
+				v := src[i]
+				if hasBias {
+					v += bias
+				}
+				if len(resRow) >= len(dst) {
+					v += resRow[i]
+				}
+				if v < 0 {
+					v = 0
+				}
+				dst[i] = v
+			}
+		}
+		ApplyEpilogueTile(out, cols, 0, rows, 0, cols, Epilogue[float32]{
+			Bias:      colBias,
+			RowPostOp: reluRowPostOp,
 		})
 		for i := range out {
 			if math.Abs(float64(out[i]-want[i])) > 1e-5 {
@@ -110,15 +165,22 @@ func TestApplyEpilogueRowBiasResidualActClamp(t *testing.T) {
 		}
 	})
 
-	t.Run("OutOfPlace_CopyWithRowBias_Res_CustomAct", func(t *testing.T) {
+	t.Run("OutOfPlace_CopyWithRowBias_Res_CustomRowPostOp", func(t *testing.T) {
 		src, res, rb := makeBase()
 		dst := make([]float32, cols)
-		customAct := func(s []float32) {
-			for i, v := range s {
-				s[i] = v * 2
+		customRowPostOp := func(d, s, r []float32, hasBias bool, b float32) {
+			for i := range d {
+				v := s[i]
+				if hasBias {
+					v += b
+				}
+				if len(r) >= len(d) {
+					v += r[i]
+				}
+				d[i] = v * 2
 			}
 		}
-		ApplyRowPostOpFloat32(dst, src[:cols], res[:cols], true, rb[0], compute.ActivationSilu, customAct, false, 0, 0)
+		ApplyRowPostOpFloat32(dst, src[:cols], res[:cols], true, rb[0], customRowPostOp, false, 0, 0)
 		for c := range cols {
 			want := (src[c] + rb[0] + res[c]) * 2
 			if math.Abs(float64(dst[c]-want)) > 1e-5 {

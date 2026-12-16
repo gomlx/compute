@@ -159,6 +159,48 @@ func GeluApproxFloat32(x simd.Float32s) simd.Float32s {
 	return vHalf.Mul(x).Mul(vOne.Add(TanhFloat32(inner)))
 }
 
+// log1pUnitFloat32 computes log(1 + u) for u in [0, 1] using
+// log(1 + u) = 2*t*(1 + t^2/3 + t^4/5 + t^6/7 + t^8/9 + t^10/11) with t = u / (2 + u) in [0, 1/3].
+// Accuracy is better than 1e-7 across [0, 1], with no range reduction.
+func log1pUnitFloat32(u simd.Float32s) simd.Float32s {
+	vOne := simd.BroadcastFloat32s(1.0)
+	vTwo := simd.BroadcastFloat32s(2.0)
+	vC3 := simd.BroadcastFloat32s(1.0 / 3.0)
+	vC5 := simd.BroadcastFloat32s(1.0 / 5.0)
+	vC7 := simd.BroadcastFloat32s(1.0 / 7.0)
+	vC9 := simd.BroadcastFloat32s(1.0 / 9.0)
+	vC11 := simd.BroadcastFloat32s(1.0 / 11.0)
+
+	t := u.Div(u.Add(vTwo))
+	t2 := t.Mul(t)
+	poly := vC11.MulAdd(t2, vC9)
+	poly = poly.MulAdd(t2, vC7)
+	poly = poly.MulAdd(t2, vC5)
+	poly = poly.MulAdd(t2, vC3)
+	poly = poly.MulAdd(t2, vOne)
+	return vTwo.Mul(t).Mul(poly)
+}
+
+// SoftplusFloat32 computes element-wise softplus: log(1 + exp(x)),
+// evaluated stably as max(x, 0) + log1p(exp(-|x|)).
+func SoftplusFloat32(x simd.Float32s) simd.Float32s {
+	vZero := simd.BroadcastFloat32s(0)
+	u := ExpFloat32(x.Abs().Neg())
+	log1pU := log1pUnitFloat32(u)
+	posPart := x.IfElse(x.Greater(vZero), vZero)
+	return posPart.Add(log1pU)
+}
+
+// SoftplusBetaFloat32 computes element-wise parameterized softplus:
+// (1/beta) * log(1 + exp(beta*x)) = max(x, 0) + invBeta * log1p(exp(-|beta*x|)).
+func SoftplusBetaFloat32(x, beta, invBeta simd.Float32s) simd.Float32s {
+	vZero := simd.BroadcastFloat32s(0)
+	u := ExpFloat32(x.Mul(beta).Abs().Neg())
+	log1pU := log1pUnitFloat32(u)
+	posPart := x.IfElse(x.Greater(vZero), vZero)
+	return posPart.Add(log1pU.Mul(invBeta))
+}
+
 // -----------------------------------------------------------------------------
 // Float64 SIMD Math Operations
 // -----------------------------------------------------------------------------
@@ -323,5 +365,50 @@ func GeluApproxFloat64(x simd.Float64s) simd.Float64s {
 	x3 := x.Mul(x).Mul(x)
 	inner := vSqrt2OverPi.Mul(x.Add(vCoeff.Mul(x3)))
 	return vHalf.Mul(x).Mul(vOne.Add(TanhFloat64(inner)))
+}
+
+// log1pUnitFloat64 computes log(1 + u) for u in [0, 1] using
+// log(1 + u) = 2*t*(1 + t^2/3 + ... + t^26/27) with t = u / (2 + u) in [0, 1/3].
+func log1pUnitFloat64(u simd.Float64s) simd.Float64s {
+	vOne := simd.BroadcastFloat64s(1.0)
+	vTwo := simd.BroadcastFloat64s(2.0)
+
+	t := u.Div(u.Add(vTwo))
+	t2 := t.Mul(t)
+	poly := simd.BroadcastFloat64s(1.0 / 27.0)
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/25.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/23.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/21.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/19.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/17.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/15.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/13.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/11.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/9.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/7.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/5.0))
+	poly = poly.MulAdd(t2, simd.BroadcastFloat64s(1.0/3.0))
+	poly = poly.MulAdd(t2, vOne)
+	return vTwo.Mul(t).Mul(poly)
+}
+
+// SoftplusFloat64 computes element-wise softplus: log(1 + exp(x)),
+// evaluated stably as max(x, 0) + log1p(exp(-|x|)).
+func SoftplusFloat64(x simd.Float64s) simd.Float64s {
+	vZero := simd.BroadcastFloat64s(0)
+	u := ExpFloat64(x.Abs().Neg())
+	log1pU := log1pUnitFloat64(u)
+	posPart := x.IfElse(x.Greater(vZero), vZero)
+	return posPart.Add(log1pU)
+}
+
+// SoftplusBetaFloat64 computes element-wise parameterized softplus:
+// (1/beta) * log(1 + exp(beta*x)) = max(x, 0) + invBeta * log1p(exp(-|beta*x|)).
+func SoftplusBetaFloat64(x, beta, invBeta simd.Float64s) simd.Float64s {
+	vZero := simd.BroadcastFloat64s(0)
+	u := ExpFloat64(x.Mul(beta).Abs().Neg())
+	log1pU := log1pUnitFloat64(u)
+	posPart := x.IfElse(x.Greater(vZero), vZero)
+	return posPart.Add(log1pU.Mul(invBeta))
 }
 

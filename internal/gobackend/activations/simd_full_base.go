@@ -12,490 +12,82 @@ import (
 
 // -------------------------------------------------------------------------------------------------
 // Forward Activations
+//
+// Each element-wise forward activation delegates to its hoisted-constant RowPostOp*SIMD
+// implementation in simd_rowpostop_base.go so forward and fused bias+residual+activation
+// kernels share a single SIMD implementation with zero duplicated math.
 // -------------------------------------------------------------------------------------------------
 
 func ReluFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func ReluFloat64SIMD(in, out []float64) {
-	vZero := simd.BroadcastFloat32s(0) //alt:float32
-	//alt:float64 vZero := simd.BroadcastFloat64s(0)
-	vLen := vZero.Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		v.Max(vZero).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		v.Max(vZero).StorePart(out[i:])
-	}
+	RowPostOpReluFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpReluFloat64SIMD(out, in, nil, false, 0)
 }
 
 func SigmoidFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func SigmoidFloat64SIMD(in, out []float64) {
-	vOne := simd.BroadcastFloat32s(1.0) //alt:float32
-	vMaxLog := simd.BroadcastFloat32s(89.0) //alt:float32
-	vMinLog := simd.BroadcastFloat32s(-104.0) //alt:float32
-	vLog2E := simd.BroadcastFloat32s(1.44269504088896341) //alt:float32
-	vHalf := simd.BroadcastFloat32s(0.5) //alt:float32
-	vLn2Hi := simd.BroadcastFloat32s(0.693359375) //alt:float32
-	vLn2Lo := simd.BroadcastFloat32s(-2.12194440e-4) //alt:float32
-	vP7 := simd.BroadcastFloat32s(1.9875691500e-4) //alt:float32
-	vP6 := simd.BroadcastFloat32s(1.3981999507e-3) //alt:float32
-	vP5 := simd.BroadcastFloat32s(8.3334519073e-3) //alt:float32
-	vP4 := simd.BroadcastFloat32s(4.1665795894e-2) //alt:float32
-	vP3 := simd.BroadcastFloat32s(1.6666665459e-1) //alt:float32
-	vP2 := simd.BroadcastFloat32s(5.0000001201e-1) //alt:float32
-	vInt1 := simd.BroadcastInt32s(1) //alt:float32
-	v254 := simd.BroadcastUint32s(254) //alt:float32
-	vLen := vOne.Len() //alt:float32
-	//alt:float64 vLen := simd.BroadcastFloat64s(0).Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		x := v.Neg() //alt:float32
-		xClamped := vMinLog.IfElse(x.Less(vMinLog), vMaxLog.IfElse(x.Greater(vMaxLog), x)) //alt:float32
-		z := xClamped.MulAdd(vLog2E, vHalf) //alt:float32
-		intZ := z.ConvertToInt32() //alt:float32
-		floatZ := intZ.ConvertToFloat32() //alt:float32
-		adjMask := floatZ.Greater(z) //alt:float32
-		zFloor := floatZ.Sub(vOne.Masked(adjMask)) //alt:float32
-		intFloor := intZ.Sub(vInt1.Masked(adjMask)) //alt:float32
-		g := xClamped.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		sumExp := intFloor.ToBits().Add(v254) //alt:float32
-		e1 := sumExp.ShiftAllRight(1) //alt:float32
-		e2 := sumExp.Sub(e1) //alt:float32
-		scale1 := e1.ShiftAllLeft(23).BitsToFloat32() //alt:float32
-		scale2 := e2.ShiftAllLeft(23).BitsToFloat32() //alt:float32
-		poly := vP7.MulAdd(g, vP6) //alt:float32
-		poly = poly.MulAdd(g, vP5) //alt:float32
-		poly = poly.MulAdd(g, vP4) //alt:float32
-		poly = poly.MulAdd(g, vP3) //alt:float32
-		poly = poly.MulAdd(g, vP2) //alt:float32
-		poly = poly.Mul(g).Mul(g).Add(g).Add(vOne) //alt:float32
-		expNeg := poly.Mul(scale1).Mul(scale2) //alt:float32
-		vOne.Div(vOne.Add(expNeg)).Store(out[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		//alt:float64 simdmath.SigmoidFloat64(v).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		simdmath.SigmoidFloat32(v).StorePart(out[i:]) //alt:float32
-		//alt:float64 simdmath.SigmoidFloat64(v).StorePart(out[i:])
-	}
+	RowPostOpSigmoidFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpSigmoidFloat64SIMD(out, in, nil, false, 0)
 }
 
 func HardSigmoidFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func HardSigmoidFloat64SIMD(in, out []float64) {
-	vZero := simd.BroadcastFloat32s(0) //alt:float32
-	//alt:float64 vZero := simd.BroadcastFloat64s(0)
-	vOne := simd.BroadcastFloat32s(1) //alt:float32
-	//alt:float64 vOne := simd.BroadcastFloat64s(1)
-	vPointTwo := simd.BroadcastFloat32s(0.2) //alt:float32
-	//alt:float64 vPointTwo := simd.BroadcastFloat64s(0.2)
-	vHalf := simd.BroadcastFloat32s(0.5) //alt:float32
-	//alt:float64 vHalf := simd.BroadcastFloat64s(0.5)
-	vLen := vZero.Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		v.MulAdd(vPointTwo, vHalf).Max(vZero).Min(vOne).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		v.MulAdd(vPointTwo, vHalf).Max(vZero).Min(vOne).StorePart(out[i:])
-	}
+	RowPostOpHardSigmoidFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpHardSigmoidFloat64SIMD(out, in, nil, false, 0)
 }
 
 func LeakyReluFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func LeakyReluFloat64SIMD(in, out []float64) {
-	vZero := simd.BroadcastFloat32s(0) //alt:float32
-	//alt:float64 vZero := simd.BroadcastFloat64s(0)
-	vAlpha := simd.BroadcastFloat32s(0.3) //alt:float32
-	//alt:float64 vAlpha := simd.BroadcastFloat64s(0.3)
-	vLen := vZero.Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		scaled := v.Mul(vAlpha)
-		v.IfElse(v.GreaterEqual(vZero), scaled).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		scaled := v.Mul(vAlpha)
-		v.IfElse(v.GreaterEqual(vZero), scaled).StorePart(out[i:])
-	}
+	RowPostOpLeakyReluFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpLeakyReluFloat64SIMD(out, in, nil, false, 0)
 }
 
 func SeluFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func SeluFloat64SIMD(in, out []float64) {
-	vZero := simd.BroadcastFloat32s(0) //alt:float32
-	//alt:float64 vZero := simd.BroadcastFloat64s(0)
-	vScale := simd.BroadcastFloat32s(seluScale) //alt:float32
-	//alt:float64 vScale := simd.BroadcastFloat64s(seluScale)
-	vScaleAlpha := simd.BroadcastFloat32s(seluScaleAlpha) //alt:float32
-	//alt:float64 vScaleAlpha := simd.BroadcastFloat64s(seluScaleAlpha)
-	vOne := simd.BroadcastFloat32s(1.0) //alt:float32
-	//alt:float64 vOne := simd.BroadcastFloat64s(1.0)
-	vLen := vZero.Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		pos := v.Mul(vScale)
-		neg := vScaleAlpha.Mul(simdmath.ExpFloat32(v).Sub(vOne)) //alt:float32
-		//alt:float64 neg := vScaleAlpha.Mul(simdmath.ExpFloat64(v).Sub(vOne))
-		pos.IfElse(v.GreaterEqual(vZero), neg).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		pos := v.Mul(vScale)
-		neg := vScaleAlpha.Mul(simdmath.ExpFloat32(v).Sub(vOne)) //alt:float32
-		//alt:float64 neg := vScaleAlpha.Mul(simdmath.ExpFloat64(v).Sub(vOne))
-		pos.IfElse(v.GreaterEqual(vZero), neg).StorePart(out[i:])
-	}
+	RowPostOpSeluFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpSeluFloat64SIMD(out, in, nil, false, 0)
 }
 
 func SiluFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func SiluFloat64SIMD(in, out []float64) {
-	vOne := simd.BroadcastFloat32s(1.0) //alt:float32
-	vMaxLog := simd.BroadcastFloat32s(89.0) //alt:float32
-	vMinLog := simd.BroadcastFloat32s(-104.0) //alt:float32
-	vLog2E := simd.BroadcastFloat32s(1.44269504088896341) //alt:float32
-	vHalf := simd.BroadcastFloat32s(0.5) //alt:float32
-	vLn2Hi := simd.BroadcastFloat32s(0.693359375) //alt:float32
-	vLn2Lo := simd.BroadcastFloat32s(-2.12194440e-4) //alt:float32
-	vP7 := simd.BroadcastFloat32s(1.9875691500e-4) //alt:float32
-	vP6 := simd.BroadcastFloat32s(1.3981999507e-3) //alt:float32
-	vP5 := simd.BroadcastFloat32s(8.3334519073e-3) //alt:float32
-	vP4 := simd.BroadcastFloat32s(4.1665795894e-2) //alt:float32
-	vP3 := simd.BroadcastFloat32s(1.6666665459e-1) //alt:float32
-	vP2 := simd.BroadcastFloat32s(5.0000001201e-1) //alt:float32
-	vInt1 := simd.BroadcastInt32s(1) //alt:float32
-	v254 := simd.BroadcastUint32s(254) //alt:float32
-	vLen := vOne.Len() //alt:float32
-	//alt:float64 vLen := simd.BroadcastFloat64s(0).Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		x := v.Neg() //alt:float32
-		xClamped := vMinLog.IfElse(x.Less(vMinLog), vMaxLog.IfElse(x.Greater(vMaxLog), x)) //alt:float32
-		z := xClamped.MulAdd(vLog2E, vHalf) //alt:float32
-		intZ := z.ConvertToInt32() //alt:float32
-		floatZ := intZ.ConvertToFloat32() //alt:float32
-		adjMask := floatZ.Greater(z) //alt:float32
-		zFloor := floatZ.Sub(vOne.Masked(adjMask)) //alt:float32
-		intFloor := intZ.Sub(vInt1.Masked(adjMask)) //alt:float32
-		g := xClamped.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		sumExp := intFloor.ToBits().Add(v254) //alt:float32
-		e1 := sumExp.ShiftAllRight(1) //alt:float32
-		e2 := sumExp.Sub(e1) //alt:float32
-		scale1 := e1.ShiftAllLeft(23).BitsToFloat32() //alt:float32
-		scale2 := e2.ShiftAllLeft(23).BitsToFloat32() //alt:float32
-		poly := vP7.MulAdd(g, vP6) //alt:float32
-		poly = poly.MulAdd(g, vP5) //alt:float32
-		poly = poly.MulAdd(g, vP4) //alt:float32
-		poly = poly.MulAdd(g, vP3) //alt:float32
-		poly = poly.MulAdd(g, vP2) //alt:float32
-		poly = poly.Mul(g).Mul(g).Add(g).Add(vOne) //alt:float32
-		expNeg := poly.Mul(scale1).Mul(scale2) //alt:float32
-		v.Div(vOne.Add(expNeg)).Store(out[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		//alt:float64 simdmath.SigmoidFloat64(v).Mul(v).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		simdmath.SigmoidFloat32(v).Mul(v).StorePart(out[i:]) //alt:float32
-		//alt:float64 simdmath.SigmoidFloat64(v).Mul(v).StorePart(out[i:])
-	}
+	RowPostOpSiluFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpSiluFloat64SIMD(out, in, nil, false, 0)
 }
 
 func HardSwishFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func HardSwishFloat64SIMD(in, out []float64) {
-	vZero := simd.BroadcastFloat32s(0) //alt:float32
-	//alt:float64 vZero := simd.BroadcastFloat64s(0)
-	vOne := simd.BroadcastFloat32s(1) //alt:float32
-	//alt:float64 vOne := simd.BroadcastFloat64s(1)
-	vOneSixth := simd.BroadcastFloat32s(1.0 / 6.0) //alt:float32
-	//alt:float64 vOneSixth := simd.BroadcastFloat64s(1.0 / 6.0)
-	vHalf := simd.BroadcastFloat32s(0.5) //alt:float32
-	//alt:float64 vHalf := simd.BroadcastFloat64s(0.5)
-	vLen := vZero.Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		scaled := v.MulAdd(vOneSixth, vHalf).Max(vZero).Min(vOne)
-		v.Mul(scaled).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		scaled := v.MulAdd(vOneSixth, vHalf).Max(vZero).Min(vOne)
-		v.Mul(scaled).StorePart(out[i:])
-	}
+	RowPostOpHardSwishFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpHardSwishFloat64SIMD(out, in, nil, false, 0)
 }
 
 func TanhFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func TanhFloat64SIMD(in, out []float64) {
-	if len(in) == 0 {
-		return
-	}
-	_ = out[len(in)-1]
-	vNine := simd.BroadcastFloat32s(9.0) //alt:float32
-	vNegNine := simd.BroadcastFloat32s(-9.0) //alt:float32
-	vTwo := simd.BroadcastFloat32s(2.0) //alt:float32
-	vOne := simd.BroadcastFloat32s(1.0) //alt:float32
-	vNegOne := simd.BroadcastFloat32s(-1.0) //alt:float32
-	vLog2E := simd.BroadcastFloat32s(1.44269504088896341) //alt:float32
-	vMagic := simd.BroadcastFloat32s(12582912.0) //alt:float32
-	vLn2Hi := simd.BroadcastFloat32s(0.693359375) //alt:float32
-	vLn2Lo := simd.BroadcastFloat32s(-2.12194440e-4) //alt:float32
-	vP7 := simd.BroadcastFloat32s(1.9875691500e-4) //alt:float32
-	vP6 := simd.BroadcastFloat32s(1.3981999507e-3) //alt:float32
-	vP5 := simd.BroadcastFloat32s(8.3334519073e-3) //alt:float32
-	vP4 := simd.BroadcastFloat32s(4.1665795894e-2) //alt:float32
-	vP3 := simd.BroadcastFloat32s(1.6666665459e-1) //alt:float32
-	vP2 := simd.BroadcastFloat32s(5.0000001201e-1) //alt:float32
-	vShift23 := simd.BroadcastUint32s(1 << 23) //alt:float32
-	vBias127 := simd.BroadcastUint32s(127 << 23) //alt:float32
-	vLen := vOne.Len() //alt:float32
-	//alt:float64 vLen := simd.BroadcastFloat64s(0).Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		isGeNine := v.GreaterEqual(vNine) //alt:float32
-		isLeNegNine := v.LessEqual(vNegNine) //alt:float32
-		clamped := vNegNine.IfElse(isLeNegNine, vNine.IfElse(isGeNine, v)) //alt:float32
-		twoX := clamped.Mul(vTwo) //alt:float32
-		zRound := twoX.MulAdd(vLog2E, vMagic) //alt:float32
-		zFloor := zRound.Sub(vMagic) //alt:float32
-		g := twoX.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		scale := zRound.ToBits().Mul(vShift23).Add(vBias127).BitsToFloat32() //alt:float32
-		poly := vP7.MulAdd(g, vP6) //alt:float32
-		poly = poly.MulAdd(g, vP5) //alt:float32
-		poly = poly.MulAdd(g, vP4) //alt:float32
-		poly = poly.MulAdd(g, vP3) //alt:float32
-		poly = poly.MulAdd(g, vP2) //alt:float32
-		poly = poly.Mul(g).Mul(g).Add(g).Add(vOne) //alt:float32
-		exp2x := poly.Mul(scale) //alt:float32
-		res := vOne.Sub(vTwo.Div(exp2x.Add(vOne))) //alt:float32
-		res = vOne.IfElse(isGeNine, res) //alt:float32
-		res = vNegOne.IfElse(isLeNegNine, res) //alt:float32
-		res.Store(out[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		//alt:float64 simdmath.TanhFloat64(v).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		isGeNine := v.GreaterEqual(vNine) //alt:float32
-		isLeNegNine := v.LessEqual(vNegNine) //alt:float32
-		clamped := vNegNine.IfElse(isLeNegNine, vNine.IfElse(isGeNine, v)) //alt:float32
-		twoX := clamped.Mul(vTwo) //alt:float32
-		zRound := twoX.MulAdd(vLog2E, vMagic) //alt:float32
-		zFloor := zRound.Sub(vMagic) //alt:float32
-		g := twoX.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		scale := zRound.ToBits().Mul(vShift23).Add(vBias127).BitsToFloat32() //alt:float32
-		poly := vP7.MulAdd(g, vP6) //alt:float32
-		poly = poly.MulAdd(g, vP5) //alt:float32
-		poly = poly.MulAdd(g, vP4) //alt:float32
-		poly = poly.MulAdd(g, vP3) //alt:float32
-		poly = poly.MulAdd(g, vP2) //alt:float32
-		poly = poly.Mul(g).Mul(g).Add(g).Add(vOne) //alt:float32
-		exp2x := poly.Mul(scale) //alt:float32
-		res := vOne.Sub(vTwo.Div(exp2x.Add(vOne))) //alt:float32
-		res = vOne.IfElse(isGeNine, res) //alt:float32
-		res = vNegOne.IfElse(isLeNegNine, res) //alt:float32
-		res.StorePart(out[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		//alt:float64 simdmath.TanhFloat64(v).StorePart(out[i:])
-	}
+	RowPostOpTanhFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpTanhFloat64SIMD(out, in, nil, false, 0)
 }
 
 func GeluExactFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func GeluExactFloat64SIMD(in, out []float64) {
-	if len(in) == 0 {
-		return
-	}
-	_ = out[len(in)-1]
-	vHalf := simd.BroadcastFloat32s(0.5) //alt:float32
-	//alt:float64 vHalf := simd.BroadcastFloat64s(0.5)
-	vOne := simd.BroadcastFloat32s(1.0) //alt:float32
-	//alt:float64 vOne := simd.BroadcastFloat64s(1.0)
-	vRsqrt2 := simd.BroadcastFloat32s(0.7071067811865475) //alt:float32
-	//alt:float64 vRsqrt2 := simd.BroadcastFloat64s(0.7071067811865475)
-	vSignMask := simd.BroadcastUint32s(0x80000000) //alt:float32
-	vP := simd.BroadcastFloat32s(0.3275911) //alt:float32
-	vA1 := simd.BroadcastFloat32s(0.254829592) //alt:float32
-	vA2 := simd.BroadcastFloat32s(-0.284496736) //alt:float32
-	vA3 := simd.BroadcastFloat32s(1.421413741) //alt:float32
-	vA4 := simd.BroadcastFloat32s(-1.453152027) //alt:float32
-	vA5 := simd.BroadcastFloat32s(1.061405429) //alt:float32
-	vMinLog := simd.BroadcastFloat32s(-87.336544) //alt:float32
-	vLog2E := simd.BroadcastFloat32s(1.44269504088896341) //alt:float32
-	vMagic := simd.BroadcastFloat32s(12582912.0) //alt:float32
-	vLn2Hi := simd.BroadcastFloat32s(0.693359375) //alt:float32
-	vLn2Lo := simd.BroadcastFloat32s(-2.12194440e-4) //alt:float32
-	vP7 := simd.BroadcastFloat32s(1.9875691500e-4) //alt:float32
-	vP6 := simd.BroadcastFloat32s(1.3981999507e-3) //alt:float32
-	vP5 := simd.BroadcastFloat32s(8.3334519073e-3) //alt:float32
-	vP4 := simd.BroadcastFloat32s(4.1665795894e-2) //alt:float32
-	vP3 := simd.BroadcastFloat32s(1.6666665459e-1) //alt:float32
-	vP2 := simd.BroadcastFloat32s(5.0000001201e-1) //alt:float32
-	vShift23 := simd.BroadcastUint32s(1 << 23) //alt:float32
-	vBias127 := simd.BroadcastUint32s(127 << 23) //alt:float32
-	vLen := vHalf.Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		x := v.Mul(vRsqrt2) //alt:float32
-		absX := x.Abs() //alt:float32
-		negX2 := absX.Mul(absX).Neg() //alt:float32
-		xClamped := vMinLog.IfElse(negX2.Less(vMinLog), negX2) //alt:float32
-		zRound := xClamped.MulAdd(vLog2E, vMagic) //alt:float32
-		t := vOne.Div(vP.MulAdd(absX, vOne)) //alt:float32
-		zFloor := zRound.Sub(vMagic) //alt:float32
-		g := xClamped.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		scale := zRound.ToBits().Mul(vShift23).Add(vBias127).BitsToFloat32() //alt:float32
-		g2 := g.Mul(g) //alt:float32
-		q67 := vP7.MulAdd(g, vP6) //alt:float32
-		q45 := vP5.MulAdd(g, vP4) //alt:float32
-		q23 := vP3.MulAdd(g, vP2) //alt:float32
-		q01 := g.Add(vOne) //alt:float32
-		g4 := g2.Mul(g2) //alt:float32
-		q47 := q67.MulAdd(g2, q45) //alt:float32
-		q03 := q23.MulAdd(g2, q01) //alt:float32
-		expNegX2 := q47.MulAdd(g4, q03).Mul(scale) //alt:float32
-		t2 := t.Mul(t) //alt:float32
-		p45 := vA5.MulAdd(t, vA4) //alt:float32
-		p23 := vA3.MulAdd(t, vA2) //alt:float32
-		erfPoly := p45.MulAdd(t2, p23).MulAdd(t, vA1).Mul(t) //alt:float32
-		res := vOne.Sub(erfPoly.Mul(expNegX2)) //alt:float32
-		erfVal := res.ToBits().Xor(x.ToBits().And(vSignMask)).BitsToFloat32() //alt:float32
-		//alt:float64 erfVal := simdmath.ErfFloat64(v.Mul(vRsqrt2))
-		vHalf.Mul(v).Mul(vOne.Add(erfVal)).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		x := v.Mul(vRsqrt2) //alt:float32
-		absX := x.Abs() //alt:float32
-		t := vOne.Div(vP.MulAdd(absX, vOne)) //alt:float32
-		erfPoly := vA5.MulAdd(t, vA4) //alt:float32
-		erfPoly = erfPoly.MulAdd(t, vA3) //alt:float32
-		erfPoly = erfPoly.MulAdd(t, vA2) //alt:float32
-		erfPoly = erfPoly.MulAdd(t, vA1) //alt:float32
-		erfPoly = erfPoly.Mul(t) //alt:float32
-		negX2 := absX.Mul(absX).Neg() //alt:float32
-		xClamped := vMinLog.IfElse(negX2.Less(vMinLog), negX2) //alt:float32
-		zRound := xClamped.MulAdd(vLog2E, vMagic) //alt:float32
-		zFloor := zRound.Sub(vMagic) //alt:float32
-		g := xClamped.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		scale := zRound.ToBits().Mul(vShift23).Add(vBias127).BitsToFloat32() //alt:float32
-		expPoly := vP7.MulAdd(g, vP6) //alt:float32
-		expPoly = expPoly.MulAdd(g, vP5) //alt:float32
-		expPoly = expPoly.MulAdd(g, vP4) //alt:float32
-		expPoly = expPoly.MulAdd(g, vP3) //alt:float32
-		expPoly = expPoly.MulAdd(g, vP2) //alt:float32
-		expPoly = expPoly.Mul(g).Mul(g).Add(g).Add(vOne) //alt:float32
-		expNegX2 := expPoly.Mul(scale) //alt:float32
-		res := vOne.Sub(erfPoly.Mul(expNegX2)) //alt:float32
-		erfVal := res.ToBits().Xor(x.ToBits().And(vSignMask)).BitsToFloat32() //alt:float32
-		//alt:float64 erfVal := simdmath.ErfFloat64(v.Mul(vRsqrt2))
-		vHalf.Mul(v).Mul(vOne.Add(erfVal)).StorePart(out[i:])
-	}
+	RowPostOpGeluExactFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpGeluExactFloat64SIMD(out, in, nil, false, 0)
 }
 
 func GeluApproxFloat32SIMD(in, out []float32) { //alt:float32
 //alt:float64 func GeluApproxFloat64SIMD(in, out []float64) {
-	if len(in) == 0 {
-		return
-	}
-	_ = out[len(in)-1]
-	vHalf := simd.BroadcastFloat32s(0.5) //alt:float32
-	vOne := simd.BroadcastFloat32s(1.0) //alt:float32
-	vNegOne := simd.BroadcastFloat32s(-1.0) //alt:float32
-	vTwo := simd.BroadcastFloat32s(2.0) //alt:float32
-	vNine := simd.BroadcastFloat32s(9.0) //alt:float32
-	vNegNine := simd.BroadcastFloat32s(-9.0) //alt:float32
-	vSqrt2OverPi := simd.BroadcastFloat32s(0.7978845608) //alt:float32
-	vCoeff := simd.BroadcastFloat32s(0.044715) //alt:float32
-	vLog2E := simd.BroadcastFloat32s(1.44269504088896341) //alt:float32
-	vMagic := simd.BroadcastFloat32s(12582912.0) //alt:float32
-	vLn2Hi := simd.BroadcastFloat32s(0.693359375) //alt:float32
-	vLn2Lo := simd.BroadcastFloat32s(-2.12194440e-4) //alt:float32
-	vP7 := simd.BroadcastFloat32s(1.9875691500e-4) //alt:float32
-	vP6 := simd.BroadcastFloat32s(1.3981999507e-3) //alt:float32
-	vP5 := simd.BroadcastFloat32s(8.3334519073e-3) //alt:float32
-	vP4 := simd.BroadcastFloat32s(4.1665795894e-2) //alt:float32
-	vP3 := simd.BroadcastFloat32s(1.6666665459e-1) //alt:float32
-	vP2 := simd.BroadcastFloat32s(5.0000001201e-1) //alt:float32
-	vShift23 := simd.BroadcastUint32s(1 << 23) //alt:float32
-	vBias127 := simd.BroadcastUint32s(127 << 23) //alt:float32
-	vLen := vHalf.Len() //alt:float32
-	//alt:float64 vLen := simd.BroadcastFloat64s(0).Len()
-	i := 0
-	for ; i+vLen <= len(in); i += vLen {
-		v := simd.LoadFloat32s(in[i:]) //alt:float32
-		x3 := v.Mul(v).Mul(v) //alt:float32
-		inner := vSqrt2OverPi.Mul(vCoeff.MulAdd(x3, v)) //alt:float32
-		isGeNine := inner.GreaterEqual(vNine) //alt:float32
-		isLeNegNine := inner.LessEqual(vNegNine) //alt:float32
-		clamped := vNegNine.IfElse(isLeNegNine, vNine.IfElse(isGeNine, inner)) //alt:float32
-		twoX := clamped.Mul(vTwo) //alt:float32
-		zRound := twoX.MulAdd(vLog2E, vMagic) //alt:float32
-		zFloor := zRound.Sub(vMagic) //alt:float32
-		g := twoX.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		scale := zRound.ToBits().Mul(vShift23).Add(vBias127).BitsToFloat32() //alt:float32
-		poly := vP7.MulAdd(g, vP6) //alt:float32
-		poly = poly.MulAdd(g, vP5) //alt:float32
-		poly = poly.MulAdd(g, vP4) //alt:float32
-		poly = poly.MulAdd(g, vP3) //alt:float32
-		poly = poly.MulAdd(g, vP2) //alt:float32
-		poly = poly.Mul(g).Mul(g).Add(g).Add(vOne) //alt:float32
-		exp2x := poly.Mul(scale) //alt:float32
-		t := vOne.Sub(vTwo.Div(exp2x.Add(vOne))) //alt:float32
-		t = vOne.IfElse(isGeNine, t) //alt:float32
-		t = vNegOne.IfElse(isLeNegNine, t) //alt:float32
-		vHalf.Mul(v).Mul(vOne.Add(t)).Store(out[i:]) //alt:float32
-		//alt:float64 v := simd.LoadFloat64s(in[i:])
-		//alt:float64 simdmath.GeluApproxFloat64(v).Store(out[i:])
-	}
-	if i < len(in) {
-		v, _ := simdmath.LoadFloat32sPart(in[i:]) //alt:float32
-		x3 := v.Mul(v).Mul(v) //alt:float32
-		inner := vSqrt2OverPi.Mul(vCoeff.MulAdd(x3, v)) //alt:float32
-		isGeNine := inner.GreaterEqual(vNine) //alt:float32
-		isLeNegNine := inner.LessEqual(vNegNine) //alt:float32
-		clamped := vNegNine.IfElse(isLeNegNine, vNine.IfElse(isGeNine, inner)) //alt:float32
-		twoX := clamped.Mul(vTwo) //alt:float32
-		zRound := twoX.MulAdd(vLog2E, vMagic) //alt:float32
-		zFloor := zRound.Sub(vMagic) //alt:float32
-		g := twoX.Sub(zFloor.Mul(vLn2Hi)).Sub(zFloor.Mul(vLn2Lo)) //alt:float32
-		scale := zRound.ToBits().Mul(vShift23).Add(vBias127).BitsToFloat32() //alt:float32
-		poly := vP7.MulAdd(g, vP6) //alt:float32
-		poly = poly.MulAdd(g, vP5) //alt:float32
-		poly = poly.MulAdd(g, vP4) //alt:float32
-		poly = poly.MulAdd(g, vP3) //alt:float32
-		poly = poly.MulAdd(g, vP2) //alt:float32
-		poly = poly.Mul(g).Mul(g).Add(g).Add(vOne) //alt:float32
-		exp2x := poly.Mul(scale) //alt:float32
-		t := vOne.Sub(vTwo.Div(exp2x.Add(vOne))) //alt:float32
-		t = vOne.IfElse(isGeNine, t) //alt:float32
-		t = vNegOne.IfElse(isLeNegNine, t) //alt:float32
-		vHalf.Mul(v).Mul(vOne.Add(t)).StorePart(out[i:]) //alt:float32
-		//alt:float64 v, _ := simdmath.LoadFloat64sPart(in[i:])
-		//alt:float64 simdmath.GeluApproxFloat64(v).StorePart(out[i:])
-	}
+	RowPostOpGeluApproxFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpGeluApproxFloat64SIMD(out, in, nil, false, 0)
+}
+
+func SoftplusFloat32SIMD(in, out []float32) { //alt:float32
+//alt:float64 func SoftplusFloat64SIMD(in, out []float64) {
+	RowPostOpSoftplusFloat32SIMD(out, in, nil, false, 0) //alt:float32
+	//alt:float64 RowPostOpSoftplusFloat64SIMD(out, in, nil, false, 0)
+}
+
+func SoftplusWithBetaFloat32SIMD(in, out []float32, beta float64) { //alt:float32
+//alt:float64 func SoftplusWithBetaFloat64SIMD(in, out []float64, beta float64) {
+	RowPostOpSoftplusWithBetaFloat32SIMD(out, in, nil, false, 0, beta) //alt:float32
+	//alt:float64 RowPostOpSoftplusWithBetaFloat64SIMD(out, in, nil, false, 0, beta)
 }
 
 func SwiGLUFloat32SIMD(in, out []float32, numRows, hiddenDim int) { //alt:float32
@@ -990,5 +582,54 @@ func vjpSwiGLUFloat32SIMD(x, dOutput, dx []float32, numRows, hiddenDim int) { //
 			vDOut.Mul(vVal).Mul(swishPrime).StorePart(dx[xOffset+j:])
 			vDOut.Mul(swish).StorePart(dx[xOffset+hiddenDim+j:])
 		}
+	}
+}
+
+func vjpSoftplusFloat32SIMD(y, x, dOutput, dx []float32) { //alt:float32
+//alt:float64 func vjpSoftplusFloat64SIMD(y, x, dOutput, dx []float64) {
+	_ = y
+	vLen := simd.BroadcastFloat32s(0).Len() //alt:float32
+	//alt:float64 vLen := simd.BroadcastFloat64s(0).Len()
+	i := 0
+	for ; i+vLen <= len(dOutput); i += vLen {
+		vX := simd.LoadFloat32s(x[i:]) //alt:float32
+		//alt:float64 vX := simd.LoadFloat64s(x[i:])
+		vDOut := simd.LoadFloat32s(dOutput[i:]) //alt:float32
+		//alt:float64 vDOut := simd.LoadFloat64s(dOutput[i:])
+		vDOut.Mul(simdmath.SigmoidFloat32(vX)).Store(dx[i:]) //alt:float32
+		//alt:float64 vDOut.Mul(simdmath.SigmoidFloat64(vX)).Store(dx[i:])
+	}
+	if i < len(dOutput) {
+		vX, _ := simdmath.LoadFloat32sPart(x[i:]) //alt:float32
+		//alt:float64 vX, _ := simdmath.LoadFloat64sPart(x[i:])
+		vDOut, _ := simdmath.LoadFloat32sPart(dOutput[i:]) //alt:float32
+		//alt:float64 vDOut, _ := simdmath.LoadFloat64sPart(dOutput[i:])
+		vDOut.Mul(simdmath.SigmoidFloat32(vX)).StorePart(dx[i:]) //alt:float32
+		//alt:float64 vDOut.Mul(simdmath.SigmoidFloat64(vX)).StorePart(dx[i:])
+	}
+}
+
+func vjpSoftplusWithBetaFloat32SIMD(y, x, dOutput, dx []float32, beta float64) { //alt:float32
+//alt:float64 func vjpSoftplusWithBetaFloat64SIMD(y, x, dOutput, dx []float64, beta float64) {
+	_ = y
+	vBeta := simd.BroadcastFloat32s(float32(beta)) //alt:float32
+	//alt:float64 vBeta := simd.BroadcastFloat64s(beta)
+	vLen := vBeta.Len()
+	i := 0
+	for ; i+vLen <= len(dOutput); i += vLen {
+		vX := simd.LoadFloat32s(x[i:]) //alt:float32
+		//alt:float64 vX := simd.LoadFloat64s(x[i:])
+		vDOut := simd.LoadFloat32s(dOutput[i:]) //alt:float32
+		//alt:float64 vDOut := simd.LoadFloat64s(dOutput[i:])
+		vDOut.Mul(simdmath.SigmoidFloat32(vX.Mul(vBeta))).Store(dx[i:]) //alt:float32
+		//alt:float64 vDOut.Mul(simdmath.SigmoidFloat64(vX.Mul(vBeta))).Store(dx[i:])
+	}
+	if i < len(dOutput) {
+		vX, _ := simdmath.LoadFloat32sPart(x[i:]) //alt:float32
+		//alt:float64 vX, _ := simdmath.LoadFloat64sPart(x[i:])
+		vDOut, _ := simdmath.LoadFloat32sPart(dOutput[i:]) //alt:float32
+		//alt:float64 vDOut, _ := simdmath.LoadFloat64sPart(dOutput[i:])
+		vDOut.Mul(simdmath.SigmoidFloat32(vX.Mul(vBeta))).StorePart(dx[i:]) //alt:float32
+		//alt:float64 vDOut.Mul(simdmath.SigmoidFloat64(vX.Mul(vBeta))).StorePart(dx[i:])
 	}
 }

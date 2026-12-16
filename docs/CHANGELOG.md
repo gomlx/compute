@@ -1,5 +1,12 @@
 ## Next
 
+- 2026-12-16:
+  - `support/simdmath`, `internal/gobackend/activations`, `internal/gobackend/dot/matmul`, `internal/gobackend/fusedops`, `internal/gobackend/ops`:
+    - Unified all 11 element-wise activations (`Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, `Softplus` including custom `Beta`) under `activations.RowPostOpFn[T]` (`activations/simd_rowpostop_base.go` + generated `gen_simd_rowpostop_float64.go`), replacing duplicated activation logic in `dot/matmul/epilogue_simd.go` and delegating standalone portable SIMD forward activations (`activations/simd_full_base.go`) to the same hoisted-constant implementations.
+    - Wired `Epilogue.RowPostOp` across `ConvGeneral`, `FusedDense`, `FusedMultiDense`, and `FusedQuantizedDense` (fusing column-bias + activation for every element-wise activation without a specialized 2D-tile assembly kernel, while arch packages `avx512`/`avx2`/`neon` override only assembly-accelerated transcendentals via `MakeTwoPassRowPostOp`).
+    - Added portable SIMD `Softplus` & `SoftplusBeta` (`support/simdmath/simdmath.go`, `activations/simd_{full,half,rowpostop}_base.go`, forward + VJP for `Float32`, `Float64`, `BFloat16`, `Float16`), speeding up standalone `Float32` `Softplus` by **`37×`** (`6,866 → 184 ns` for 512 elems) and hoisted `Selu` by **`2.0×`** (`217 → 110 ns`), with **`1.61×–1.82×`** single-pass fused `RowPostOp` speedups on `Relu`, `LeakyRelu`, `HardSigmoid`, and `HardSwish`.
+    - Documented the new-`ActivationType` implementation checklist in `ops_fused.go`, `internal/gobackend/activations/activations.go`, and `.agents/AGENTS.md`.
+
 - 2026-12-15:
   - `internal/gobackend/dot`, `internal/gobackend/ops`, `support/backendtest`:
     - Optimized `NCHW` `ConvGeneral` and 2D depthwise convolutions (`internal/gobackend/dot/dot.go`, `dot/matmul/{nosimd,avx512,avx2,neon}/*`, `ops/convgeneral_nchw*.go`, `ops/convgeneral_depthwise2d*.go`):

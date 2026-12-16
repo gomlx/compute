@@ -468,7 +468,7 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 								resRow = postOp.residual[resOff : resOff+curTileHW]
 							}
 							matmul.ApplyRowPostOpFloat32(dst, src, resRow, hasBias, bVal,
-								postOp.actType, postOp.actFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
+								postOp.rowPostOpFn, postOp.hasClamp, postOp.clampMin, postOp.clampMax)
 						}
 					} else {
 						for c := range outCPerGroup {

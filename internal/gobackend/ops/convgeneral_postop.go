@@ -107,15 +107,16 @@ func (c *convNode) WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.
 
 // convPostOpRuntime holds resolved runtime slices and shared activation kernel for a fused ConvGeneral.
 type convPostOpRuntime struct {
-	hasAny       bool
-	bias         []float32 // nil, len 1 (scalar), or len outC (per-channel)
-	residual     []float32 // nil or len B*outC*outHW
-	actType      compute.ActivationType
-	actFn        activations.InPlaceFn[float32]
-	actMinChunk  int
-	hasClamp     bool
-	clampMin     float32
-	clampMax     float32
+	hasAny      bool
+	bias        []float32 // nil, len 1 (scalar), or len outC (per-channel)
+	residual    []float32 // nil or len B*outC*outHW
+	actFn       activations.InPlaceFn[float32]
+	rowPostOpFn activations.RowPostOpFn[float32]
+	biasTileFn  activations.BiasTileFn[float32]
+	actMinChunk int
+	hasClamp    bool
+	clampMin    float32
+	clampMax    float32
 }
 
 func resolveConvPostOpFloat32(params *convNode, inputs []*gobackend.Buffer) (convPostOpRuntime, error) {
@@ -124,8 +125,7 @@ func resolveConvPostOpFloat32(params *convNode, inputs []*gobackend.Buffer) (con
 		return convPostOpRuntime{}, nil
 	}
 	rt := convPostOpRuntime{
-		hasAny:  true,
-		actType: p.activation.Type,
+		hasAny: true,
 	}
 	if p.biasInputIdx >= 0 {
 		rt.bias = inputs[p.biasInputIdx].Flat.([]float32)
@@ -145,6 +145,8 @@ func resolveConvPostOpFloat32(params *convNode, inputs []*gobackend.Buffer) (con
 				"ConvGeneral fused activation %s not implemented for Float32", p.activation.Type)
 		}
 		rt.actFn = actFn
+		rt.rowPostOpFn = activations.GetRowPostOpForConfig[float32](p.activation)
+		rt.biasTileFn = activations.GetBiasTileForConfig[float32](p.activation)
 		if meta != nil {
 			rt.actMinChunk = meta.EffectiveMinParallelChunk()
 		}
@@ -188,7 +190,7 @@ func (rt *convPostOpRuntime) matmulEpilogueForBG(g, outCPerGroup, outBase, outGr
 		RowBias:                    rt.rowBiasSliceForGroup(g, outCPerGroup),
 		Residual:                   resSlice,
 		Activation:                 rt.actFn,
-		ActivationType:             rt.actType,
+		RowPostOp:                  rt.rowPostOpFn,
 		HasClamp:                   rt.hasClamp,
 		ClampMin:                   rt.clampMin,
 		ClampMax:                   rt.clampMax,
@@ -205,7 +207,8 @@ func (rt *convPostOpRuntime) matmulEpilogueForSpatial1x1(outC int) matmul.Epilog
 	ep := matmul.Epilogue[float32]{
 		Residual:                   rt.residual,
 		Activation:                 rt.actFn,
-		ActivationType:             rt.actType,
+		RowPostOp:                  rt.rowPostOpFn,
+		BiasTileActivation:         rt.biasTileFn,
 		HasClamp:                   rt.hasClamp,
 		ClampMin:                   rt.clampMin,
 		ClampMax:                   rt.clampMax,
@@ -234,7 +237,7 @@ func applyConvPostOpNCHWFloat32(
 		RowBias:                    rt.bias,
 		Residual:                   rt.residual,
 		Activation:                 rt.actFn,
-		ActivationType:             rt.actType,
+		RowPostOp:                  rt.rowPostOpFn,
 		HasClamp:                   rt.hasClamp,
 		ClampMin:                   rt.clampMin,
 		ClampMax:                   rt.clampMax,
