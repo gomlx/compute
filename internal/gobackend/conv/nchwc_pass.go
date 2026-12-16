@@ -96,7 +96,9 @@ func classifyConvForNCHWc(node *gobackend.Node, cBlk int) (kind nchwcConvKind, b
 		return 0, nil, false
 	}
 
-	// Fused Concat -> 1x1 conv: all branches must be 4D Float32 with C % cBlk == 0.
+	// Fused Concat -> 1x1 conv: all branches must be 4D Float32 NCHW activations.
+	// Unaligned branch channel counts (C % cBlk != 0) are handled cleanly by packing each
+	// branch's slice of the kernel on a fresh icBlock boundary with zero-padded tail lanes.
 	if c.hasConcatInputs() {
 		if c.channelGroupCount != 1 || kH != 1 || kW != 1 || strideH != 1 || strideW != 1 {
 			return 0, nil, false
@@ -114,7 +116,7 @@ func classifyConvForNCHWc(node *gobackend.Node, cBlk int) (kind nchwcConvKind, b
 			} else {
 				brNode = node.Inputs[c.concatExtraStartIdx+br-1]
 			}
-			if !isNCHWcActivationShape(brNode.Shape) || brNode.Shape.Dimensions[1]%cBlk != 0 {
+			if !isNCHWcActivationShape(brNode.Shape) {
 				return 0, nil, false
 			}
 			branchInCs[br] = brNode.Shape.Dimensions[1]
@@ -305,15 +307,35 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 			}
 		case compute.OpTypeConcatenate:
 			if axis, ok := node.Data.(int); ok && axis == 1 && len(node.Inputs) >= 2 {
-				allAligned := true
+				allValid := true
+				allBlocked := true
+				anyBlocked := false
 				for _, in := range node.Inputs {
-					if !isBlocked[in.Index] || !isNCHWcActivationShape(in.Shape) || in.Shape.Dimensions[1]%cBlk != 0 {
-						allAligned = false
+					if !isNCHWcActivationShape(in.Shape) {
+						allValid = false
 						break
 					}
+					if isBlocked[in.Index] {
+						anyBlocked = true
+					} else {
+						allBlocked = false
+					}
 				}
-				if allAligned {
+				if allValid && allBlocked {
 					isBlocked[idx] = true
+				} else if allValid && anyBlocked {
+					// If at least one input is already blocked and a downstream eligible conv
+					// consumes this Concat, keep Concat in NCHWc to avoid reordering all
+					// blocked inputs out and the combined output back in.
+					for cIdx := idx + 1; cIdx < nNodes; cIdx++ {
+						if _, isConv := eligibleConvs[cIdx]; !isConv {
+							continue
+						}
+						if slices.Contains(f.Nodes[cIdx].Inputs, node) {
+							isBlocked[idx] = true
+							break
+						}
+					}
 				}
 			}
 		case compute.OpTypeReduceWindow:
@@ -453,10 +475,17 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 					case nchwcKindStem:
 						data.cachedW = make([]float32, ocBlocks*data.inC*data.kH*data.kW*cBlk)
 						packKernelStemNCHWc(wFlat, data.cachedW, data.outC, data.inC, data.kH, data.kW, cBlk)
+					case nchwcKindConcat1x1:
+						totalICBlocks := 0
+						for _, brC := range data.branchInCs {
+							totalICBlocks += nchwcBlocks(brC, cBlk)
+						}
+						data.cachedW = make([]float32, ocBlocks*totalICBlocks*cBlk*cBlk)
+						packKernelConcat1x1NCHWc(nil, ks.ReorderTo, wFlat, data.cachedW, data.outC, data.branchInCs, cBlk)
 					default:
 						icBlocks := nchwcBlocks(data.inC, cBlk)
 						data.cachedW = make([]float32, ocBlocks*icBlocks*data.kH*data.kW*cBlk*cBlk)
-						packKernelStandardNCHWc(nil, wFlat, data.cachedW, data.outC, data.inC, data.kH, data.kW, cBlk)
+						packKernelStandardNCHWc(nil, ks.ReorderTo, wFlat, data.cachedW, data.outC, data.inC, data.kH, data.kW, cBlk)
 					}
 				}
 			}
@@ -540,11 +569,13 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				branchCs := make([]int, len(node.Inputs))
 				for i, in := range node.Inputs {
 					branchCs[i] = in.Shape.Dimensions[1]
+					node.Inputs[i] = getToBlocked(in)
 				}
 				node.Data = &nchwcConcatData{
 					cBlk:         cBlk,
 					logicalShape: node.Shape.Clone(),
 					branchCs:     branchCs,
+					plans:        buildConcatBlockPlans(branchCs, cBlk),
 				}
 				node.CustomExecutor = execConcatNCHWc
 			case compute.OpTypeReduceWindow:

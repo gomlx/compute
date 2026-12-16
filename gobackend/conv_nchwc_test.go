@@ -529,4 +529,89 @@ func TestConvNCHWcParity(t *testing.T) {
 		got := compileAndRun(t, true, build, [][]float32{x0, x1, x2}, []shapes.Shape{shBr, shBr, shBr})
 		assertParity(t, got, want, 1e-4)
 	})
+
+	// Subtest 4: Unaligned-channel standalone Concatenate(axis=1) (both 2-piece half-block
+	// Concat(24,24)->48 and general multi-piece Concat(11,13,7)->31), unaligned Concat->1x1,
+	// and separable 2x2/3x3 ReduceWindow (MaxPool & AvgPool, including NaN propagation).
+	t.Run("UnalignedConcat_And_ReduceWindowNaN", func(t *testing.T) {
+		const B, H, W = 2, 18, 20
+		const cIn = 24
+		const cA, cB, cC = 11, 13, 7
+		xData := makeRand(401, B*cIn*H*W, 1.0)
+		// Inject a NaN in one interior pixel to verify NaN propagation through 2x2 MaxPool.
+		xData[5*H*W+7*W+9] = float32(math.NaN())
+		wBrA := makeRand(402, cIn*cIn*3*3, 0.1)
+		wBrB := makeRand(403, cA*48*1*1, 0.1)
+		wBrC := makeRand(404, cB*48*1*1, 0.1)
+		wBrD := makeRand(405, cC*48*1*1, 0.1)
+		wPost := makeRand(406, 32*(cA+cB+cC)*3*3, 0.08)
+		wCat1x1 := makeRand(407, 40*(cA+cB+cC)*1*1, 0.1)
+
+		xShape := shapes.Make(dtypes.Float32, B, cIn, H, W)
+		build := func(fn compute.Function) ([]compute.Value, error) {
+			x, _ := fn.Parameter("x", xShape, nil)
+			cwA, _ := fn.Constant(wBrA, cIn, cIn, 3, 3)
+			cwB, _ := fn.Constant(wBrB, cA, 48, 1, 1)
+			cwC, _ := fn.Constant(wBrC, cB, 48, 1, 1)
+			cwD, _ := fn.Constant(wBrD, cC, 48, 1, 1)
+			cwPost, _ := fn.Constant(wPost, 32, cA+cB+cC, 3, 3)
+			cwCat1x1, _ := fn.Constant(wCat1x1, 40, cA+cB+cC, 1, 1)
+
+			// Branch 0: Conv3x3(24->24), Branch 1: MaxPool 2x2 s=1 (same H,W) on a clean conv output.
+			base, err := fn.ConvGeneral(x, cwA, axesNCHW, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			pool2, err := fn.ReduceWindow(base, compute.ReduceOpMax, []int{1, 1, 2, 2}, []int{1, 1, 1, 1}, nil, nil, [][2]int{{0, 0}, {0, 0}, {0, 1}, {0, 1}})
+			if err != nil {
+				return nil, err
+			}
+			// Standalone unaligned Concat(24, 24) -> 48 (2-piece 8+8 splice on cBlk=16).
+			cat48, err := fn.Concatenate(1, base, pool2)
+			if err != nil {
+				return nil, err
+			}
+			// 3x3 AvgPool (Sum) s=2.
+			avg3, err := fn.ReduceWindow(cat48, compute.ReduceOpSum, []int{1, 1, 3, 3}, []int{1, 1, 2, 2}, nil, nil, [][2]int{{0, 0}, {0, 0}, {1, 1}, {1, 1}})
+			if err != nil {
+				return nil, err
+			}
+			// Three arbitrary unaligned branches: 11, 13, 7 -> 31 channels.
+			bA, err := fn.ConvGeneral(avg3, cwB, axesNCHW, []int{1, 1}, nil, nil, nil, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			bB, err := fn.ConvGeneral(avg3, cwC, axesNCHW, []int{1, 1}, nil, nil, nil, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			bC, err := fn.ConvGeneral(avg3, cwD, axesNCHW, []int{1, 1}, nil, nil, nil, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			// Output 0: standalone general multi-piece Concat(11, 13, 7) -> 3x3 Conv.
+			cat31, err := fn.Concatenate(1, bA, bB, bC)
+			if err != nil {
+				return nil, err
+			}
+			out0, err := fn.ConvGeneral(cat31, cwPost, axesNCHW, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			// Output 1: fused unaligned Concat(11, 13, 7) -> 1x1 Conv.
+			cat31b, err := fn.Concatenate(1, bA, bB, bC)
+			if err != nil {
+				return nil, err
+			}
+			out1, err := fn.ConvGeneral(cat31b, cwCat1x1, axesNCHW, []int{1, 1}, nil, nil, nil, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			return []compute.Value{out0, out1}, nil
+		}
+
+		want := compileAndRun(t, false, build, [][]float32{xData}, []shapes.Shape{xShape})
+		got := compileAndRun(t, true, build, [][]float32{xData}, []shapes.Shape{xShape})
+		assertParity(t, got, want, 1e-4)
+	})
 }

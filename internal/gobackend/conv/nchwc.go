@@ -204,12 +204,13 @@ func nchwcBlocks(c, cBlk int) int {
 
 // packKernelStandardNCHWc packs an OIHW kernel [outC, inC, kH, kW] into
 // [ocBlocks, icBlocks, kH, kW, cBlk_ic, cBlk_oc] with zero-padded tail lanes.
-func packKernelStandardNCHWc(backend *gobackend.Backend, w, dst []float32, outC, inC, kH, kW, cBlk int) {
+// When kH == 1 && kW == 1 and reorderTo != nil, uses the architecture SIMD transpose
+// kernel directly on each [ocValid, inC] block (bit-identical layout).
+func packKernelStandardNCHWc(backend *gobackend.Backend, reorderTo func(src, dst []float32, validC, hw int), w, dst []float32, outC, inC, kH, kW, cBlk int) {
 	ocBlocks := nchwcBlocks(outC, cBlk)
 	icBlocks := nchwcBlocks(inC, cBlk)
 	kHW := kH * kW
 	cBlkSq := cBlk * cBlk
-	icStride := kHW
 	ocStride := inC * kHW
 	dstOCBlockStride := icBlocks * kHW * cBlkSq
 
@@ -217,6 +218,13 @@ func packKernelStandardNCHWc(backend *gobackend.Backend, w, dst []float32, outC,
 		ocStart := ocb * cBlk
 		ocValid := min(cBlk, outC-ocStart)
 		dstOCBase := ocb * dstOCBlockStride
+		if kHW == 1 && reorderTo != nil {
+			reorderTo(w[ocStart*inC:(ocStart+ocValid)*inC], dst[dstOCBase:dstOCBase+inC*cBlk], ocValid, inC)
+			if inC < icBlocks*cBlk {
+				clear(dst[dstOCBase+inC*cBlk : dstOCBase+dstOCBlockStride])
+			}
+			return
+		}
 		for icb := range icBlocks {
 			icStart := icb * cBlk
 			icValid := min(cBlk, inC-icStart)
@@ -224,23 +232,85 @@ func packKernelStandardNCHWc(backend *gobackend.Backend, w, dst []float32, outC,
 			if icValid < cBlk || ocValid < cBlk {
 				clear(dst[dstICBase : dstICBase+kHW*cBlkSq])
 			}
-			for ky := range kH {
-				for kx := range kW {
-					kPos := ky*kW + kx
-					dstKBase := dstICBase + kPos*cBlkSq
-					for ic := range icValid {
-						icGlobal := icStart + ic
-						dstRow := dst[dstKBase+ic*cBlk : dstKBase+ic*cBlk+cBlk]
-						for oc := range ocValid {
-							dstRow[oc] = w[(ocStart+oc)*ocStride+icGlobal*icStride+kPos]
-						}
+			// Sequential read over w (oc outer, ic middle, kPos inner); writes stay inside
+			// the L1D-hot kHW*cBlkSq tile (~9 KiB for 3x3 at cBlk=16).
+			for oc := range ocValid {
+				wOCBase := (ocStart+oc)*ocStride + icStart*kHW
+				for ic := range icValid {
+					wSrc := w[wOCBase+ic*kHW : wOCBase+(ic+1)*kHW]
+					dstOff := dstICBase + ic*cBlk + oc
+					for kPos, v := range wSrc {
+						dst[dstOff+kPos*cBlkSq] = v
 					}
 				}
 			}
 		}
 	}
 
-	if backend != nil && backend.Scheduler != nil && ocBlocks >= 4 && outC*inC*kHW >= 32768 {
+	if backend != nil && backend.Scheduler != nil && ocBlocks >= 2 && outC*inC*kHW >= 16384 {
+		backend.Scheduler.ParallelizeChunks(ocBlocks, 1, func(start, end int) {
+			for ocb := start; ocb < end; ocb++ {
+				packOCBlock(ocb)
+			}
+		})
+	} else {
+		for ocb := range ocBlocks {
+			packOCBlock(ocb)
+		}
+	}
+}
+
+// packKernelConcat1x1NCHWc packs a 1x1 OIHW kernel [outC, sum(branchInCs), 1, 1] into
+// per-branch NCHWc blocks [ocBlocks, sum(ceil(brC/cBlk)), cBlk_ic, cBlk_oc], with each
+// branch starting on a fresh icBlock boundary and zero-padded in its tail lanes.
+// When all branchInCs are multiples of cBlk, this layout is identical to packKernelStandardNCHWc.
+func packKernelConcat1x1NCHWc(backend *gobackend.Backend, reorderTo func(src, dst []float32, validC, hw int), w, dst []float32, outC int, branchInCs []int, cBlk int) {
+	ocBlocks := nchwcBlocks(outC, cBlk)
+	totalInC := 0
+	totalICBlocks := 0
+	allAlignedPrefix := true
+	for i, brC := range branchInCs {
+		totalInC += brC
+		totalICBlocks += nchwcBlocks(brC, cBlk)
+		if i < len(branchInCs)-1 && brC%cBlk != 0 {
+			allAlignedPrefix = false
+		}
+	}
+	if allAlignedPrefix && reorderTo != nil {
+		packKernelStandardNCHWc(backend, reorderTo, w, dst, outC, totalInC, 1, 1, cBlk)
+		return
+	}
+	cBlkSq := cBlk * cBlk
+	dstOCBlockStride := totalICBlocks * cBlkSq
+
+	packOCBlock := func(ocb int) {
+		ocStart := ocb * cBlk
+		ocValid := min(cBlk, outC-ocStart)
+		dstOCBase := ocb * dstOCBlockStride
+		inCOff := 0
+		icbOff := 0
+		for _, brC := range branchInCs {
+			brBlocks := nchwcBlocks(brC, cBlk)
+			for localICB := range brBlocks {
+				icLocalStart := localICB * cBlk
+				icValid := min(cBlk, brC-icLocalStart)
+				dstBlockBase := dstOCBase + (icbOff+localICB)*cBlkSq
+				if icValid < cBlk || ocValid < cBlk {
+					clear(dst[dstBlockBase : dstBlockBase+cBlkSq])
+				}
+				for oc := range ocValid {
+					wRow := w[(ocStart+oc)*totalInC+inCOff+icLocalStart:]
+					for ic := range icValid {
+						dst[dstBlockBase+ic*cBlk+oc] = wRow[ic]
+					}
+				}
+			}
+			inCOff += brC
+			icbOff += brBlocks
+		}
+	}
+
+	if backend != nil && backend.Scheduler != nil && ocBlocks >= 2 && outC*totalInC >= 16384 {
 		backend.Scheduler.ParallelizeChunks(ocBlocks, 1, func(start, end int) {
 			for ocb := start; ocb < end; ocb++ {
 				packOCBlock(ocb)
@@ -361,7 +431,7 @@ func activationPreservesZero(t compute.ActivationType) bool {
 	}
 }
 
-func zeroTailLanesNCHWc(out []float32, b, outC, outH, outW, cBlk int) {
+func zeroTailLanesNCHWc(backend *gobackend.Backend, out []float32, b, outC, outH, outW, cBlk int) {
 	rem := outC % cBlk
 	if rem == 0 {
 		return
@@ -370,11 +440,22 @@ func zeroTailLanesNCHWc(out []float32, b, outC, outH, outW, cBlk int) {
 	hw := outH * outW
 	lastBlock := ocBlocks - 1
 	batchStride := ocBlocks * hw * cBlk
-	for bi := range b {
+	clearBatch := func(bi int) {
 		base := bi*batchStride + lastBlock*hw*cBlk
 		for p := range hw {
 			clear(out[base+p*cBlk+rem : base+(p+1)*cBlk])
 		}
+	}
+	if backend != nil && backend.Scheduler != nil && b > 1 && b*hw >= 4096 {
+		backend.Scheduler.ParallelizeChunks(b, 1, func(start, end int) {
+			for bi := start; bi < end; bi++ {
+				clearBatch(bi)
+			}
+		})
+		return
+	}
+	for bi := range b {
+		clearBatch(bi)
 	}
 }
 
@@ -479,7 +560,7 @@ func execConvNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 		applyGenericActivationNCHWc(backend, outFlat, d.postOp.activation)
 	}
 	if outC%cBlk != 0 && !d.postOpPreservesZero(clampMin, clampMax, hasClamp) {
-		zeroTailLanesNCHWc(outFlat, B, outC, outH, outW, cBlk)
+		zeroTailLanesNCHWc(backend, outFlat, B, outC, outH, outW, cBlk)
 	}
 	return outBuf, nil
 }
@@ -495,7 +576,7 @@ func (d *nchwcConvData) getPackedStandardW(backend *gobackend.Backend, kernelBuf
 	if err != nil {
 		return nil, nil, err
 	}
-	packKernelStandardNCHWc(backend, kernelBuf.Flat.([]float32), packedW, d.outC, d.inC, d.kH, d.kW, cBlk)
+	packKernelStandardNCHWc(backend, d.ks.ReorderTo, kernelBuf.Flat.([]float32), packedW, d.outC, d.inC, d.kH, d.kW, cBlk)
 	return packedW, wBuf, nil
 }
 
@@ -940,12 +1021,30 @@ func (d *nchwcConvData) execPointwise1x1(
 	return nil
 }
 
+func (d *nchwcConvData) getPackedConcat1x1W(backend *gobackend.Backend, kernelBuf *gobackend.Buffer) ([]float32, *gobackend.Buffer, error) {
+	if d.cachedW != nil {
+		return d.cachedW, nil, nil
+	}
+	cBlk := d.cBlk
+	ocBlocks := nchwcBlocks(d.outC, cBlk)
+	totalICBlocks := 0
+	for _, brC := range d.branchInCs {
+		totalICBlocks += nchwcBlocks(brC, cBlk)
+	}
+	wBuf, packedW, err := GetScratchFloat32(backend, ocBlocks*totalICBlocks*cBlk*cBlk)
+	if err != nil {
+		return nil, nil, err
+	}
+	packKernelConcat1x1NCHWc(backend, d.ks.ReorderTo, kernelBuf.Flat.([]float32), packedW, d.outC, d.branchInCs, cBlk)
+	return packedW, wBuf, nil
+}
+
 func (d *nchwcConvData) execConcat1x1(
 	backend *gobackend.Backend, inputs []*gobackend.Buffer,
 	outFlat, biasSlice, resFlat []float32,
 	flags int64, clampMin, clampMax float32,
 ) error {
-	packedW, wBuf, err := d.getPackedStandardW(backend, inputs[1])
+	packedW, wBuf, err := d.getPackedConcat1x1W(backend, inputs[1])
 	if err != nil {
 		return err
 	}
@@ -960,7 +1059,6 @@ func (d *nchwcConvData) execConcat1x1(
 
 	B := inputs[0].RawShape.Dimensions[0]
 	hw := d.outH * d.outW
-	totalICBlocks := nchwcBlocks(d.inC, cBlk)
 	ocBlocks := nchwcBlocks(d.outC, cBlk)
 	numBranches := len(d.branchInCs)
 
@@ -981,12 +1079,13 @@ func (d *nchwcConvData) execConcat1x1(
 		flat := buf.Flat.([]float32)
 		branchFlats[brIdx] = flat
 		branchPtrs[brIdx] = unsafe.Pointer(unsafe.SliceData(flat))
-		brBlocks := d.branchInCs[brIdx] / cBlk
+		brBlocks := nchwcBlocks(d.branchInCs[brIdx], cBlk)
 		branchICBlocks[brIdx] = brBlocks
 		branchWBlockOffs[brIdx] = icBlockCursor
 		branchBatchStrides[brIdx] = brBlocks * hw * cBlk
 		icBlockCursor += brBlocks
 	}
+	totalICBlocks := icBlockCursor
 	if d.ks.DirectConvExec != nil {
 		p := NCHWcDirectConvParams{
 			BlockSize:      cBlk,

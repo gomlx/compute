@@ -4,6 +4,7 @@ package conv
 
 import (
 	"math"
+	"unsafe"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
@@ -261,7 +262,7 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 		}
 	}
 	if C%cBlk != 0 && d.op != compute.OpTypeMul {
-		zeroTailLanesNCHWc(outFlat, B, C, H, W, cBlk)
+		zeroTailLanesNCHWc(backend, outFlat, B, C, H, W, cBlk)
 	}
 	return outBuf, nil
 }
@@ -324,7 +325,7 @@ func execUnaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*
 			runChunk(0, n)
 		}
 		if C%cBlk != 0 && (cMin > 0 || cMax < 0) {
-			zeroTailLanesNCHWc(outFlat, B, C, H, W, cBlk)
+			zeroTailLanesNCHWc(backend, outFlat, B, C, H, W, cBlk)
 		}
 		return outBuf, nil
 	}
@@ -334,15 +335,73 @@ func execUnaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*
 	}
 	applyGenericActivationNCHWc(backend, outFlat, d.actCfg)
 	if C%cBlk != 0 && !activationPreservesZero(d.actCfg.Type) {
-		zeroTailLanesNCHWc(outFlat, B, C, H, W, cBlk)
+		zeroTailLanesNCHWc(backend, outFlat, B, C, H, W, cBlk)
 	}
 	return outBuf, nil
+}
+
+type nchwcConcatPiece struct {
+	branchIdx int
+	srcBlock  int
+	srcLane   int
+	dstLane   int
+	count     int
+}
+
+type nchwcConcatBlockPlan struct {
+	pieces    []nchwcConcatPiece
+	validC    int
+	wholeCopy bool
+}
+
+func buildConcatBlockPlans(branchCs []int, cBlk int) []nchwcConcatBlockPlan {
+	totalC := 0
+	for _, c := range branchCs {
+		totalC += c
+	}
+	outCBlocks := nchwcBlocks(totalC, cBlk)
+	plans := make([]nchwcConcatBlockPlan, outCBlocks)
+
+	brIdx := 0
+	brCh := 0
+	for ob := range outCBlocks {
+		remInBlock := min(cBlk, totalC-ob*cBlk)
+		dstLane := 0
+		var pieces []nchwcConcatPiece
+		for dstLane < remInBlock {
+			for brIdx < len(branchCs) && brCh >= branchCs[brIdx] {
+				brIdx++
+				brCh = 0
+			}
+			srcBlock := brCh / cBlk
+			srcLane := brCh % cBlk
+			availInSrcBlock := min(branchCs[brIdx]-brCh, cBlk-srcLane)
+			take := min(remInBlock-dstLane, availInSrcBlock)
+			pieces = append(pieces, nchwcConcatPiece{
+				branchIdx: brIdx,
+				srcBlock:  srcBlock,
+				srcLane:   srcLane,
+				dstLane:   dstLane,
+				count:     take,
+			})
+			brCh += take
+			dstLane += take
+		}
+		whole := len(pieces) == 1 && pieces[0].count == cBlk && pieces[0].srcLane == 0 && pieces[0].dstLane == 0
+		plans[ob] = nchwcConcatBlockPlan{
+			pieces:    pieces,
+			validC:    remInBlock,
+			wholeCopy: whole,
+		}
+	}
+	return plans
 }
 
 type nchwcConcatData struct {
 	cBlk         int
 	logicalShape shapes.Shape
 	branchCs     []int
+	plans        []nchwcConcatBlockPlan
 }
 
 func execConcatNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, _ []bool) (*gobackend.Buffer, error) {
@@ -360,39 +419,112 @@ func execConcatNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 		return nil, err
 	}
 	outFlat := outBuf.Flat.([]float32)
-	outBatchStride := outCBlocks * hw * cBlk
+	blockElems := hw * cBlk
+	outBatchStride := outCBlocks * blockElems
 
-	type copyTask struct {
-		b          int
-		branchIdx  int
-		dstBlockOf int
+	numBranches := len(d.branchCs)
+	srcFlats := make([][]float32, numBranches)
+	srcBatchStrides := make([]int, numBranches)
+	for brIdx, brC := range d.branchCs {
+		srcFlats[brIdx] = inputs[brIdx].Flat.([]float32)
+		srcBatchStrides[brIdx] = nchwcBlocks(brC, cBlk) * blockElems
 	}
-	tasks := make([]copyTask, 0, B*len(d.branchCs))
-	for b := range B {
-		cbOff := 0
-		for brIdx, brC := range d.branchCs {
-			tasks = append(tasks, copyTask{b: b, branchIdx: brIdx, dstBlockOf: cbOff})
-			cbOff += brC / cBlk
+
+	pStrips := 1
+	if B*outCBlocks < 32 && hw >= 1024 {
+		pStrips = 4
+	}
+	stripLen := (hw + pStrips - 1) / pStrips
+	totalTasks := B * outCBlocks * pStrips
+
+	runTask := func(taskIdx int) {
+		bo := taskIdx / pStrips
+		ps := taskIdx % pStrips
+		pStart := ps * stripLen
+		if pStart >= hw {
+			return
+		}
+		pEnd := min(pStart+stripLen, hw)
+		b := bo / outCBlocks
+		ob := bo % outCBlocks
+		plan := &d.plans[ob]
+		dstBase := b*outBatchStride + ob*blockElems
+
+		if plan.wholeCopy {
+			pc := plan.pieces[0]
+			srcBase := b*srcBatchStrides[pc.branchIdx] + pc.srcBlock*blockElems
+			copy(outFlat[dstBase+pStart*cBlk:dstBase+pEnd*cBlk], srcFlats[pc.branchIdx][srcBase+pStart*cBlk:srcBase+pEnd*cBlk])
+			return
+		}
+
+		nPix := pEnd - pStart
+		if nPix == 0 {
+			return
+		}
+
+		// Fast path for 2-piece half-block splice (e.g. Concat(24, 24) at cBlk=16 -> 8+8,
+		// or Concat(12, 12) at cBlk=8 -> 4+4).
+		if len(plan.pieces) == 2 && plan.validC == cBlk {
+			p0, p1 := plan.pieces[0], plan.pieces[1]
+			src0 := srcFlats[p0.branchIdx]
+			src1 := srcFlats[p1.branchIdx]
+			s0Base := b*srcBatchStrides[p0.branchIdx] + p0.srcBlock*blockElems + pStart*cBlk + p0.srcLane
+			s1Base := b*srcBatchStrides[p1.branchIdx] + p1.srcBlock*blockElems + pStart*cBlk + p1.srcLane
+			dBase := dstBase + pStart*cBlk
+			if cBlk == 16 && p0.count == 8 && p1.count == 8 {
+				s0Ptr := unsafe.Pointer(&src0[s0Base])
+				s1Ptr := unsafe.Pointer(&src1[s1Base])
+				dPtr := unsafe.Pointer(&outFlat[dBase])
+				var off uintptr
+				for range nPix {
+					*(*[8]float32)(unsafe.Add(dPtr, off)) = *(*[8]float32)(unsafe.Add(s0Ptr, off))
+					*(*[8]float32)(unsafe.Add(dPtr, off+32)) = *(*[8]float32)(unsafe.Add(s1Ptr, off))
+					off += 64
+				}
+				return
+			}
+			if cBlk == 8 && p0.count == 4 && p1.count == 4 {
+				s0Ptr := unsafe.Pointer(&src0[s0Base])
+				s1Ptr := unsafe.Pointer(&src1[s1Base])
+				dPtr := unsafe.Pointer(&outFlat[dBase])
+				var off uintptr
+				for range nPix {
+					*(*[4]float32)(unsafe.Add(dPtr, off)) = *(*[4]float32)(unsafe.Add(s0Ptr, off))
+					*(*[4]float32)(unsafe.Add(dPtr, off+16)) = *(*[4]float32)(unsafe.Add(s1Ptr, off))
+					off += 32
+				}
+				return
+			}
+			c0, c1 := p0.count, p1.count
+			for i := range nPix {
+				px := i * cBlk
+				copy(outFlat[dBase+px:dBase+px+c0], src0[s0Base+px:s0Base+px+c0])
+				copy(outFlat[dBase+px+c0:dBase+px+c0+c1], src1[s1Base+px:s1Base+px+c1])
+			}
+			return
+		}
+
+		// General k-piece splice + inline tail-lane zeroing.
+		for p := pStart; p < pEnd; p++ {
+			dstPx := dstBase + p*cBlk
+			for _, pc := range plan.pieces {
+				srcPx := b*srcBatchStrides[pc.branchIdx] + pc.srcBlock*blockElems + p*cBlk + pc.srcLane
+				copy(outFlat[dstPx+pc.dstLane:dstPx+pc.dstLane+pc.count], srcFlats[pc.branchIdx][srcPx:srcPx+pc.count])
+			}
+			if plan.validC < cBlk {
+				clear(outFlat[dstPx+plan.validC : dstPx+cBlk])
+			}
 		}
 	}
 
-	runTask := func(t copyTask) {
-		brBlocks := d.branchCs[t.branchIdx] / cBlk
-		brElems := brBlocks * hw * cBlk
-		srcFlat := inputs[t.branchIdx].Flat.([]float32)
-		srcOff := t.b * brElems
-		dstOff := t.b*outBatchStride + t.dstBlockOf*hw*cBlk
-		copy(outFlat[dstOff:dstOff+brElems], srcFlat[srcOff:srcOff+brElems])
-	}
-
-	if backend.Scheduler != nil && len(tasks) > 1 {
-		backend.Scheduler.ParallelizeChunks(len(tasks), 1, func(start, end int) {
-			for i := start; i < end; i++ {
-				runTask(tasks[i])
+	if backend.Scheduler != nil && totalTasks > 1 {
+		backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(start, end int) {
+			for t := start; t < end; t++ {
+				runTask(t)
 			}
 		})
 	} else {
-		for _, t := range tasks {
+		for t := range totalTasks {
 			runTask(t)
 		}
 	}
@@ -514,8 +646,10 @@ func execReduceWindowNCHWc(backend *gobackend.Backend, node *gobackend.Node, inp
 			runPlane(p)
 		}
 	}
-	if C%cBlk != 0 && d.reductionType != compute.ReduceOpSum {
-		zeroTailLanesNCHWc(outFlat, B, C, outH, outW, cBlk)
+	mayHaveEmptyWindow := d.padTop >= d.winH || d.padLeft >= d.winW ||
+		(outH-1)*d.strideH-d.padTop >= inH || (outW-1)*d.strideW-d.padLeft >= inW
+	if C%cBlk != 0 && d.reductionType != compute.ReduceOpSum && mayHaveEmptyWindow {
+		zeroTailLanesNCHWc(backend, outFlat, B, C, outH, outW, cBlk)
 	}
 	return outBuf, nil
 }

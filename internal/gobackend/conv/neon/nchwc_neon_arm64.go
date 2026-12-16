@@ -6,9 +6,7 @@ package neon
 
 import (
 	"simd/archsimd"
-	"unsafe"
 
-	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/conv"
 )
@@ -72,72 +70,6 @@ func reduceSumBlockNCHW8cNEON(plane, out []float32, validC, hw int) {
 	accLo.StoreArray((*[4]float32)(tmp[0:4]))
 	accHi.StoreArray((*[4]float32)(tmp[4:8]))
 	copy(out[:validC], tmp[:validC])
-}
-
-func reduceWindowPlaneNCHW8cNEON(
-	inP, outP []float32,
-	inH, inW, outH, outW, winH, winW, strideH, strideW, padTop, padLeft int,
-	redType compute.ReduceOpType, initVal float32,
-) {
-	if outH <= 0 || outW <= 0 || inH <= 0 || inW <= 0 {
-		return
-	}
-	inPtr := unsafe.Pointer(unsafe.SliceData(inP))
-	outPtr := unsafe.Pointer(unsafe.SliceData(outP))
-	inRowBytes := uintptr(inW) * 32
-	outRowBytes := uintptr(outW) * 32
-	vInit := archsimd.BroadcastFloat32x4(initVal)
-
-	for outY := range outH {
-		inY0 := outY*strideH - padTop
-		wyStart := max(0, -inY0)
-		wyEnd := min(winH, inH-inY0)
-		outRowOff := uintptr(outY) * outRowBytes
-		for outX := range outW {
-			inX0 := outX*strideW - padLeft
-			wxStart := max(0, -inX0)
-			wxEnd := min(winW, inW-inX0)
-			accLo, accHi := vInit, vInit
-			switch redType {
-			case compute.ReduceOpMax:
-				for wy := wyStart; wy < wyEnd; wy++ {
-					rowOff := uintptr(inY0+wy) * inRowBytes
-					for wx := wxStart; wx < wxEnd; wx++ {
-						off := rowOff + uintptr(inX0+wx)*32
-						vLo := archsimd.LoadFloat32x4Array((*[4]float32)(unsafe.Add(inPtr, off)))
-						vHi := archsimd.LoadFloat32x4Array((*[4]float32)(unsafe.Add(inPtr, off+16)))
-						accLo = vLo.IfElse(vLo.NotEqual(vLo), accLo.Max(vLo))
-						accHi = vHi.IfElse(vHi.NotEqual(vHi), accHi.Max(vHi))
-					}
-				}
-			case compute.ReduceOpMin:
-				for wy := wyStart; wy < wyEnd; wy++ {
-					rowOff := uintptr(inY0+wy) * inRowBytes
-					for wx := wxStart; wx < wxEnd; wx++ {
-						off := rowOff + uintptr(inX0+wx)*32
-						vLo := archsimd.LoadFloat32x4Array((*[4]float32)(unsafe.Add(inPtr, off)))
-						vHi := archsimd.LoadFloat32x4Array((*[4]float32)(unsafe.Add(inPtr, off+16)))
-						accLo = vLo.IfElse(vLo.NotEqual(vLo), accLo.Min(vLo))
-						accHi = vHi.IfElse(vHi.NotEqual(vHi), accHi.Min(vHi))
-					}
-				}
-			default: // Sum
-				for wy := wyStart; wy < wyEnd; wy++ {
-					rowOff := uintptr(inY0+wy) * inRowBytes
-					for wx := wxStart; wx < wxEnd; wx++ {
-						off := rowOff + uintptr(inX0+wx)*32
-						vLo := archsimd.LoadFloat32x4Array((*[4]float32)(unsafe.Add(inPtr, off)))
-						vHi := archsimd.LoadFloat32x4Array((*[4]float32)(unsafe.Add(inPtr, off+16)))
-						accLo = accLo.Add(vLo)
-						accHi = accHi.Add(vHi)
-					}
-				}
-			}
-			dOff := outRowOff + uintptr(outX)*32
-			accLo.StoreArray((*[4]float32)(unsafe.Add(outPtr, dOff)))
-			accHi.StoreArray((*[4]float32)(unsafe.Add(outPtr, dOff+16)))
-		}
-	}
 }
 
 func convNCHW8cStemRowNEON(

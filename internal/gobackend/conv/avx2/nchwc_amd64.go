@@ -6,9 +6,7 @@ package avx2
 
 import (
 	"simd/archsimd"
-	"unsafe"
 
-	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/conv"
 )
@@ -67,61 +65,6 @@ func reduceSumBlockNCHW8cAVX2(plane, out []float32, validC, hw int) {
 	var tmp [8]float32
 	acc.StoreArray(&tmp)
 	copy(out[:validC], tmp[:validC])
-}
-
-func reduceWindowPlaneNCHW8cAVX2(
-	inP, outP []float32,
-	inH, inW, outH, outW, winH, winW, strideH, strideW, padTop, padLeft int,
-	redType compute.ReduceOpType, initVal float32,
-) {
-	if outH <= 0 || outW <= 0 || inH <= 0 || inW <= 0 {
-		return
-	}
-	inPtr := unsafe.Pointer(unsafe.SliceData(inP))
-	outPtr := unsafe.Pointer(unsafe.SliceData(outP))
-	inRowBytes := uintptr(inW) * 32
-	outRowBytes := uintptr(outW) * 32
-	vInit := archsimd.BroadcastFloat32x8(initVal)
-
-	for outY := range outH {
-		inY0 := outY*strideH - padTop
-		wyStart := max(0, -inY0)
-		wyEnd := min(winH, inH-inY0)
-		outRowOff := uintptr(outY) * outRowBytes
-		for outX := range outW {
-			inX0 := outX*strideW - padLeft
-			wxStart := max(0, -inX0)
-			wxEnd := min(winW, inW-inX0)
-			acc := vInit
-			switch redType {
-			case compute.ReduceOpMax:
-				for wy := wyStart; wy < wyEnd; wy++ {
-					rowOff := uintptr(inY0+wy) * inRowBytes
-					for wx := wxStart; wx < wxEnd; wx++ {
-						v := archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(inPtr, rowOff+uintptr(inX0+wx)*32)))
-						acc = v.IfElse(v.IsNaN(), acc.Max(v))
-					}
-				}
-			case compute.ReduceOpMin:
-				for wy := wyStart; wy < wyEnd; wy++ {
-					rowOff := uintptr(inY0+wy) * inRowBytes
-					for wx := wxStart; wx < wxEnd; wx++ {
-						v := archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(inPtr, rowOff+uintptr(inX0+wx)*32)))
-						acc = v.IfElse(v.IsNaN(), acc.Min(v))
-					}
-				}
-			default: // Sum
-				for wy := wyStart; wy < wyEnd; wy++ {
-					rowOff := uintptr(inY0+wy) * inRowBytes
-					for wx := wxStart; wx < wxEnd; wx++ {
-						v := archsimd.LoadFloat32x8Array((*[8]float32)(unsafe.Add(inPtr, rowOff+uintptr(inX0+wx)*32)))
-						acc = acc.Add(v)
-					}
-				}
-			}
-			acc.StoreArray((*[8]float32)(unsafe.Add(outPtr, outRowOff+uintptr(outX)*32)))
-		}
-	}
 }
 
 func convNCHW8cStemRowAVX2(

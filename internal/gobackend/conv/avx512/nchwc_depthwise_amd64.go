@@ -11,6 +11,29 @@ import (
 	"github.com/gomlx/compute/internal/gobackend/conv"
 )
 
+type nchwcDW3x3PlaneArgs struct {
+	R0Ptr      unsafe.Pointer
+	R1Ptr      unsafe.Pointer
+	R2Ptr      unsafe.Pointer
+	WPtr       unsafe.Pointer
+	OutPtr     unsafe.Pointer
+	BiasPtr    unsafe.Pointer
+	ResPtr     unsafe.Pointer
+	Count      int64
+	NumRows    int64
+	InRowStep  int64
+	OutRowStep int64
+	Flags      int64
+	ClampMin   float32
+	ClampMax   float32
+}
+
+//go:noescape
+func convNCHW16cDW3x3PlaneS1AVX512Asm(args *nchwcDW3x3PlaneArgs)
+
+//go:noescape
+func convNCHW16cDW3x3PlaneS2AVX512Asm(args *nchwcDW3x3PlaneArgs)
+
 func convNCHW16cDepthwisePlaneAVX512(
 	inPlane, wBlock, outPlane []float32,
 	inH, inW, outH, outW, yStart, yEnd, kH, kW, strideH, strideW, padTop, padLeft int,
@@ -75,11 +98,22 @@ func convNCHW16cDepthwise3x3PlaneAVX512(
 	inRowStride := inW * 16
 	outRowStride := outW * 16
 	inPtr := unsafe.Pointer(unsafe.SliceData(inPlane))
+	wPtr := unsafe.Pointer(unsafe.SliceData(wBlock))
 	outPtr := unsafe.Pointer(unsafe.SliceData(outPlane))
-	var resPtr unsafe.Pointer
+	var biasPtr, resPtr unsafe.Pointer
+	if len(biasBlock) > 0 {
+		biasPtr = unsafe.Pointer(unsafe.SliceData(biasBlock))
+	}
 	if hasRes {
 		resPtr = unsafe.Pointer(unsafe.SliceData(resPlane))
 	}
+
+	var planeArgs nchwcDW3x3PlaneArgs
+	planeArgs.WPtr = wPtr
+	planeArgs.BiasPtr = biasPtr
+	planeArgs.Flags = flags
+	planeArgs.ClampMin = clampMin
+	planeArgs.ClampMax = clampMax
 
 	storeEp := func(acc archsimd.Float32x16, outOff int) {
 		bOff := uintptr(outOff) * 4
@@ -136,141 +170,70 @@ func convNCHW16cDepthwise3x3PlaneAVX512(
 		storeEp(acc, outOff)
 	}
 
-	for outY := yStart; outY < yEnd; outY++ {
+	// Compute interior Y range [yIntStart, yIntEnd) within [yStart, yEnd).
+	yIntStart := yStart
+	if padTop > 0 {
+		yIntStart = max(yStart, min(yEnd, (padTop+strideH-1)/strideH))
+	}
+	limitY := inH - 3 + padTop
+	yIntEnd := yIntStart
+	if limitY >= 0 {
+		yIntEnd = max(yIntStart, min(yEnd, limitY/strideH+1))
+	}
+
+	// Top border rows.
+	for outY := yStart; outY < yIntStart; outY++ {
 		inY0 := outY*strideH - padTop
 		outRowOff := outY * outRowStride
-		if inY0 < 0 || inY0+3 > inH {
-			for outX := range outW {
-				borderPixel(inY0, outX, outRowOff+outX*16)
-			}
-			continue
-		}
-
-		r0 := inY0 * inRowStride
-		r1 := (inY0 + 1) * inRowStride
-		r2 := (inY0 + 2) * inRowStride
-
-		for outX := 0; outX < xIntStart; outX++ {
+		for outX := range outW {
 			borderPixel(inY0, outX, outRowOff+outX*16)
 		}
+	}
 
-		outX := xIntStart
-		if strideW == 1 {
-			for ; outX+4 <= xIntEnd; outX += 4 {
-				x0 := (outX - padLeft) * 16
-				pB := uintptr(r0+x0) * 4
-				p0 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB)))
-				p1 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+64)))
-				p2 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+128)))
-				p3 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+192)))
-				p4 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+256)))
-				p5 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+320)))
-				a0 := p2.MulAdd(w02, p1.MulAdd(w01, p0.MulAdd(w00, vInit)))
-				a1 := p3.MulAdd(w02, p2.MulAdd(w01, p1.MulAdd(w00, vInit)))
-				a2 := p4.MulAdd(w02, p3.MulAdd(w01, p2.MulAdd(w00, vInit)))
-				a3 := p5.MulAdd(w02, p4.MulAdd(w01, p3.MulAdd(w00, vInit)))
-
-				pB = uintptr(r1+x0) * 4
-				p0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB)))
-				p1 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+64)))
-				p2 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+128)))
-				p3 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+192)))
-				p4 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+256)))
-				p5 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+320)))
-				a0 = p2.MulAdd(w12, p1.MulAdd(w11, p0.MulAdd(w10, a0)))
-				a1 = p3.MulAdd(w12, p2.MulAdd(w11, p1.MulAdd(w10, a1)))
-				a2 = p4.MulAdd(w12, p3.MulAdd(w11, p2.MulAdd(w10, a2)))
-				a3 = p5.MulAdd(w12, p4.MulAdd(w11, p3.MulAdd(w10, a3)))
-
-				pB = uintptr(r2+x0) * 4
-				p0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB)))
-				p1 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+64)))
-				p2 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+128)))
-				p3 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+192)))
-				p4 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+256)))
-				p5 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+320)))
-				a0 = p2.MulAdd(w22, p1.MulAdd(w21, p0.MulAdd(w20, a0)))
-				a1 = p3.MulAdd(w22, p2.MulAdd(w21, p1.MulAdd(w20, a1)))
-				a2 = p4.MulAdd(w22, p3.MulAdd(w21, p2.MulAdd(w20, a2)))
-				a3 = p5.MulAdd(w22, p4.MulAdd(w21, p3.MulAdd(w20, a3)))
-
-				off := outRowOff + outX*16
-				storeEp(a0, off)
-				storeEp(a1, off+16)
-				storeEp(a2, off+32)
-				storeEp(a3, off+48)
+	// Interior rows: single assembly call for the entire interior rectangle!
+	if nRows := yIntEnd - yIntStart; nRows > 0 {
+		if nInt := xIntEnd - xIntStart; nInt > 0 {
+			inY0 := yIntStart*strideH - padTop
+			x0 := (xIntStart*strideW - padLeft) * 16
+			outIntOff := uintptr(yIntStart*outRowStride+xIntStart*16) * 4
+			planeArgs.R0Ptr = unsafe.Add(inPtr, uintptr(inY0*inRowStride+x0)*4)
+			planeArgs.R1Ptr = unsafe.Add(inPtr, uintptr((inY0+1)*inRowStride+x0)*4)
+			planeArgs.R2Ptr = unsafe.Add(inPtr, uintptr((inY0+2)*inRowStride+x0)*4)
+			planeArgs.OutPtr = unsafe.Add(outPtr, outIntOff)
+			if hasRes {
+				planeArgs.ResPtr = unsafe.Add(resPtr, outIntOff)
+			} else {
+				planeArgs.ResPtr = nil
 			}
-		} else {
-			for ; outX+4 <= xIntEnd; outX += 4 {
-				x0 := (outX*2 - padLeft) * 16
-				pB := uintptr(r0+x0) * 4
-				p0 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB)))
-				p1 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+64)))
-				p2 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+128)))
-				a0 := p2.MulAdd(w02, p1.MulAdd(w01, p0.MulAdd(w00, vInit)))
-				p3 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+192)))
-				p4 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+256)))
-				a1 := p4.MulAdd(w02, p3.MulAdd(w01, p2.MulAdd(w00, vInit)))
-				p5 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+320)))
-				p6 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+384)))
-				a2 := p6.MulAdd(w02, p5.MulAdd(w01, p4.MulAdd(w00, vInit)))
-				p7 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+448)))
-				p8 := archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+512)))
-				a3 := p8.MulAdd(w02, p7.MulAdd(w01, p6.MulAdd(w00, vInit)))
-
-				pB = uintptr(r1+x0) * 4
-				p0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB)))
-				p1 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+64)))
-				p2 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+128)))
-				a0 = p2.MulAdd(w12, p1.MulAdd(w11, p0.MulAdd(w10, a0)))
-				p3 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+192)))
-				p4 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+256)))
-				a1 = p4.MulAdd(w12, p3.MulAdd(w11, p2.MulAdd(w10, a1)))
-				p5 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+320)))
-				p6 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+384)))
-				a2 = p6.MulAdd(w12, p5.MulAdd(w11, p4.MulAdd(w10, a2)))
-				p7 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+448)))
-				p8 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+512)))
-				a3 = p8.MulAdd(w12, p7.MulAdd(w11, p6.MulAdd(w10, a3)))
-
-				pB = uintptr(r2+x0) * 4
-				p0 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB)))
-				p1 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+64)))
-				p2 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+128)))
-				a0 = p2.MulAdd(w22, p1.MulAdd(w21, p0.MulAdd(w20, a0)))
-				p3 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+192)))
-				p4 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+256)))
-				a1 = p4.MulAdd(w22, p3.MulAdd(w21, p2.MulAdd(w20, a1)))
-				p5 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+320)))
-				p6 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+384)))
-				a2 = p6.MulAdd(w22, p5.MulAdd(w21, p4.MulAdd(w20, a2)))
-				p7 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+448)))
-				p8 = archsimd.LoadFloat32x16Array((*[16]float32)(unsafe.Add(inPtr, pB+512)))
-				a3 = p8.MulAdd(w22, p7.MulAdd(w21, p6.MulAdd(w20, a3)))
-
-				off := outRowOff + outX*16
-				storeEp(a0, off)
-				storeEp(a1, off+16)
-				storeEp(a2, off+32)
-				storeEp(a3, off+48)
+			planeArgs.Count = int64(nInt)
+			planeArgs.NumRows = int64(nRows)
+			planeArgs.InRowStep = int64((strideH*inW - nInt*strideW) * 16 * 4)
+			planeArgs.OutRowStep = int64((outW - nInt) * 16 * 4)
+			if strideW == 1 {
+				convNCHW16cDW3x3PlaneS1AVX512Asm(&planeArgs)
+			} else {
+				convNCHW16cDW3x3PlaneS2AVX512Asm(&planeArgs)
 			}
 		}
-
-		for ; outX < xIntEnd; outX++ {
-			x0 := (outX*strideW - padLeft) * 16
-			acc := archsimd.LoadFloat32x16(inPlane[r0+x0:]).MulAdd(w00, vInit)
-			acc = archsimd.LoadFloat32x16(inPlane[r0+x0+16:]).MulAdd(w01, acc)
-			acc = archsimd.LoadFloat32x16(inPlane[r0+x0+32:]).MulAdd(w02, acc)
-			acc = archsimd.LoadFloat32x16(inPlane[r1+x0:]).MulAdd(w10, acc)
-			acc = archsimd.LoadFloat32x16(inPlane[r1+x0+16:]).MulAdd(w11, acc)
-			acc = archsimd.LoadFloat32x16(inPlane[r1+x0+32:]).MulAdd(w12, acc)
-			acc = archsimd.LoadFloat32x16(inPlane[r2+x0:]).MulAdd(w20, acc)
-			acc = archsimd.LoadFloat32x16(inPlane[r2+x0+16:]).MulAdd(w21, acc)
-			acc = archsimd.LoadFloat32x16(inPlane[r2+x0+32:]).MulAdd(w22, acc)
-			storeEp(acc, outRowOff+outX*16)
+		if xIntStart > 0 || xIntEnd < outW {
+			for outY := yIntStart; outY < yIntEnd; outY++ {
+				inY0 := outY*strideH - padTop
+				outRowOff := outY * outRowStride
+				for outX := 0; outX < xIntStart; outX++ {
+					borderPixel(inY0, outX, outRowOff+outX*16)
+				}
+				for outX := xIntEnd; outX < outW; outX++ {
+					borderPixel(inY0, outX, outRowOff+outX*16)
+				}
+			}
 		}
+	}
 
-		for ; outX < outW; outX++ {
+	// Bottom border rows.
+	for outY := yIntEnd; outY < yEnd; outY++ {
+		inY0 := outY*strideH - padTop
+		outRowOff := outY * outRowStride
+		for outX := range outW {
 			borderPixel(inY0, outX, outRowOff+outX*16)
 		}
 	}

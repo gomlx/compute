@@ -817,3 +817,41 @@ Extended the parameterized `NCHWc` layout pipeline to ARM64 (both pure NEON `cBl
 | `MobileNetV2_IRB_Downsample:16x16x112x112` | `13.40 ms` | **`9.73 ms`** | **1.38×** |
 | `Conv3x3_S1_4x:16x48x72x72` | `10.38 ms` (`4.76 MB`) | **`10.06 ms` (`93 KB`, `1,367 GF/s`)** | `1.03×` (`51×` less mem) |
 
+### Phase 5c: Unaligned-`C` `Concat`, Separable `ReduceWindow`, Plane-Looping `DW3×3` Assembly & SIMD `Parameter` Weight Packing
+
+#### Changes Made
+- **Unaligned-`C` `Concatenate` & `Concat→1×1` in `NCHWc`** (`conv/nchwc.go`, `conv/nchwc_ops.go`, `conv/nchwc_pass.go`):
+  - Removed the `C % cBlk == 0` gate on both standalone `OpTypeConcatenate(axis=1)` and fused `nchwcKindConcat1x1`.
+  - For `nchwcKindConcat1x1`: `packKernelConcat1x1NCHWc` packs each branch's slice of the `1×1` kernel on a fresh `icBlock` boundary with zero-padded tail lanes, requiring zero input copy or kernel changes across AVX-512, AVX2, ARM64 NEON, and ARM64 SME.
+  - For standalone `Concatenate(axis=1)`: precomputes per-output-block `buildConcatBlockPlans` at compile time (`wholeCopy` for aligned blocks, 2-piece half-block `[8]float32`/`[4]float32` fast paths for `Concat(24,24)` at `cBlk=16` / `Concat(12,12)` at `cBlk=8`, and general `k`-piece splice with inline tail-lane zeroing).
+- **Separable `2×2`/`3×3` NaN-preserving `ReduceWindow` + parallel `zeroTailLanesNCHWc`** (`avx512/nchwc_reducewin_amd64.go`, `avx2/nchwc_reducewin_amd64.go`, `neon/nchwc_reducewin_arm64.go`, `nchwc_ops.go`):
+  - Replaced nested per-pixel `wy/wx` loops with 4-pixel-unrolled separable vertical-then-horizontal `2×2`/`3×3` interior paths for `Max` (NaN-preserving via `b.IfElse(b.IsNaN(), a.Max(b))`) and `Sum`, cutting `PP-OCRv6`'s `ReduceWindow([16, 24, 112, 112])` from `1.5ms → <290µs` (`>5×`).
+  - Parallelized `zeroTailLanesNCHWc` across batches and skipped it in `execReduceWindowNCHWc` whenever every output window overlaps the input (since input tail lanes are already `0`).
+- **Plane-looping `3×3` depthwise assembly (`AVX-512` & `AVX2`)** (`avx512/nchwc_dw3x3_amd64.s`, `avx2/nchwc_dw3x3_amd64.s`):
+  - Single-call plane-strip interior kernels (`8/4/1`-pixel unrolled AVX-512 in 22 ZMMs; `4/1`-pixel unrolled AVX2 in 16 YMMs), zero stack spills, non-destructive `VFMADD231PS`, loading the 9 weights & bias once per plane strip with a single `VZEROUPPER`.
+- **SIMD `Parameter` weight packing** (`conv/nchwc.go`):
+  - Reused `ks.ReorderTo` directly for `1×1` kernel packing (`packKernelStandardNCHWc` & aligned-prefix `packKernelConcat1x1NCHWc`), as `[ocValid, inC] → [inC, cBlk]` is bit-identical to `NCHW → NCHWc` block reorder across AVX-512 (`16×16` `VPERMI2PS`), AVX2 (`8×8`), and ARM64 NEON (`4×4` asm).
+  - Reordered `kH×kW > 1` packing to `oc`-outer / `ic`-middle / `kPos`-inner for sequential `w` reads into L1D-hot `dst`, and lowered the parallelization threshold to `ocBlocks >= 2 && elems >= 16384`.
+
+#### Results
+- **AMD Ryzen 9 9950X3D (AVX-512 `NCHW16c`, `-limit=512 -batch=16 -warmup=5 -preload`, 16/16 ArgMax parity vs `onnx:cpu` on all 6 models)**:
+  - `PP-OCRv6_small_det_onnx`: `1.087s` (`471 img/s`) → **`987ms` (`519.0 img/s`)** (**`+10.2%`**, **`1.15×` faster than ORT** `1.137s`).
+  - `bwbrook/tasmania-mewc-hgnetv2-b4`: `2.506s` (`204 img/s`) → **`2.371s` (`215.9 img/s`)** (**`+5.7%`**, **`1.10×` faster than ORT** `2.619s`).
+  - `onnx-community/mobilenetv3_small_100`: `176ms` → **`174ms` (`2,945 img/s`)** (**`1.24×` faster than ORT**).
+- **Apple M6 (`pea`, SME `NCHW16c`, `-limit=128 -batch=16 -preload`)**:
+  - `PP-OCRv6_small_det_onnx`: `419ms` (`305.4 img/s`) → **`324ms` (`395.5 img/s`)** (**`+29.5%`**, **`2.65×`** over pre-NCHWc SME baseline `859ms`).
+- **Intel Core i9-12900K (`wallabi`, native AVX2 `NCHW8c`)**:
+  - `DW3x3_S1_4x:16x384x14x14`: `329 µs` → **`276.1 µs` (`314.0 GF/s`)** (**`+19.2%`**, **`8.18×`** over pre-NCHWc baseline).
+  - `DW3x3_S1_4x:16x144x56x56`: `9.04 ms` → **`8.09 ms`** (**`+11.7%`**, **`6.23×`** over baseline).
+  - `DW3x3_S1_4x:16x32x112x112`: `7.22 ms` → **`6.53 ms`** (**`+10.5%`**, **`4.09×`** over baseline).
+  - `MobileNetV2_IRB_Residual_2x`: `9.33 ms` → **`8.48 ms`** (**`+10.0%`**, **`3.43×`** over baseline).
+
+#### Key Architectural Finding on `MobileNetV2` (`batch=16` vs `onnx:cpu` on Dual-CCD Ryzen 9 9950X3D)
+Benchmarking `onnx-community/mobilenet_v2_1.0_224` across batch sizes and CCD pinning isolated the exact cause of the remaining `batch=16` gap (`857` vs `1,198 img/s`):
+- **`batch=1`**: `go` is **`1.78×` faster** than `onnx:cpu` (`842.0` vs `473.2 img/s`).
+- **`batch=4`**: `go` is **`1.12×` faster** than `onnx:cpu` (`1,086.5` vs `972.0 img/s`).
+- **`batch=16` on CCD1 alone (8 cores, regular 32 MiB L3)**: `go` is **`1.34×` faster** than `onnx:cpu` (`857.6` vs `640.2 img/s`).
+- **`batch=16` on CCD0 alone (8 cores, 96 MiB 3D V-Cache)**: `go` jumps **`+26%`** to **`1,080.4 img/s`** (`14.81ms`, vs ORT `1,287 img/s` / `12.43ms`).
+- **Root cause**: On `batch=16`, MobileNetV2's early `[16, 96, 112, 112]` (`77 MB`) tensor + `gobackend`'s per-size-bucket `bufferPools` (`~220+ MB` distinct physical pages across buckets) exceeds L3 and evicts the `77 MB` buffer to DDR5 DRAM every batch (`16→96` + `DW3×3 s=2` jumps from `2.83ms` in L3-hot `MobileNetV2_IRB_Downsample` to `5.42ms` in full MobileNetV2), while unpinned 16-core guided work-stealing bounces chunks across the dual-CCD Infinity Fabric. A future compile-time activation **buffer arena** (aliasing non-overlapping lifetimes into a single `~96 MiB` slab like ORT's `BFCArena` / XLA buffer assignment) is the primary path to close this remaining gap and cut Peak MaxRSS.
+
+
