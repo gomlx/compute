@@ -26,6 +26,10 @@ type reduceWindowNode struct {
 	paddings                                                   [][2]int
 }
 
+func (r *reduceWindowNode) ReduceWindowConfig() (compute.ReduceOpType, []int, []int, []int, []int, [][2]int) {
+	return r.reductionType, r.windowDimensions, r.strides, r.inputDilations, r.windowDilations, r.paddings
+}
+
 // EqualNodeData implements nodeDataComparable for reduceWindowNode.
 func (r *reduceWindowNode) EqualNodeData(other gobackend.NodeDataComparable) bool {
 	o := other.(*reduceWindowNode)

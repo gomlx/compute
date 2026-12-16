@@ -199,6 +199,33 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		}
 	}
 
+	// Run optional internal layout optimization pass (e.g., NCHW16c blocked-channel layout
+	// propagation for Float32 2D vision convolution subgraphs).
+	if layoutOptimizationPass != nil && layoutOptimizationPass(fe) {
+		if err := f.DAGSort(); err != nil {
+			return nil, errors.WithMessage(err, "DAG sorting after layout optimization pass failed")
+		}
+		numNodesToProcess = 0
+		for _, output := range f.Outputs {
+			numNodesToProcess = max(numNodesToProcess, output.Index+1)
+		}
+		fe.NumNodesToProcess = numNodesToProcess
+		fe.NumUses = make([]int, numNodesToProcess)
+		fe.Dependents = make([][]int, numNodesToProcess)
+		fe.MaxInputs = 0
+		for nodeIdx := range numNodesToProcess {
+			node := f.Nodes[nodeIdx]
+			totalCaptured := 0
+			for _, closureCaptures := range node.CapturedInputs {
+				totalCaptured += len(closureCaptures)
+			}
+			fe.MaxInputs = max(fe.MaxInputs, len(node.Inputs)+totalCaptured)
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
+
 	// Fuse sibling FusedDense / FusedQuantizedDense projections sharing the same activation
 	// input x (e.g., gate_proj + up_proj, or q_proj + k_proj + v_proj) into a single
 	// multi-output node so LHS is read/packed/quantized once and M<=6 decode runs all
@@ -1005,6 +1032,14 @@ type ConvPostOpFusionTarget interface {
 type ConvConcatInputFusionTarget interface {
 	CanFuseConvConcatInput(concatShape, kernelShape, outShape shapes.Shape) bool
 	WithFusedConvConcatInput(extraStartIdx, extraCount int) any
+}
+
+var layoutOptimizationPass func(fe *FunctionExecutable) bool
+
+// RegisterLayoutOptimizationPass registers an optional compile-time graph pass (such as
+// NCHW16c blocked-channel layout propagation) that runs after Conv post-op and concat fusions.
+func RegisterLayoutOptimizationPass(fn func(fe *FunctionExecutable) bool) {
+	layoutOptimizationPass = fn
 }
 
 func isNCHWChannelBiasShape(biasShape, convOutShape shapes.Shape) bool {
@@ -2048,6 +2083,19 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		result, err := backend.GetBuffer(node.Shape)
 		if err != nil {
 			return err
+		}
+		execBuf.results[nodeIdx] = result
+		execBuf.owned[nodeIdx] = true
+
+	case node.CustomExecutor != nil:
+		result, err := node.CustomExecutor(backend, node, inputBuffers, inputsOwned)
+		if err != nil {
+			return errors.WithMessagef(err, "executing %s", node.OpType)
+		}
+		if klog.V(1).Enabled() {
+			if err := result.Check(); err != nil {
+				klog.Errorf("executing %s: output buffer %p: %v", node.OpType, result, err)
+			}
 		}
 		execBuf.results[nodeIdx] = result
 		execBuf.owned[nodeIdx] = true

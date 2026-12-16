@@ -269,6 +269,7 @@ func (node *Node) Finalize() {
 	node.MultiOutputsNodes = nil
 	node.Function = nil
 	node.Builder = nil
+	node.CustomExecutor = nil
 }
 
 // Node in the Go backend computation graph.
@@ -307,6 +308,10 @@ type Node struct {
 	// rewired directly to the defining source node(s) of those dynamic axes, and execution is a
 	// no-op that returns a pooled 0-byte Buffer carrying the resolved concrete output shape.
 	IsZeroSizeShapeOnly bool
+
+	// CustomExecutor, if non-nil, overrides nodeExecutors[node.OpType] for internal
+	// optimization-pass nodes (such as blocked-layout transforms and NCHW16c kernels).
+	CustomExecutor NodeExecutor
 
 	// cachedExecutorIdx caches the 1-based index (idx + 1) of the winning executor
 	// in nodeExecutors[node.OpType] after the first successful execution.

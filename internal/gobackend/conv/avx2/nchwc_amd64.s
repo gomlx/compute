@@ -1,0 +1,906 @@
+// Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+//go:build amd64 && goexperiment.simd && go1.27
+
+#include "textflag.h"
+
+// NCHWcTileArgs struct field offsets (must match conv.NCHWcTileArgs):
+//   0:   InPtr          8:   WPtr0          16:  WPtr1
+//   24:  OutPtr0        32:  OutPtr1        40:  BiasPtr0
+//   48:  BiasPtr1       56:  ResPtr0        64:  ResPtr1
+//   72:  ICBlocks       80:  KyCount        88:  KxCount
+//   96:  InStepBytes    104: InRowStride    112: InBlockStride
+//   120: WKyStride      128: WBlockStride   136: Flags
+//   144: ClampMin       148: ClampMax
+//
+// NCHW8c layout:
+//   - Activation pixel = 8 float32 = 32 bytes.
+//   - Packed weight = [ocBlocks, icBlocks, kH, kW, 8_ic, 8_oc]:
+//       1 ic step (8 oc floats) = 32 bytes.
+//       1 kx step (8 ic * 8 oc) = 256 bytes.
+//   - Inner loop collapses (kx, ic) with 4-way ic unroll:
+//       Each iteration processes 4 ic steps: SI/DI += 128 bytes, inPtr += 16 bytes.
+//       Running kxCount * 2 iterations advances SI/DI by kxCount*256 bytes and
+//       inPtr by kxCount*32 bytes (exact kx stride in NCHW8c).
+
+// 6 pixels x 2 OCblocks (16 OC): 12 accumulators (Y0..Y5 for ocb0, Y6..Y11 for ocb1),
+// Y12 = W0, Y13 = W1, Y14/Y15 = ping-pong broadcast inputs -> 16 YMMs, zero spills.
+#define STEP_6x16(WOFF, IOFF) \
+	VMOVUPS WOFF(SI), Y12; \
+	VMOVUPS WOFF(DI), Y13; \
+	VBROADCASTSS IOFF(R8), Y14; \
+	VBROADCASTSS IOFF(R8)(R9*1), Y15; \
+	VFMADD231PS Y12, Y14, Y0; \
+	VFMADD231PS Y13, Y14, Y6; \
+	VBROADCASTSS IOFF(R8)(DX*1), Y14; \
+	VFMADD231PS Y12, Y15, Y1; \
+	VFMADD231PS Y13, Y15, Y7; \
+	VBROADCASTSS IOFF(R10), Y15; \
+	VFMADD231PS Y12, Y14, Y2; \
+	VFMADD231PS Y13, Y14, Y8; \
+	VBROADCASTSS IOFF(R10)(R9*1), Y14; \
+	VFMADD231PS Y12, Y15, Y3; \
+	VFMADD231PS Y13, Y15, Y9; \
+	VBROADCASTSS IOFF(R10)(DX*1), Y15; \
+	VFMADD231PS Y12, Y14, Y4; \
+	VFMADD231PS Y13, Y14, Y10; \
+	VFMADD231PS Y12, Y15, Y5; \
+	VFMADD231PS Y13, Y15, Y11
+
+// 2 pixels x 2 OCblocks (16 OC): Y0..Y1 (ocb0), Y2..Y3 (ocb1).
+#define STEP_2x16(WOFF, IOFF) \
+	VMOVUPS WOFF(SI), Y12; \
+	VMOVUPS WOFF(DI), Y13; \
+	VBROADCASTSS IOFF(R8), Y14; \
+	VBROADCASTSS IOFF(R8)(R9*1), Y15; \
+	VFMADD231PS Y12, Y14, Y0; \
+	VFMADD231PS Y13, Y14, Y2; \
+	VFMADD231PS Y12, Y15, Y1; \
+	VFMADD231PS Y13, Y15, Y3
+
+// 12 pixels x 1 OCblock (8 OC): 12 accumulators (Y0..Y11), Y12 = W0, Y14/Y15 = broadcast.
+#define STEP_12x8(WOFF, IOFF) \
+	VMOVUPS WOFF(SI), Y12; \
+	VBROADCASTSS IOFF(R8), Y14; \
+	VBROADCASTSS IOFF(R8)(R9*1), Y15; \
+	VFMADD231PS Y12, Y14, Y0; \
+	VBROADCASTSS IOFF(R8)(DX*1), Y14; \
+	VFMADD231PS Y12, Y15, Y1; \
+	VBROADCASTSS IOFF(R10), Y15; \
+	VFMADD231PS Y12, Y14, Y2; \
+	VBROADCASTSS IOFF(R10)(R9*1), Y14; \
+	VFMADD231PS Y12, Y15, Y3; \
+	VBROADCASTSS IOFF(R10)(DX*1), Y15; \
+	VFMADD231PS Y12, Y14, Y4; \
+	VBROADCASTSS IOFF(R11), Y14; \
+	VFMADD231PS Y12, Y15, Y5; \
+	VBROADCASTSS IOFF(R11)(R9*1), Y15; \
+	VFMADD231PS Y12, Y14, Y6; \
+	VBROADCASTSS IOFF(R11)(DX*1), Y14; \
+	VFMADD231PS Y12, Y15, Y7; \
+	VBROADCASTSS IOFF(R12), Y15; \
+	VFMADD231PS Y12, Y14, Y8; \
+	VBROADCASTSS IOFF(R12)(R9*1), Y14; \
+	VFMADD231PS Y12, Y15, Y9; \
+	VBROADCASTSS IOFF(R12)(DX*1), Y15; \
+	VFMADD231PS Y12, Y14, Y10; \
+	VFMADD231PS Y12, Y15, Y11
+
+// 4 pixels x 1 OCblock (8 OC): Y0..Y3.
+#define STEP_4x8(WOFF, IOFF) \
+	VMOVUPS WOFF(SI), Y12; \
+	VBROADCASTSS IOFF(R8), Y14; \
+	VBROADCASTSS IOFF(R8)(R9*1), Y15; \
+	VFMADD231PS Y12, Y14, Y0; \
+	VBROADCASTSS IOFF(R8)(DX*1), Y14; \
+	VFMADD231PS Y12, Y15, Y1; \
+	VBROADCASTSS IOFF(R8)(BX*1), Y15; \
+	VFMADD231PS Y12, Y14, Y2; \
+	VFMADD231PS Y12, Y15, Y3
+
+// func convNCHW8cRow16AVX2Asm(args *conv.NCHWcTileArgs, nPixels int)
+// Processes nPixels contiguous output pixels for 2 OCblocks (16 output channels)
+// in 6x16, 2x16, and 1x16 tiles with a single Go->Asm call and single VZEROUPPER.
+TEXT ·convNCHW8cRow16AVX2Asm(SB), NOSPLIT, $96-16
+	MOVQ args+0(FP), AX
+	MOVQ nPixels+8(FP), R8
+	TESTQ R8, R8
+	JLE ret_row16
+	MOVQ R8, 88(SP)
+
+	MOVQ 0(AX), R8;  MOVQ R8, 48(SP) // curInPtr
+	MOVQ 24(AX), R8; MOVQ R8, 56(SP) // curOutPtr0
+	MOVQ 32(AX), R8; MOVQ R8, 64(SP) // curOutPtr1
+	MOVQ 56(AX), R8; MOVQ R8, 72(SP) // curResPtr0
+	MOVQ 64(AX), R8; MOVQ R8, 80(SP) // curResPtr1
+
+	MOVQ 96(AX), R9        // R9 = InStepBytes (strideW * 32)
+	LEAQ (R9)(R9*1), DX    // DX = 2 * InStepBytes
+	LEAQ (DX)(R9*1), BX    // BX = 3 * InStepBytes
+
+	// ==== 6x16 main loop ====
+	CMPQ 88(SP), $6
+	JL row16_loop2_check
+
+	PCALIGN $64
+row16_loop6:
+	MOVQ 136(AX), CX
+	TESTQ $1, CX
+	JNZ row16_6_init_acc
+
+	MOVQ 40(AX), R8
+	TESTQ R8, R8
+	JZ row16_6_init_zero
+	VMOVUPS (R8), Y0
+	MOVQ 48(AX), R8
+	VMOVUPS (R8), Y6
+	VMOVAPS Y0, Y1; VMOVAPS Y0, Y2; VMOVAPS Y0, Y3; VMOVAPS Y0, Y4; VMOVAPS Y0, Y5
+	VMOVAPS Y6, Y7; VMOVAPS Y6, Y8; VMOVAPS Y6, Y9; VMOVAPS Y6, Y10; VMOVAPS Y6, Y11
+	JMP row16_6_work
+
+row16_6_init_zero:
+	VXORPS Y0, Y0, Y0;  VXORPS Y1, Y1, Y1;  VXORPS Y2, Y2, Y2
+	VXORPS Y3, Y3, Y3;  VXORPS Y4, Y4, Y4;  VXORPS Y5, Y5, Y5
+	VXORPS Y6, Y6, Y6;  VXORPS Y7, Y7, Y7;  VXORPS Y8, Y8, Y8
+	VXORPS Y9, Y9, Y9;  VXORPS Y10, Y10, Y10; VXORPS Y11, Y11, Y11
+	JMP row16_6_work
+
+row16_6_init_acc:
+	MOVQ 56(SP), R8
+	VMOVUPS 0(R8), Y0;  VMOVUPS 32(R8), Y1;  VMOVUPS 64(R8), Y2
+	VMOVUPS 96(R8), Y3; VMOVUPS 128(R8), Y4; VMOVUPS 160(R8), Y5
+	MOVQ 64(SP), R8
+	VMOVUPS 0(R8), Y6;  VMOVUPS 32(R8), Y7;  VMOVUPS 64(R8), Y8
+	VMOVUPS 96(R8), Y9; VMOVUPS 128(R8), Y10; VMOVUPS 160(R8), Y11
+
+row16_6_work:
+	MOVQ 72(AX), R15
+	TESTQ R15, R15
+	JLE row16_6_epilogue
+	MOVQ 80(AX), R14
+	TESTQ R14, R14
+	JLE row16_6_epilogue
+	MOVQ 88(AX), R13
+	TESTQ R13, R13
+	JLE row16_6_epilogue
+
+	MOVQ 48(SP), R8; MOVQ R8, 0(SP)
+	MOVQ 8(AX), SI;  MOVQ SI, 8(SP)
+	MOVQ 16(AX), DI; MOVQ DI, 16(SP)
+
+row16_6_icb:
+	MOVQ 0(SP), R8;  MOVQ R8, 24(SP)
+	MOVQ 8(SP), SI;  MOVQ SI, 32(SP)
+	MOVQ 16(SP), DI; MOVQ DI, 40(SP)
+	MOVQ 80(AX), R14
+
+row16_6_ky:
+	MOVQ 24(SP), R8
+	MOVQ 32(SP), SI
+	MOVQ 40(SP), DI
+	LEAQ (R8)(BX*1), R10
+	MOVQ 88(AX), CX
+	SHLQ $1, CX
+
+	PCALIGN $64
+row16_6_kxic:
+	STEP_6x16(0, 0)
+	STEP_6x16(32, 4)
+	STEP_6x16(64, 8)
+	STEP_6x16(96, 12)
+	ADDQ $128, SI
+	ADDQ $128, DI
+	ADDQ $16, R8
+	ADDQ $16, R10
+	DECQ CX
+	JNZ row16_6_kxic
+
+	MOVQ 104(AX), CX; ADDQ CX, 24(SP)
+	MOVQ 120(AX), CX; ADDQ CX, 32(SP); ADDQ CX, 40(SP)
+	DECQ R14
+	JNZ row16_6_ky
+
+	MOVQ 112(AX), CX; ADDQ CX, 0(SP)
+	MOVQ 128(AX), CX; ADDQ CX, 8(SP); ADDQ CX, 16(SP)
+	DECQ R15
+	JNZ row16_6_icb
+
+row16_6_epilogue:
+	MOVQ 72(SP), R8
+	TESTQ R8, R8
+	JZ row16_6_act
+	VADDPS 0(R8), Y0, Y0;  VADDPS 32(R8), Y1, Y1;  VADDPS 64(R8), Y2, Y2
+	VADDPS 96(R8), Y3, Y3; VADDPS 128(R8), Y4, Y4; VADDPS 160(R8), Y5, Y5
+	ADDQ $192, 72(SP)
+	MOVQ 80(SP), R8
+	VADDPS 0(R8), Y6, Y6;  VADDPS 32(R8), Y7, Y7;  VADDPS 64(R8), Y8, Y8
+	VADDPS 96(R8), Y9, Y9; VADDPS 128(R8), Y10, Y10; VADDPS 160(R8), Y11, Y11
+	ADDQ $192, 80(SP)
+
+row16_6_act:
+	MOVQ 136(AX), CX
+	TESTQ $2, CX
+	JNZ row16_6_relu
+	TESTQ $4, CX
+	JNZ row16_6_clamp
+	JMP row16_6_store
+
+row16_6_relu:
+	VXORPS Y14, Y14, Y14
+	VMAXPS Y14, Y0, Y0;  VMAXPS Y14, Y1, Y1;  VMAXPS Y14, Y2, Y2
+	VMAXPS Y14, Y3, Y3;  VMAXPS Y14, Y4, Y4;  VMAXPS Y14, Y5, Y5
+	VMAXPS Y14, Y6, Y6;  VMAXPS Y14, Y7, Y7;  VMAXPS Y14, Y8, Y8
+	VMAXPS Y14, Y9, Y9;  VMAXPS Y14, Y10, Y10; VMAXPS Y14, Y11, Y11
+	JMP row16_6_store
+
+row16_6_clamp:
+	VBROADCASTSS 144(AX), Y14
+	VBROADCASTSS 148(AX), Y15
+	VMAXPS Y14, Y0, Y0;  VMINPS Y15, Y0, Y0;  VMAXPS Y14, Y1, Y1;  VMINPS Y15, Y1, Y1
+	VMAXPS Y14, Y2, Y2;  VMINPS Y15, Y2, Y2;  VMAXPS Y14, Y3, Y3;  VMINPS Y15, Y3, Y3
+	VMAXPS Y14, Y4, Y4;  VMINPS Y15, Y4, Y4;  VMAXPS Y14, Y5, Y5;  VMINPS Y15, Y5, Y5
+	VMAXPS Y14, Y6, Y6;  VMINPS Y15, Y6, Y6;  VMAXPS Y14, Y7, Y7;  VMINPS Y15, Y7, Y7
+	VMAXPS Y14, Y8, Y8;  VMINPS Y15, Y8, Y8;  VMAXPS Y14, Y9, Y9;  VMINPS Y15, Y9, Y9
+	VMAXPS Y14, Y10, Y10; VMINPS Y15, Y10, Y10; VMAXPS Y14, Y11, Y11; VMINPS Y15, Y11, Y11
+
+row16_6_store:
+	MOVQ 56(SP), R8
+	VMOVUPS Y0, 0(R8);  VMOVUPS Y1, 32(R8);  VMOVUPS Y2, 64(R8)
+	VMOVUPS Y3, 96(R8); VMOVUPS Y4, 128(R8); VMOVUPS Y5, 160(R8)
+	ADDQ $192, 56(SP)
+	MOVQ 64(SP), R8
+	VMOVUPS Y6, 0(R8);  VMOVUPS Y7, 32(R8);  VMOVUPS Y8, 64(R8)
+	VMOVUPS Y9, 96(R8); VMOVUPS Y10, 128(R8); VMOVUPS Y11, 160(R8)
+	ADDQ $192, 64(SP)
+
+	LEAQ (BX)(BX*1), CX
+	ADDQ CX, 48(SP)
+	SUBQ $6, 88(SP)
+	CMPQ 88(SP), $6
+	JGE row16_loop6
+
+	// ==== 2x16 tail loop ====
+row16_loop2_check:
+	CMPQ 88(SP), $2
+	JL row16_loop1_check
+
+	PCALIGN $64
+row16_loop2:
+	MOVQ 136(AX), CX
+	TESTQ $1, CX
+	JNZ row16_2_init_acc
+
+	MOVQ 40(AX), R8
+	TESTQ R8, R8
+	JZ row16_2_init_zero
+	VMOVUPS (R8), Y0
+	MOVQ 48(AX), R8
+	VMOVUPS (R8), Y2
+	VMOVAPS Y0, Y1
+	VMOVAPS Y2, Y3
+	JMP row16_2_work
+
+row16_2_init_zero:
+	VXORPS Y0, Y0, Y0; VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2; VXORPS Y3, Y3, Y3
+	JMP row16_2_work
+
+row16_2_init_acc:
+	MOVQ 56(SP), R8
+	VMOVUPS 0(R8), Y0; VMOVUPS 32(R8), Y1
+	MOVQ 64(SP), R8
+	VMOVUPS 0(R8), Y2; VMOVUPS 32(R8), Y3
+
+row16_2_work:
+	MOVQ 72(AX), R15
+	TESTQ R15, R15
+	JLE row16_2_epilogue
+	MOVQ 80(AX), R14
+	TESTQ R14, R14
+	JLE row16_2_epilogue
+	MOVQ 88(AX), R13
+	TESTQ R13, R13
+	JLE row16_2_epilogue
+
+	MOVQ 48(SP), R8; MOVQ R8, 0(SP)
+	MOVQ 8(AX), SI;  MOVQ SI, 8(SP)
+	MOVQ 16(AX), DI; MOVQ DI, 16(SP)
+
+row16_2_icb:
+	MOVQ 0(SP), R8;  MOVQ R8, 24(SP)
+	MOVQ 8(SP), SI;  MOVQ SI, 32(SP)
+	MOVQ 16(SP), DI; MOVQ DI, 40(SP)
+	MOVQ 80(AX), R14
+
+row16_2_ky:
+	MOVQ 24(SP), R8
+	MOVQ 32(SP), SI
+	MOVQ 40(SP), DI
+	MOVQ 88(AX), CX
+	SHLQ $1, CX
+
+	PCALIGN $64
+row16_2_kxic:
+	STEP_2x16(0, 0)
+	STEP_2x16(32, 4)
+	STEP_2x16(64, 8)
+	STEP_2x16(96, 12)
+	ADDQ $128, SI
+	ADDQ $128, DI
+	ADDQ $16, R8
+	DECQ CX
+	JNZ row16_2_kxic
+
+	MOVQ 104(AX), CX; ADDQ CX, 24(SP)
+	MOVQ 120(AX), CX; ADDQ CX, 32(SP); ADDQ CX, 40(SP)
+	DECQ R14
+	JNZ row16_2_ky
+
+	MOVQ 112(AX), CX; ADDQ CX, 0(SP)
+	MOVQ 128(AX), CX; ADDQ CX, 8(SP); ADDQ CX, 16(SP)
+	DECQ R15
+	JNZ row16_2_icb
+
+row16_2_epilogue:
+	MOVQ 72(SP), R8
+	TESTQ R8, R8
+	JZ row16_2_act
+	VADDPS 0(R8), Y0, Y0; VADDPS 32(R8), Y1, Y1
+	ADDQ $64, 72(SP)
+	MOVQ 80(SP), R8
+	VADDPS 0(R8), Y2, Y2; VADDPS 32(R8), Y3, Y3
+	ADDQ $64, 80(SP)
+
+row16_2_act:
+	MOVQ 136(AX), CX
+	TESTQ $2, CX
+	JNZ row16_2_relu
+	TESTQ $4, CX
+	JNZ row16_2_clamp
+	JMP row16_2_store
+
+row16_2_relu:
+	VXORPS Y14, Y14, Y14
+	VMAXPS Y14, Y0, Y0; VMAXPS Y14, Y1, Y1
+	VMAXPS Y14, Y2, Y2; VMAXPS Y14, Y3, Y3
+	JMP row16_2_store
+
+row16_2_clamp:
+	VBROADCASTSS 144(AX), Y14
+	VBROADCASTSS 148(AX), Y15
+	VMAXPS Y14, Y0, Y0; VMINPS Y15, Y0, Y0
+	VMAXPS Y14, Y1, Y1; VMINPS Y15, Y1, Y1
+	VMAXPS Y14, Y2, Y2; VMINPS Y15, Y2, Y2
+	VMAXPS Y14, Y3, Y3; VMINPS Y15, Y3, Y3
+
+row16_2_store:
+	MOVQ 56(SP), R8
+	VMOVUPS Y0, 0(R8); VMOVUPS Y1, 32(R8)
+	ADDQ $64, 56(SP)
+	MOVQ 64(SP), R8
+	VMOVUPS Y2, 0(R8); VMOVUPS Y3, 32(R8)
+	ADDQ $64, 64(SP)
+
+	ADDQ DX, 48(SP)
+	SUBQ $2, 88(SP)
+	CMPQ 88(SP), $2
+	JGE row16_loop2
+
+	// ==== 1x16 tail loop (4-way FMA unroll) ====
+row16_loop1_check:
+	CMPQ 88(SP), $1
+	JL done_row16
+
+	PCALIGN $64
+row16_loop1:
+	MOVQ 136(AX), CX
+	TESTQ $1, CX
+	JNZ row16_1_init_acc
+
+	MOVQ 40(AX), R8
+	TESTQ R8, R8
+	JZ row16_1_init_zero
+	VMOVUPS (R8), Y0
+	MOVQ 48(AX), R8
+	VMOVUPS (R8), Y1
+	JMP row16_1_work
+
+row16_1_init_zero:
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	JMP row16_1_work
+
+row16_1_init_acc:
+	MOVQ 56(SP), R8; VMOVUPS (R8), Y0
+	MOVQ 64(SP), R8; VMOVUPS (R8), Y1
+
+row16_1_work:
+	MOVQ 72(AX), R15
+	TESTQ R15, R15
+	JLE row16_1_epilogue
+	MOVQ 80(AX), R14
+	TESTQ R14, R14
+	JLE row16_1_epilogue
+	MOVQ 88(AX), R13
+	TESTQ R13, R13
+	JLE row16_1_epilogue
+
+	VXORPS Y2, Y2, Y2; VXORPS Y3, Y3, Y3
+	VXORPS Y4, Y4, Y4; VXORPS Y5, Y5, Y5
+	VXORPS Y6, Y6, Y6; VXORPS Y7, Y7, Y7
+
+	MOVQ 48(SP), R8; MOVQ R8, 0(SP)
+	MOVQ 8(AX), SI;  MOVQ SI, 8(SP)
+	MOVQ 16(AX), DI; MOVQ DI, 16(SP)
+
+row16_1_icb:
+	MOVQ 0(SP), R8;  MOVQ R8, 24(SP)
+	MOVQ 8(SP), SI;  MOVQ SI, 32(SP)
+	MOVQ 16(SP), DI; MOVQ DI, 40(SP)
+	MOVQ 80(AX), R14
+
+row16_1_ky:
+	MOVQ 24(SP), R8
+	MOVQ 32(SP), SI
+	MOVQ 40(SP), DI
+	MOVQ 88(AX), CX
+	SHLQ $1, CX
+
+	PCALIGN $64
+row16_1_kxic:
+	VBROADCASTSS 0(R8), Y14
+	VFMADD231PS 0(SI), Y14, Y0
+	VFMADD231PS 0(DI), Y14, Y1
+	VBROADCASTSS 4(R8), Y15
+	VFMADD231PS 32(SI), Y15, Y2
+	VFMADD231PS 32(DI), Y15, Y3
+	VBROADCASTSS 8(R8), Y14
+	VFMADD231PS 64(SI), Y14, Y4
+	VFMADD231PS 64(DI), Y14, Y5
+	VBROADCASTSS 12(R8), Y15
+	VFMADD231PS 96(SI), Y15, Y6
+	VFMADD231PS 96(DI), Y15, Y7
+	ADDQ $128, SI
+	ADDQ $128, DI
+	ADDQ $16, R8
+	DECQ CX
+	JNZ row16_1_kxic
+
+	MOVQ 104(AX), CX; ADDQ CX, 24(SP)
+	MOVQ 120(AX), CX; ADDQ CX, 32(SP); ADDQ CX, 40(SP)
+	DECQ R14
+	JNZ row16_1_ky
+
+	MOVQ 112(AX), CX; ADDQ CX, 0(SP)
+	MOVQ 128(AX), CX; ADDQ CX, 8(SP); ADDQ CX, 16(SP)
+	DECQ R15
+	JNZ row16_1_icb
+
+	VADDPS Y2, Y0, Y0
+	VADDPS Y3, Y1, Y1
+	VADDPS Y4, Y6, Y4
+	VADDPS Y5, Y7, Y5
+	VADDPS Y4, Y0, Y0
+	VADDPS Y5, Y1, Y1
+
+row16_1_epilogue:
+	MOVQ 72(SP), R8
+	TESTQ R8, R8
+	JZ row16_1_act
+	VADDPS (R8), Y0, Y0
+	ADDQ $32, 72(SP)
+	MOVQ 80(SP), R8
+	VADDPS (R8), Y1, Y1
+	ADDQ $32, 80(SP)
+
+row16_1_act:
+	MOVQ 136(AX), CX
+	TESTQ $2, CX
+	JNZ row16_1_relu
+	TESTQ $4, CX
+	JNZ row16_1_clamp
+	JMP row16_1_store
+
+row16_1_relu:
+	VXORPS Y14, Y14, Y14
+	VMAXPS Y14, Y0, Y0
+	VMAXPS Y14, Y1, Y1
+	JMP row16_1_store
+
+row16_1_clamp:
+	VBROADCASTSS 144(AX), Y14
+	VBROADCASTSS 148(AX), Y15
+	VMAXPS Y14, Y0, Y0; VMINPS Y15, Y0, Y0
+	VMAXPS Y14, Y1, Y1; VMINPS Y15, Y1, Y1
+
+row16_1_store:
+	MOVQ 56(SP), R8; VMOVUPS Y0, (R8); ADDQ $32, 56(SP)
+	MOVQ 64(SP), R8; VMOVUPS Y1, (R8); ADDQ $32, 64(SP)
+
+	ADDQ R9, 48(SP)
+	DECQ 88(SP)
+	JNZ row16_loop1
+
+done_row16:
+	VZEROUPPER
+ret_row16:
+	RET
+
+// func convNCHW8cRow8AVX2Asm(args *conv.NCHWcTileArgs, nPixels int)
+// Processes nPixels contiguous output pixels for 1 OCblock (8 output channels)
+// in 12x8, 4x8, and 1x8 tiles with a single Go->Asm call and single VZEROUPPER.
+TEXT ·convNCHW8cRow8AVX2Asm(SB), NOSPLIT, $96-16
+	MOVQ args+0(FP), AX
+	MOVQ nPixels+8(FP), R8
+	TESTQ R8, R8
+	JLE ret_row8
+	MOVQ R8, 88(SP)
+
+	MOVQ 0(AX), R8;  MOVQ R8, 48(SP) // curInPtr
+	MOVQ 24(AX), R8; MOVQ R8, 56(SP) // curOutPtr0
+	MOVQ 56(AX), R8; MOVQ R8, 72(SP) // curResPtr0
+
+	MOVQ 96(AX), R9        // R9 = InStepBytes (strideW * 32)
+	LEAQ (R9)(R9*1), DX    // DX = 2 * InStepBytes
+	LEAQ (DX)(R9*1), BX    // BX = 3 * InStepBytes
+
+	// ==== 12x8 main loop ====
+	CMPQ 88(SP), $12
+	JL row8_loop4_check
+
+	PCALIGN $64
+row8_loop12:
+	MOVQ 136(AX), CX
+	TESTQ $1, CX
+	JNZ row8_12_init_acc
+
+	MOVQ 40(AX), R8
+	TESTQ R8, R8
+	JZ row8_12_init_zero
+	VMOVUPS (R8), Y0
+	VMOVAPS Y0, Y1;  VMOVAPS Y0, Y2;  VMOVAPS Y0, Y3
+	VMOVAPS Y0, Y4;  VMOVAPS Y0, Y5;  VMOVAPS Y0, Y6
+	VMOVAPS Y0, Y7;  VMOVAPS Y0, Y8;  VMOVAPS Y0, Y9
+	VMOVAPS Y0, Y10; VMOVAPS Y0, Y11
+	JMP row8_12_work
+
+row8_12_init_zero:
+	VXORPS Y0, Y0, Y0;  VXORPS Y1, Y1, Y1;  VXORPS Y2, Y2, Y2;  VXORPS Y3, Y3, Y3
+	VXORPS Y4, Y4, Y4;  VXORPS Y5, Y5, Y5;  VXORPS Y6, Y6, Y6;  VXORPS Y7, Y7, Y7
+	VXORPS Y8, Y8, Y8;  VXORPS Y9, Y9, Y9;  VXORPS Y10, Y10, Y10; VXORPS Y11, Y11, Y11
+	JMP row8_12_work
+
+row8_12_init_acc:
+	MOVQ 56(SP), R8
+	VMOVUPS 0(R8), Y0;   VMOVUPS 32(R8), Y1;  VMOVUPS 64(R8), Y2;  VMOVUPS 96(R8), Y3
+	VMOVUPS 128(R8), Y4; VMOVUPS 160(R8), Y5; VMOVUPS 192(R8), Y6; VMOVUPS 224(R8), Y7
+	VMOVUPS 256(R8), Y8; VMOVUPS 288(R8), Y9; VMOVUPS 320(R8), Y10; VMOVUPS 352(R8), Y11
+
+row8_12_work:
+	MOVQ 72(AX), R15
+	TESTQ R15, R15
+	JLE row8_12_epilogue
+	MOVQ 80(AX), R14
+	TESTQ R14, R14
+	JLE row8_12_epilogue
+	MOVQ 88(AX), R13
+	TESTQ R13, R13
+	JLE row8_12_epilogue
+
+	MOVQ 48(SP), R8; MOVQ R8, 0(SP)
+	MOVQ 8(AX), SI;  MOVQ SI, 8(SP)
+
+row8_12_icb:
+	MOVQ 0(SP), R8; MOVQ R8, 24(SP)
+	MOVQ 8(SP), SI; MOVQ SI, 32(SP)
+	MOVQ 80(AX), R14
+
+row8_12_ky:
+	MOVQ 24(SP), R8
+	MOVQ 32(SP), SI
+	LEAQ (R8)(BX*1), R10
+	LEAQ (R10)(BX*1), R11
+	LEAQ (R11)(BX*1), R12
+	MOVQ 88(AX), CX
+	SHLQ $1, CX
+
+	PCALIGN $64
+row8_12_kxic:
+	STEP_12x8(0, 0)
+	STEP_12x8(32, 4)
+	STEP_12x8(64, 8)
+	STEP_12x8(96, 12)
+	ADDQ $128, SI
+	ADDQ $16, R8
+	ADDQ $16, R10
+	ADDQ $16, R11
+	ADDQ $16, R12
+	DECQ CX
+	JNZ row8_12_kxic
+
+	MOVQ 104(AX), CX; ADDQ CX, 24(SP)
+	MOVQ 120(AX), CX; ADDQ CX, 32(SP)
+	DECQ R14
+	JNZ row8_12_ky
+
+	MOVQ 112(AX), CX; ADDQ CX, 0(SP)
+	MOVQ 128(AX), CX; ADDQ CX, 8(SP)
+	DECQ R15
+	JNZ row8_12_icb
+
+row8_12_epilogue:
+	MOVQ 72(SP), R8
+	TESTQ R8, R8
+	JZ row8_12_act
+	VADDPS 0(R8), Y0, Y0;   VADDPS 32(R8), Y1, Y1;  VADDPS 64(R8), Y2, Y2;  VADDPS 96(R8), Y3, Y3
+	VADDPS 128(R8), Y4, Y4; VADDPS 160(R8), Y5, Y5; VADDPS 192(R8), Y6, Y6; VADDPS 224(R8), Y7, Y7
+	VADDPS 256(R8), Y8, Y8; VADDPS 288(R8), Y9, Y9; VADDPS 320(R8), Y10, Y10; VADDPS 352(R8), Y11, Y11
+	ADDQ $384, 72(SP)
+
+row8_12_act:
+	MOVQ 136(AX), CX
+	TESTQ $2, CX
+	JNZ row8_12_relu
+	TESTQ $4, CX
+	JNZ row8_12_clamp
+	JMP row8_12_store
+
+row8_12_relu:
+	VXORPS Y14, Y14, Y14
+	VMAXPS Y14, Y0, Y0;  VMAXPS Y14, Y1, Y1;  VMAXPS Y14, Y2, Y2;  VMAXPS Y14, Y3, Y3
+	VMAXPS Y14, Y4, Y4;  VMAXPS Y14, Y5, Y5;  VMAXPS Y14, Y6, Y6;  VMAXPS Y14, Y7, Y7
+	VMAXPS Y14, Y8, Y8;  VMAXPS Y14, Y9, Y9;  VMAXPS Y14, Y10, Y10; VMAXPS Y14, Y11, Y11
+	JMP row8_12_store
+
+row8_12_clamp:
+	VBROADCASTSS 144(AX), Y14
+	VBROADCASTSS 148(AX), Y15
+	VMAXPS Y14, Y0, Y0;  VMINPS Y15, Y0, Y0;  VMAXPS Y14, Y1, Y1;  VMINPS Y15, Y1, Y1
+	VMAXPS Y14, Y2, Y2;  VMINPS Y15, Y2, Y2;  VMAXPS Y14, Y3, Y3;  VMINPS Y15, Y3, Y3
+	VMAXPS Y14, Y4, Y4;  VMINPS Y15, Y4, Y4;  VMAXPS Y14, Y5, Y5;  VMINPS Y15, Y5, Y5
+	VMAXPS Y14, Y6, Y6;  VMINPS Y15, Y6, Y6;  VMAXPS Y14, Y7, Y7;  VMINPS Y15, Y7, Y7
+	VMAXPS Y14, Y8, Y8;  VMINPS Y15, Y8, Y8;  VMAXPS Y14, Y9, Y9;  VMINPS Y15, Y9, Y9
+	VMAXPS Y14, Y10, Y10; VMINPS Y15, Y10, Y10; VMAXPS Y14, Y11, Y11; VMINPS Y15, Y11, Y11
+
+row8_12_store:
+	MOVQ 56(SP), R8
+	VMOVUPS Y0, 0(R8);   VMOVUPS Y1, 32(R8);  VMOVUPS Y2, 64(R8);  VMOVUPS Y3, 96(R8)
+	VMOVUPS Y4, 128(R8); VMOVUPS Y5, 160(R8); VMOVUPS Y6, 192(R8); VMOVUPS Y7, 224(R8)
+	VMOVUPS Y8, 256(R8); VMOVUPS Y9, 288(R8); VMOVUPS Y10, 320(R8); VMOVUPS Y11, 352(R8)
+	ADDQ $384, 56(SP)
+
+	MOVQ BX, CX
+	SHLQ $2, CX
+	ADDQ CX, 48(SP)
+	SUBQ $12, 88(SP)
+	CMPQ 88(SP), $12
+	JGE row8_loop12
+
+	// ==== 4x8 tail loop ====
+row8_loop4_check:
+	CMPQ 88(SP), $4
+	JL row8_loop1_check
+
+	PCALIGN $64
+row8_loop4:
+	MOVQ 136(AX), CX
+	TESTQ $1, CX
+	JNZ row8_4_init_acc
+
+	MOVQ 40(AX), R8
+	TESTQ R8, R8
+	JZ row8_4_init_zero
+	VMOVUPS (R8), Y0
+	VMOVAPS Y0, Y1; VMOVAPS Y0, Y2; VMOVAPS Y0, Y3
+	JMP row8_4_work
+
+row8_4_init_zero:
+	VXORPS Y0, Y0, Y0; VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2; VXORPS Y3, Y3, Y3
+	JMP row8_4_work
+
+row8_4_init_acc:
+	MOVQ 56(SP), R8
+	VMOVUPS 0(R8), Y0; VMOVUPS 32(R8), Y1; VMOVUPS 64(R8), Y2; VMOVUPS 96(R8), Y3
+
+row8_4_work:
+	MOVQ 72(AX), R15
+	TESTQ R15, R15
+	JLE row8_4_epilogue
+	MOVQ 80(AX), R14
+	TESTQ R14, R14
+	JLE row8_4_epilogue
+	MOVQ 88(AX), R13
+	TESTQ R13, R13
+	JLE row8_4_epilogue
+
+	MOVQ 48(SP), R8; MOVQ R8, 0(SP)
+	MOVQ 8(AX), SI;  MOVQ SI, 8(SP)
+
+row8_4_icb:
+	MOVQ 0(SP), R8; MOVQ R8, 24(SP)
+	MOVQ 8(SP), SI; MOVQ SI, 32(SP)
+	MOVQ 80(AX), R14
+
+row8_4_ky:
+	MOVQ 24(SP), R8
+	MOVQ 32(SP), SI
+	MOVQ 88(AX), CX
+	SHLQ $1, CX
+
+	PCALIGN $64
+row8_4_kxic:
+	STEP_4x8(0, 0)
+	STEP_4x8(32, 4)
+	STEP_4x8(64, 8)
+	STEP_4x8(96, 12)
+	ADDQ $128, SI
+	ADDQ $16, R8
+	DECQ CX
+	JNZ row8_4_kxic
+
+	MOVQ 104(AX), CX; ADDQ CX, 24(SP)
+	MOVQ 120(AX), CX; ADDQ CX, 32(SP)
+	DECQ R14
+	JNZ row8_4_ky
+
+	MOVQ 112(AX), CX; ADDQ CX, 0(SP)
+	MOVQ 128(AX), CX; ADDQ CX, 8(SP)
+	DECQ R15
+	JNZ row8_4_icb
+
+row8_4_epilogue:
+	MOVQ 72(SP), R8
+	TESTQ R8, R8
+	JZ row8_4_act
+	VADDPS 0(R8), Y0, Y0; VADDPS 32(R8), Y1, Y1; VADDPS 64(R8), Y2, Y2; VADDPS 96(R8), Y3, Y3
+	ADDQ $128, 72(SP)
+
+row8_4_act:
+	MOVQ 136(AX), CX
+	TESTQ $2, CX
+	JNZ row8_4_relu
+	TESTQ $4, CX
+	JNZ row8_4_clamp
+	JMP row8_4_store
+
+row8_4_relu:
+	VXORPS Y14, Y14, Y14
+	VMAXPS Y14, Y0, Y0; VMAXPS Y14, Y1, Y1; VMAXPS Y14, Y2, Y2; VMAXPS Y14, Y3, Y3
+	JMP row8_4_store
+
+row8_4_clamp:
+	VBROADCASTSS 144(AX), Y14
+	VBROADCASTSS 148(AX), Y15
+	VMAXPS Y14, Y0, Y0; VMINPS Y15, Y0, Y0
+	VMAXPS Y14, Y1, Y1; VMINPS Y15, Y1, Y1
+	VMAXPS Y14, Y2, Y2; VMINPS Y15, Y2, Y2
+	VMAXPS Y14, Y3, Y3; VMINPS Y15, Y3, Y3
+
+row8_4_store:
+	MOVQ 56(SP), R8
+	VMOVUPS Y0, 0(R8); VMOVUPS Y1, 32(R8); VMOVUPS Y2, 64(R8); VMOVUPS Y3, 96(R8)
+	ADDQ $128, 56(SP)
+
+	LEAQ (DX)(DX*1), CX
+	ADDQ CX, 48(SP)
+	SUBQ $4, 88(SP)
+	CMPQ 88(SP), $4
+	JGE row8_loop4
+
+	// ==== 1x8 tail loop (4-way FMA unroll) ====
+row8_loop1_check:
+	CMPQ 88(SP), $1
+	JL done_row8
+
+	PCALIGN $64
+row8_loop1:
+	MOVQ 136(AX), CX
+	TESTQ $1, CX
+	JNZ row8_1_init_acc
+
+	MOVQ 40(AX), R8
+	TESTQ R8, R8
+	JZ row8_1_init_zero
+	VMOVUPS (R8), Y0
+	JMP row8_1_work
+
+row8_1_init_zero:
+	VXORPS Y0, Y0, Y0
+	JMP row8_1_work
+
+row8_1_init_acc:
+	MOVQ 56(SP), R8; VMOVUPS (R8), Y0
+
+row8_1_work:
+	MOVQ 72(AX), R15
+	TESTQ R15, R15
+	JLE row8_1_epilogue
+	MOVQ 80(AX), R14
+	TESTQ R14, R14
+	JLE row8_1_epilogue
+	MOVQ 88(AX), R13
+	TESTQ R13, R13
+	JLE row8_1_epilogue
+
+	VXORPS Y1, Y1, Y1; VXORPS Y2, Y2, Y2; VXORPS Y3, Y3, Y3
+
+	MOVQ 48(SP), R8; MOVQ R8, 0(SP)
+	MOVQ 8(AX), SI;  MOVQ SI, 8(SP)
+
+row8_1_icb:
+	MOVQ 0(SP), R8; MOVQ R8, 24(SP)
+	MOVQ 8(SP), SI; MOVQ SI, 32(SP)
+	MOVQ 80(AX), R14
+
+row8_1_ky:
+	MOVQ 24(SP), R8
+	MOVQ 32(SP), SI
+	MOVQ 88(AX), CX
+	SHLQ $1, CX
+
+	PCALIGN $64
+row8_1_kxic:
+	VBROADCASTSS 0(R8), Y14
+	VFMADD231PS 0(SI), Y14, Y0
+	VBROADCASTSS 4(R8), Y15
+	VFMADD231PS 32(SI), Y15, Y1
+	VBROADCASTSS 8(R8), Y14
+	VFMADD231PS 64(SI), Y14, Y2
+	VBROADCASTSS 12(R8), Y15
+	VFMADD231PS 96(SI), Y15, Y3
+	ADDQ $128, SI
+	ADDQ $16, R8
+	DECQ CX
+	JNZ row8_1_kxic
+
+	MOVQ 104(AX), CX; ADDQ CX, 24(SP)
+	MOVQ 120(AX), CX; ADDQ CX, 32(SP)
+	DECQ R14
+	JNZ row8_1_ky
+
+	MOVQ 112(AX), CX; ADDQ CX, 0(SP)
+	MOVQ 128(AX), CX; ADDQ CX, 8(SP)
+	DECQ R15
+	JNZ row8_1_icb
+
+	VADDPS Y1, Y0, Y0
+	VADDPS Y2, Y3, Y2
+	VADDPS Y2, Y0, Y0
+
+row8_1_epilogue:
+	MOVQ 72(SP), R8
+	TESTQ R8, R8
+	JZ row8_1_act
+	VADDPS (R8), Y0, Y0
+	ADDQ $32, 72(SP)
+
+row8_1_act:
+	MOVQ 136(AX), CX
+	TESTQ $2, CX
+	JNZ row8_1_relu
+	TESTQ $4, CX
+	JNZ row8_1_clamp
+	JMP row8_1_store
+
+row8_1_relu:
+	VXORPS Y14, Y14, Y14
+	VMAXPS Y14, Y0, Y0
+	JMP row8_1_store
+
+row8_1_clamp:
+	VBROADCASTSS 144(AX), Y14
+	VBROADCASTSS 148(AX), Y15
+	VMAXPS Y14, Y0, Y0; VMINPS Y15, Y0, Y0
+
+row8_1_store:
+	MOVQ 56(SP), R8; VMOVUPS Y0, (R8); ADDQ $32, 56(SP)
+
+	ADDQ R9, 48(SP)
+	DECQ 88(SP)
+	JNZ row8_loop1
+
+done_row8:
+	VZEROUPPER
+ret_row8:
+	RET

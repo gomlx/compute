@@ -12,6 +12,7 @@ import (
 func init() {
 	if gobackend.IsAVX512Allowed {
 		registerConv1x1DirectAVX512()
+		registerNCHWcAVX512()
 		gobackend.SetNodeExecutor(compute.OpTypeConvGeneral, gobackend.PriorityAVX512, execConvGeneralAVX512)
 	}
 }

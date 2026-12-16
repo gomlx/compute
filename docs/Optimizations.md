@@ -690,3 +690,61 @@ Profiling MobileNetV2, MobileNetV4-Small, and HGNetV2-B4 after Step 2 revealed t
 | `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `3.997s` (`128.1 img/s`, `2.3 GiB`) | **`3.660s` (`139.9 img/s`, `2.1 GiB`)** | **`+9.2%`** | **`+28.5%`** | `2.619s` (`195.5 img/s`, `1.7 GiB`) | **`0.72×`** |
 
 Parity checks (`-test_backend=onnx:cpu`, `batch=16`): `16/16` ArgMax matches on all 6 models on AVX-512 (`MobileNetV2` `1.24e-5`, `MobileNetV4-Small` `3.24e-5`, `MobileNetV3-Small` `1.60e-5`, `PP-OCRv6` `1.02e-3`, `HGNetV2-B4` `9.33e-6`, `ConvNeXt-Tiny` `2.02e-4`) and on AVX2 (`MobileNetV2` `1.44e-5`, `HGNetV2-B4` `8.85e-6`).
+
+
+### Phase 5: Parameterized `NCHWc` Blocked-Channel Vision Pipeline (`NCHW16c` AVX-512 & `NCHW8c` AVX2)
+
+#### Problem & Diagnosis
+
+Side-by-side profiling of GoMLX (`go`) vs ONNX Runtime v1.32.0 (`onnx:cpu`) after Phase 4 showed why ORT remained ~1.4× faster on `HGNetV2-B4`, `MobileNetV4-Small`, and `MobileNetV2`:
+- ORT's `NchwcTransformer` rewrites contiguous `Conv → DW → PW → Pool → Binary/Unary → GlobalAvgPool` subgraphs into a blocked-channel layout (`[B, C/cBlk, H, W, cBlk]`), eliminating `im2col`, keeping `cBlk` channels contiguous per pixel for direct `kH×kW` and `1×1` register-blocked FMA kernels, and amortizing layout conversion once at graph boundaries.
+- Meanwhile, using `cBlk = 16` on AVX2 (16 YMMs, 8 floats/register) doubles register pressure and channel padding on common widths (`C = 24, 40, 72, 120`, `Concat(24, 24)`), whereas `cBlk = 8` matches AVX2's 256-bit YMM width with zero spills and zero padding on multiples of 8.
+
+#### Changes
+
+- **Convolution package extraction & vision microbenchmark suite** (commit `160171b`):
+  - Extracted all `ConvGeneral` implementations from `internal/gobackend/ops` into `internal/gobackend/conv/{,avx512,avx2,neon}`.
+  - Added 18 representative `NCHW` vision benchmarks (`VisionOps_NCHW` and `VisionBlocks_NCHW`) to `support/backendtest/bench_convgeneral.go`.
+- **Parameterized `NCHWc` core & compile-time layout pass** (`internal/gobackend/conv/nchwc*.go`, `internal/gobackend/{builder,executable,specialization}.go`, `ops/reducewindow.go`):
+  - Introduced `NCHWcKernelSet` bundling `BlockSize ∈ {4, 8, 16}` with its matching architecture kernels (`DirectRow`, `StemRow`, `DepthwisePlane`, `ReorderTo`, `ReorderFrom`, `ReduceSumBlock`, `ReduceWinPlane`), registered by priority (`PriorityAVX512` → `16`, `PriorityAVX2` → `8`; ready for future `PriorityNEON` → `8` and `PrioritySME` → `16`). Toggleable via `GOMLX_GO_CONV_NCHWC=0`.
+  - Added `Node.CustomExecutor` (preserved across `specializeFunction` & `specializeNode` for dynamic batch sizes `B`) and `RegisterLayoutOptimizationPass` running after `fuseConvConcatInputs()`.
+  - Compile-time pre-packs constant `OIHW` kernels to `[ocBlocks, icBlocks, kH, kW, cBlk_ic, cBlk_oc]` (and stem/depthwise/bias weights), rewrites eligible `ConvGeneral` (stem, standard `kH×kW`, `1×1`, depthwise, aligned `Concat→1×1`), elementwise unary/binary (including `[1, C, 1, 1]` and batched SE `[B, C, 1, 1]`), aligned `Concatenate(axis=1)`, spatial `ReduceWindow`, and spatial `ReduceSum(2, 3)` into `NCHWc`, inserting deduplicated boundary reorders only where exiting to non-`NCHWc` ops.
+  - Hoisted `NCHWcTileArgs` outside worker chunk loops (cutting heap allocs ~20× from `9,293 → 436`).
+- **AVX-512 `NCHW16c` (`BlockSize: 16`) kernels** (`internal/gobackend/conv/avx512/nchwc*.{go,s}`):
+  - Single-call row-looping `convNCHW16cRow{32,16}AVX512Asm` (`12×32`/`4×32`/`1×32` and `12×16`/`4×16`/`1×16` tiles, collapsed `kx × ic` inner loop, pinned bias/clamp ZMMs, single `VZEROUPPER` per row/tile, eliminating 10.3% Go→Asm call overhead).
+  - Zero-scratch `3×3` (`s=1, 2`) and generic `kH×kW` depthwise, in-register `16×16` `VPERMI2PS` transpose reorders, 4-pixel unrolled stem conv, 4-way unrolled `ReduceSum`, and NaN-aware `ReduceWindow`.
+- **AVX2 `NCHW8c` (`BlockSize: 8`) kernels** (`internal/gobackend/conv/avx2/nchwc*.{go,s}`):
+  - Single-call row-looping `convNCHW8cRow{16,8}AVX2Asm` (`6×16`/`2×16`/`1×16` in 16 YMMs with zero spills, and `12×8`/`4×8`/`1×8` in 15 YMMs, collapsed `kx × ic` inner loop, 4-way unrolled `1×` tail).
+  - Zero-spill `3×3` (`s=1, 2`) depthwise (9 pinned `Float32x8` weights + 4 accumulators + 1 sliding input register = 15 YMMs peak), generic `kH×kW` depthwise, in-register `8×8` `VSHUFPS`+`VPERM2F128` transpose reorders, stem conv, `ReduceSum`, and NaN-aware `ReduceWindow`.
+- **Tests** (`gobackend/conv_nchwc_test.go`): Added `TestConvNCHWcParity` testing non-aligned channels (`C=17, 24, 35`), `ConstWeights` and `ParamWeights`, dynamic batch (`B=1, 4, 3`), aligned `Concat→1×1`, `DW 3×3 s=2`, `MaxPool`, batched SE `[B, C, 1, 1] Mul`, `Clamp(0.5, 3.0)`, and `ReduceSum(2, 3)` under `-race` on both AVX-512 (`16c`) and AVX2 (`8c`).
+
+#### Results (`Ryzen 9 9950X3D`, `Float32`, `batch=16`, `GOEXPERIMENT=simd`)
+
+##### Vision Microbenchmarks (`BenchmarkCompliance/ConvGeneral/Vision`)
+
+| Benchmark | AVX2 Baseline (`NCHWC=0`) | AVX2 `NCHW8c` | AVX2 Speedup | AVX-512 `NCHW16c` |
+| :--- | ---: | ---: | :---: | ---: |
+| `Conv3x3_S1_4x:16x48x72x72` | `18.51 ms` (`744 GF/s`) | **`6.42 ms` (`2,143 GF/s`)** | **2.88×** | **`4.24 ms` (`3,247 GF/s`)** |
+| `Conv3x3_S1_4x:16x96x36x36` | `10.72 ms` (`1,284 GF/s`) | **`6.45 ms` (`2,132 GF/s`)** | **1.66×** | **`4.01 ms` (`3,431 GF/s`)** |
+| `Conv3x3_S2_Chain:16x3x224x224` | `2.07 ms` (`949 GF/s`) | **`1.74 ms` (`1,131 GF/s`)** | **1.19×** | **`1.15 ms` (`1,712 GF/s`)** |
+| `DW3x3_S1_4x:16x384x14x14` | `1.01 ms` | **`576 µs`** | **1.76×** | **`533 µs`** |
+| `DW5x5_S1_4x:16x192x18x18` | `1.47 ms` (`14.2 MB`) | **`564 µs` (`15 KB`)** | **2.60×** | **`542 µs` (`15 KB`)** |
+| `Pointwise1x1_4x:16x14x14_64to384` | `910 µs` (`678 GF/s`) | **`581 µs` (`1,061 GF/s`)** | **1.57×** | **`491 µs` (`1,257 GF/s`)** |
+| `Pointwise1x1_4x:16x18x18_192to384` | `2.91 ms` (`1,052 GF/s`) | **`1.64 ms` (`1,868 GF/s`)** | **1.77×** | **`1.22 ms` (`2,498 GF/s`)** |
+| `MobileNetV2_IRB_Residual_3x:16x64x14x14` | `2.08 ms` | **`1.21 ms`** | **1.71×** | **`1.08 ms`** |
+| `MobileNetV4_UIB_Residual_2x:16x64x28x28` | `2.86 ms` (`13.8 MB`) | **`2.03 ms` (`90 KB`)** | **1.41×** | **`1.92 ms` (`52 KB`)** |
+| `HGNetV2_Block_Stage1:16x48x72x72` | `33.33 ms` (`775 GF/s`) | **`17.73 ms` (`1,456 GF/s`)** | **1.88×** | **`12.53 ms` (`2,061 GF/s`)** |
+| `HGNetV2_Block_Stage2:16x96x36x36` | `20.51 ms` (`1,313 GF/s`) | **`16.07 ms` (`1,675 GF/s`)** | **1.28×** | **`12.06 ms` (`2,234 GF/s`)** |
+
+##### End-to-End Vision Models (`-dtype=float32 -limit=512 -batch=16 -warmup=5 -preload`, AVX-512 `NCHW16c`)
+
+| Model | After Phase 4 | After Phase 5 (`NCHW16c`) | Phase 5 Gain | `onnx:cpu` (ORT v1.32) | `go` vs `onnx:cpu` |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| `Xenova/convnext-tiny-224` | `2.858s` (`179 img/s`) | **`2.908s` (`176 img/s`)** | `-1.7%` | `4.443s` (`115 img/s`) | **`1.53×` faster** |
+| `PaddlePaddle/PP-OCRv6_small_det_onnx` | `930ms` (`550 img/s`) | **`1.087s` (`471 img/s`)** | `-14.4%`* | `1.137s` (`450 img/s`) | **`1.05×` faster** |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k` | `181ms` (`2,830 img/s`) | **`176ms` (`2,912 img/s`)** | **`+2.8%`** | `216ms` (`2,368 img/s`) | **`1.23×` faster** |
+| `onnx-community/mobilenetv4_conv_small.e2400_r224_in1k` | `239ms` (`2,139 img/s`) | **`156ms` (`3,272 img/s`)** | **`+53.0%`** | `170ms` (`3,018 img/s`) | **`1.09×` faster** |
+| `onnx-community/mobilenet_v2_1.0_224` | `645ms` (`794 img/s`) | **`597ms` (`857 img/s`)** | **`+8.0%`** | `408ms` (`1,254 img/s`) | `0.68×` |
+| `bwbrook/tasmania-mewc-hgnetv2-b4` (`288×288`) | `3.660s` (`140 img/s`) | **`2.506s` (`204 img/s`)** | **`+46.0%`** | `2.619s` (`196 img/s`) | **`1.05×` faster** |
+
+*\*Note*: Under AVX2 `NCHW8c` (`limit=128`), `PP-OCRv6` jumps `+16.5%` (`450 → 524 img/s`, faster than AVX-512 `NCHW16c`'s `471 img/s`) because its four `Concat(24, 24)` branches are natively aligned at `cBlk=8`; `MobileNetV4-Small` jumps `+71%` (`1,439 → 2,457 img/s`). Unaligned-`C` `Concat` directly in `NCHWc`, handwritten `3×3` `NCHWc` depthwise assembly, and SIMD weight packing for non-constant `Parameter` weights remain high-leverage follow-ups.
