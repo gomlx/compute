@@ -8,6 +8,8 @@ import (
 	"simd"
 
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/support/simdmath"
 )
@@ -69,8 +71,90 @@ func execClampSIMD(backend *gobackend.Backend, minBuf, xBuf, maxBuf, outBuf *gob
 			runChunk(0, n)
 		}
 		return true
+	case dtypes.Float16:
+		conv := gobackend.ActiveHalfSliceConverters()
+		execClampHalfSIMD(
+			backend,
+			minBuf.Flat.([]float16.Float16),
+			xBuf.Flat.([]float16.Float16),
+			maxBuf.Flat.([]float16.Float16),
+			outBuf.Flat.([]float16.Float16),
+			minScalar, maxScalar,
+			conv.Float16ToFloat32, conv.Float32ToFloat16,
+		)
+		return true
+
+	case dtypes.BFloat16:
+		conv := gobackend.ActiveHalfSliceConverters()
+		execClampHalfSIMD(
+			backend,
+			minBuf.Flat.([]bfloat16.BFloat16),
+			xBuf.Flat.([]bfloat16.BFloat16),
+			maxBuf.Flat.([]bfloat16.BFloat16),
+			outBuf.Flat.([]bfloat16.BFloat16),
+			minScalar, maxScalar,
+			conv.BFloat16ToFloat32, conv.Float32ToBFloat16,
+		)
+		return true
 	}
 	return false
+}
+
+const clampHalfTileSize = 1024
+
+func execClampHalfSIMD[T any](
+	backend *gobackend.Backend,
+	minS, xS, maxS, outS []T,
+	minScalar, maxScalar bool,
+	toF32 func(dst []float32, src []T),
+	fromF32 func(dst []T, src []float32),
+) {
+	n := len(xS)
+	var scalarLo, scalarHi float32
+	if minScalar {
+		var tmp [1]float32
+		toF32(tmp[:], minS[:1])
+		scalarLo = tmp[0]
+	}
+	if maxScalar {
+		var tmp [1]float32
+		toF32(tmp[:], maxS[:1])
+		scalarHi = tmp[0]
+	}
+	runChunk := func(start, end int) {
+		var xBuf [clampHalfTileSize]float32
+		var loBuf [clampHalfTileSize]float32
+		var hiBuf [clampHalfTileSize]float32
+		for p := start; p < end; p += clampHalfTileSize {
+			tile := min(clampHalfTileSize, end-p)
+			xt := xBuf[:tile]
+			toF32(xt, xS[p:p+tile])
+			switch {
+			case minScalar && maxScalar:
+				simdClampSSFloat32(scalarLo, xt, scalarHi, xt)
+			case minScalar:
+				ht := hiBuf[:tile]
+				toF32(ht, maxS[p:p+tile])
+				simdClampSVFloat32(scalarLo, xt, ht, xt)
+			case maxScalar:
+				lt := loBuf[:tile]
+				toF32(lt, minS[p:p+tile])
+				simdClampVSFloat32(lt, xt, scalarHi, xt)
+			default:
+				lt := loBuf[:tile]
+				ht := hiBuf[:tile]
+				toF32(lt, minS[p:p+tile])
+				toF32(ht, maxS[p:p+tile])
+				simdClampVVFloat32(lt, xt, ht, xt)
+			}
+			fromF32(outS[p:p+tile], xt)
+		}
+	}
+	if n >= clampMinParallelSize && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+		backend.Scheduler.ParallelizeChunks(n, clampMinParallelSize/2, runChunk)
+	} else {
+		runChunk(0, n)
+	}
 }
 
 func simdClampSSFloat32(lo float32, x []float32, hi float32, out []float32) {

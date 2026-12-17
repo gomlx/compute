@@ -4,7 +4,6 @@ package conv
 
 import (
 	"github.com/gomlx/compute"
-	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/dot/matmul"
 )
@@ -128,7 +127,7 @@ func padNCHWPlaneStride1(inPlane, padPlane []float32, inH, inW, padLeft, rowStri
 //   - NCHW: input [B, C, inH, inW], kernel [C, 1, kH, kW], output [B, C, outH, outW]
 func execConv2DDepthwise(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, _ []bool) (*gobackend.Buffer, error) {
 	input, kernel := inputs[0], inputs[1]
-	if input.RawShape.DType != dtypes.Float32 || kernel.RawShape.DType != dtypes.Float32 {
+	if !isFloatOrHalfDType(input.RawShape.DType) || kernel.RawShape.DType != input.RawShape.DType {
 		return nil, gobackend.ErrFallback
 	}
 	params, ok := node.Data.(*convNode)
@@ -215,6 +214,13 @@ func execConv2DDepthwise(backend *gobackend.Backend, node *gobackend.Node, input
 		}
 	}
 
+	if isNHWC && params.postOp.hasAny() {
+		return nil, gobackend.ErrFallback
+	}
+	if isHalfDType(input.RawShape.DType) {
+		return execConvHalfViaFloat32(backend, node, inputs, execConv2DDepthwise)
+	}
+
 	output, err := backend.GetBuffer(outShape)
 	if err != nil {
 		return nil, err
@@ -228,17 +234,14 @@ func execConv2DDepthwise(backend *gobackend.Backend, node *gobackend.Node, input
 	outFlat := output.Flat.([]float32)
 
 	if isNHWC {
-		if params.postOp.hasAny() {
-			backend.PutBuffer(output)
-			return nil, gobackend.ErrFallback
-		}
 		execConv2DDepthwiseNHWC(backend, inFlat, kerFlat, outFlat, B, inH, inW, outH, outW, C, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW)
 	} else {
-		postOp, err := resolveConvPostOpFloat32(params, inputs)
+		postOp, err := resolveConvPostOpFloat32(backend, params, inputs)
 		if err != nil {
 			backend.PutBuffer(output)
 			return nil, err
 		}
+		defer postOp.release(backend)
 		execConv2DDepthwiseNCHW(backend, inFlat, kerFlat, outFlat, B, C, inH, inW, outH, outW, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW, &postOp)
 	}
 	return output, nil

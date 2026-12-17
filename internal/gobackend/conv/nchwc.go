@@ -503,7 +503,15 @@ func execConvNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 				return nil, err
 			}
 			defer backend.PutBuffer(biasScratchBuf)
-			buildPaddedBiasNCHWc(inputs[d.postOp.biasInputIdx].Flat.([]float32), outC, biasSlice)
+			biasIn, biasInScratch, err := bufferToFloat32Slice(backend, inputs[d.postOp.biasInputIdx])
+			if err != nil {
+				backend.PutBuffer(outBuf)
+				return nil, err
+			}
+			if biasInScratch != nil {
+				defer backend.PutBuffer(biasInScratch)
+			}
+			buildPaddedBiasNCHWc(biasIn, outC, biasSlice)
 		}
 	}
 
@@ -519,8 +527,8 @@ func execConvNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	hasClamp := d.postOp.clampMinInputIdx >= 0 && d.postOp.clampMaxInputIdx >= 0
 	genericAct := false
 	if hasClamp {
-		clampMin = inputs[d.postOp.clampMinInputIdx].Flat.([]float32)[0]
-		clampMax = inputs[d.postOp.clampMaxInputIdx].Flat.([]float32)[0]
+		clampMin = scalarBufferToFloat32(inputs[d.postOp.clampMinInputIdx])
+		clampMax = scalarBufferToFloat32(inputs[d.postOp.clampMaxInputIdx])
 		flags |= NCHWcTileFlagClamp
 	} else if d.postOp.activation.Type == compute.ActivationRelu {
 		flags |= NCHWcTileFlagRelu
@@ -576,7 +584,15 @@ func (d *nchwcConvData) getPackedStandardW(backend *gobackend.Backend, kernelBuf
 	if err != nil {
 		return nil, nil, err
 	}
-	packKernelStandardNCHWc(backend, d.ks.ReorderTo, kernelBuf.Flat.([]float32), packedW, d.outC, d.inC, d.kH, d.kW, cBlk)
+	kerFlat, kerScratch, err := bufferToFloat32Slice(backend, kernelBuf)
+	if err != nil {
+		backend.PutBuffer(wBuf)
+		return nil, nil, err
+	}
+	if kerScratch != nil {
+		defer backend.PutBuffer(kerScratch)
+	}
+	packKernelStandardNCHWc(backend, d.ks.ReorderTo, kerFlat, packedW, d.outC, d.inC, d.kH, d.kW, cBlk)
 	return packedW, wBuf, nil
 }
 
@@ -1035,7 +1051,15 @@ func (d *nchwcConvData) getPackedConcat1x1W(backend *gobackend.Backend, kernelBu
 	if err != nil {
 		return nil, nil, err
 	}
-	packKernelConcat1x1NCHWc(backend, d.ks.ReorderTo, kernelBuf.Flat.([]float32), packedW, d.outC, d.branchInCs, cBlk)
+	kerFlat, kerScratch, err := bufferToFloat32Slice(backend, kernelBuf)
+	if err != nil {
+		backend.PutBuffer(wBuf)
+		return nil, nil, err
+	}
+	if kerScratch != nil {
+		defer backend.PutBuffer(kerScratch)
+	}
+	packKernelConcat1x1NCHWc(backend, d.ks.ReorderTo, kerFlat, packedW, d.outC, d.branchInCs, cBlk)
 	return packedW, wBuf, nil
 }
 
@@ -1257,11 +1281,24 @@ func (d *nchwcConvData) execStem(
 			return err
 		}
 		defer backend.PutBuffer(wBuf)
-		packKernelStemNCHWc(inputs[1].Flat.([]float32), slice, d.outC, d.inC, d.kH, d.kW, cBlk)
+		kerFlat, kerScratch, err := bufferToFloat32Slice(backend, inputs[1])
+		if err != nil {
+			return err
+		}
+		if kerScratch != nil {
+			defer backend.PutBuffer(kerScratch)
+		}
+		packKernelStemNCHWc(kerFlat, slice, d.outC, d.inC, d.kH, d.kW, cBlk)
 		packedW = slice
 	}
 
-	inFlat := inputs[0].Flat.([]float32)
+	inFlat, inScratch, err := bufferToFloat32Slice(backend, inputs[0])
+	if err != nil {
+		return err
+	}
+	if inScratch != nil {
+		defer backend.PutBuffer(inScratch)
+	}
 	B := inputs[0].RawShape.Dimensions[0]
 	inBatchStride := d.inC * d.inH * d.inW
 	outBatchStride := ocBlocks * d.outH * d.outW * cBlk
@@ -1316,7 +1353,14 @@ func (d *nchwcConvData) execDepthwise(
 			return err
 		}
 		defer backend.PutBuffer(wBuf)
-		packKernelDepthwiseNCHWc(inputs[1].Flat.([]float32), slice, d.outC, d.kH, d.kW, cBlk)
+		kerFlat, kerScratch, err := bufferToFloat32Slice(backend, inputs[1])
+		if err != nil {
+			return err
+		}
+		if kerScratch != nil {
+			defer backend.PutBuffer(kerScratch)
+		}
+		packKernelDepthwiseNCHWc(kerFlat, slice, d.outC, d.kH, d.kW, cBlk)
 		packedW = slice
 	}
 

@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/gomlx/compute"
-	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/dot"
 	"github.com/gomlx/compute/internal/gobackend/dot/matmul"
@@ -32,7 +31,7 @@ func init() {
 // so execConv2DDepthwise handles them directly without im2col.
 func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, _ []bool) (*gobackend.Buffer, error) {
 	input, kernel := inputs[0], inputs[1]
-	if input.RawShape.DType != dtypes.Float32 || kernel.RawShape.DType != dtypes.Float32 {
+	if !isFloatOrHalfDType(input.RawShape.DType) || kernel.RawShape.DType != input.RawShape.DType {
 		return nil, gobackend.ErrFallback
 	}
 	params, ok := node.Data.(*convNode)
@@ -149,6 +148,9 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 	if params.hasInputDilations && (strideH != 1 || strideW != 1 || dilH != 1 || dilW != 1) {
 		return nil, gobackend.ErrFallback
 	}
+	if isHalfDType(input.RawShape.DType) {
+		return execConvHalfViaFloat32(backend, node, inputs, execConvNCHW)
+	}
 
 	outShape := node.Shape
 	output, err := backend.GetBuffer(outShape)
@@ -159,11 +161,12 @@ func execConvNCHW(backend *gobackend.Backend, node *gobackend.Node, inputs []*go
 		return output, nil
 	}
 
-	postOp, err := resolveConvPostOpFloat32(params, inputs)
+	postOp, err := resolveConvPostOpFloat32(backend, params, inputs)
 	if err != nil {
 		backend.PutBuffer(output)
 		return nil, err
 	}
+	defer postOp.release(backend)
 
 	inFlat := input.Flat.([]float32)
 	kerFlat := kernel.Flat.([]float32)

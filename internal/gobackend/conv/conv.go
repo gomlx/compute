@@ -323,16 +323,28 @@ func ExecConvGeneral(backend *gobackend.Backend, node *gobackend.Node, inputs []
 		backend.PutBuffer(output)
 		return nil, err
 	}
-	if params.postOp.hasAny() && dtype == dtypes.Float32 {
-		postOp, err := resolveConvPostOpFloat32(params, inputs)
+	if params.postOp.hasAny() && isFloatOrHalfDType(dtype) {
+		postOp, err := resolveConvPostOpFloat32(backend, params, inputs)
 		if err != nil {
 			backend.PutBuffer(output)
 			return nil, err
 		}
+		defer postOp.release(backend)
 		B := outputShape.Dimensions[0]
 		outC := outputShape.Dimensions[1]
 		outHW := outputShape.Size() / max(1, B*outC)
-		applyConvPostOpNCHWFloat32(backend, output.Flat.([]float32), B, outC, outHW, &postOp)
+		if dtype == dtypes.Float32 {
+			applyConvPostOpNCHWFloat32(backend, output.Flat.([]float32), B, outC, outHW, &postOp)
+		} else {
+			outF32, outScratch, err := bufferToFloat32Slice(backend, output)
+			if err != nil {
+				backend.PutBuffer(output)
+				return nil, err
+			}
+			defer backend.PutBuffer(outScratch)
+			applyConvPostOpNCHWFloat32(backend, outF32, B, outC, outHW, &postOp)
+			convertFloat32ToHalfBuffer(backend, outF32, output)
+		}
 	}
 	return output, nil
 }

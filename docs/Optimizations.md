@@ -913,5 +913,34 @@ Because `NCHWc` and standard tensor ops already lay out `[0, totalItems)` with t
 - **Intel Core i9-12900K (`wallabi`, hybrid AVX2 `NCHW8c`, `-limit=128 -batch=16`)**: `PP-OCRv6 +5.7%` (`537 → 508ms`), `MobileNetV2 +4.3%` (`631 → 605ms`), `MobileNetV4-Small +2.6%` (`76 → 74ms`), `MobileNetV3-Small +1.1%` (`122 → 121ms`), `HGNetV2-B4` `1.353s → 1.392s` (with `Concat→1×1` guided LLC sharing).
 - **Apple M6 (`pea`, hybrid SME `NCHW16c`, `-limit=128 -batch=16`)**: `MobileNetV2 +13.0%` (`156 → 138ms`, `926 img/s`), `HGNetV2-B4 +6.7%` (`1.603 → 1.502s`), `MobileNetV3/V4` neutral.
 
+### Phase 8: Half-Precision (`Float16` / `BFloat16`) Vision Ops (`ConvGeneral` + `NCHWc` + `Clamp` + `ReduceWindow` + Strided `FusedLayerNorm`)
+
+#### Bottlenecks Identified
+Profiling all `f16` and `q4f16` ONNX vision models revealed `4.4×–240×` slowdowns vs ONNX Runtime v1.32.0 due to scalar `Float16`/`BFloat16` fallbacks:
+1. **`ConvGeneral` (`85%–96%` of `f16`/`q4f16` runtime)**: `fuseConvPostOps`, `fuseConvConcatInputs`, `optimizeNCHWc`, `execConvNCHW`, `execConv2DDepthwise`, `execConv1DDepthwise`, and ChannelsLast arch executors only accepted `Float32`, sending all `Float16`/`BFloat16` convolutions to the scalar nested loop in `conv/gen_exec_half.go` with per-MAC software FP16 conversion.
+2. **`ReduceWindow` (`40.0 ms` on `HGNetV2-B4:f16`, 39% of post-conv runtime)**: `ops/reducewindow.go` only enabled its `ChannelsFirst`/`ChannelsLast` pooling fast paths for `Float32`.
+3. **`Clamp` (`44 ms` on `MobileNetV2:f16`)**: `ops/clamp.go:execClampFloat16`/`execClampBFloat16` performed per-element software `.Float32()`/`FromFloat32()` conversion in a scalar loop without hoisting scalar bounds or using SIMD.
+4. **Strided `FusedLayerNorm` (`57 ms` on `ConvNeXt-Tiny:f16` vs `3.3 ms` in `f32`)**: `fusedops/layernorm.go:layerNormHalf` allocated a full-tensor `make([]float32, totalElements)` on the heap and ran Half↔Float32 conversion and `layerNormStridedAxes` single-threaded.
+
+#### Changes Made
+- **`Float16`/`BFloat16` `ConvGeneral` + `NCHWc` + Fusions** (`conv/half.go`, `conv/postop.go`, `conv/nchwc*.go`, `conv/nchw*.go`, `conv/depthwise*.go`, `conv/{avx512,avx2,neon}/conv_*.go`, `internal/gobackend/executable.go`):
+  - Extended `fuseConvPostOps`, `fuseConvConcatInputs`, and `optimizeNCHWc` to `Float16`/`BFloat16`. Constant kernels and biases convert to `Float32` and pack into `NCHWc` once at compile time; interior `NCHWc` activations remain in `Float32` across consecutive layers (zero intermediate FP16/BF16 round-trips); boundary `execReorderToNCHWc`/`execReorderFromNCHWc` fuse SIMD `Half ↔ Float32` conversion with `NCHW ↔ NCHWc` transposition in 16 KiB L1-resident stack tiles (zero heap allocation).
+  - Bridged all non-`NCHWc` `Float16`/`BFloat16` convolutions (1D/2D `NCHW`, grouped, dilated, `Concat1x1`, 1D/2D depthwise, and ChannelsLast AVX-512/AVX2/NEON/SME via `conv.ExecHalfViaFloat32`) into the `Float32` SIMD/assembly paths using pooled buffers and `ParallelConvertSlice`.
+- **Tiled SIMD `Clamp` for `Float16`/`BFloat16`** (`ops/clamp_simd.go`, `ops/clamp.go`): processes 1024-element L1-resident stack tiles using `ActiveHalfSliceConverters()` and `simdClamp{SS,SV,VS,VV}Float32` with hoisted scalar bounds.
+- **`Float16`/`BFloat16` `ReduceWindow` fast path** (`ops/reducewindow.go`): bridges 1D/2D `ChannelsFirst`/`ChannelsLast` `Max`/`Min`/`Sum` pooling via pooled `Float32` scratch buffers and `ParallelConvertSlice`.
+- **Parallel strided `layerNormHalf`** (`fusedops/layernorm.go`): parallelizes `classifyStridedLayerNormAxes` across `aDim` with pooled per-worker `sliceSize` `Float32` scratch buffers instead of a full-tensor heap allocation.
+
+#### Results (`Ryzen 9 9950X3D`, AVX-512, `batch=16`, `-warmup=5 -preload`, `GOEXPERIMENT=simd`)
+
+| Model & DType | `go` Before | **`go` After** | Speedup | `onnx:cpu` (ORT v1.32.0) | **`go` vs `onnx:cpu`** |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| `onnx-community/mobilenet_v2_1.0_224:f16` | `1,367 ms` (`11.7 img/s`) | **`11.9 ms` (`1,340 img/s`)** | **`115×`** | `40.5 ms` (`395 img/s`) | **`3.39×` faster** |
+| `onnx-community/mobilenetv3_small_100.lamb_in1k:f16` | `232.0 ms` (`69.0 img/s`) | **`6.05 ms` (`2,647 img/s`)** | **`38.4×`** | `7.25 ms` (`2,207 img/s`) | **`1.20×` faster** |
+| `onnx-community/mobilenetv4_conv_small:f16` | `764.6 ms` (`20.9 img/s`) | **`4.74 ms` (`3,377 img/s`)** | **`161×`** | `4.95 ms` (`3,231 img/s`) | **`1.05×` faster** |
+| `bwbrook/tasmania-mewc-hgnetv2-b4:f16` | `19,213 ms` (`0.8 img/s`) | **`66.1 ms` (`242.1 img/s`)** | **`291×`** | `80.1 ms` (`199.7 img/s`) | **`1.21×` faster** |
+| `Xenova/convnext-tiny-224:f16` | `1,322 ms` (`12.1 img/s`) | **`111.1 ms` (`144.0 img/s`)** | **`11.9×`** | `291.7 ms` (`54.9 img/s`) | **`2.63×` faster** |
+| `Xenova/convnext-tiny-224:q4f16` | `1,367 ms` (`11.7 img/s`) | **`160.0 ms` (`100.0 img/s`)** | **`8.5×`** | `307.6 ms` (`52.0 img/s`) | **`1.92×` faster** |
+
+
 
 

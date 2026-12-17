@@ -1043,7 +1043,10 @@ func RegisterLayoutOptimizationPass(fn func(fe *FunctionExecutable) bool) {
 }
 
 func isNCHWChannelBiasShape(biasShape, convOutShape shapes.Shape) bool {
-	if biasShape.DType != dtypes.Float32 || biasShape.IsDynamic() {
+	if biasShape.DType != convOutShape.DType || biasShape.IsDynamic() {
+		return false
+	}
+	if biasShape.DType != dtypes.Float32 && biasShape.DType != dtypes.Float16 && biasShape.DType != dtypes.BFloat16 {
 		return false
 	}
 	if biasShape.IsScalar() {
@@ -1145,7 +1148,7 @@ func (fe *FunctionExecutable) fuseConvPostOps() bool {
 				other = next.Inputs[0]
 			}
 			if other != nil && other != cur && next.Shape.Equal(convNode.Shape) &&
-				other.Shape.DType == dtypes.Float32 && other.Shape.Equal(convNode.Shape) {
+				other.Shape.DType == convNode.Shape.DType && other.Shape.Equal(convNode.Shape) {
 				residualNode = other
 				cur = next
 				absorbed = append(absorbed, next)
@@ -1166,8 +1169,8 @@ func (fe *FunctionExecutable) fuseConvPostOps() bool {
 			} else if next.OpType == compute.OpTypeClamp && len(next.Inputs) == 3 && next.Inputs[1] == cur {
 				minN, maxN := next.Inputs[0], next.Inputs[2]
 				if minN != cur && maxN != cur &&
-					minN.Shape.DType == dtypes.Float32 && minN.Shape.IsScalar() &&
-					maxN.Shape.DType == dtypes.Float32 && maxN.Shape.IsScalar() &&
+					minN.Shape.DType == convNode.Shape.DType && minN.Shape.IsScalar() &&
+					maxN.Shape.DType == convNode.Shape.DType && maxN.Shape.IsScalar() &&
 					next.Shape.Equal(convNode.Shape) {
 					clampMinNode = minN
 					clampMaxNode = maxN
@@ -1271,7 +1274,7 @@ func (fe *FunctionExecutable) fuseConvConcatInputs() bool {
 		totalC := 0
 		validBranches := true
 		for _, br := range concatNode.Inputs {
-			if br == nil || br.Shape.DType != dtypes.Float32 || br.Shape.Rank() != expectedRank || br.Shape.Dimensions[1] <= 0 {
+			if br == nil || br.Shape.DType != concatNode.Shape.DType || br.Shape.Rank() != expectedRank || br.Shape.Dimensions[1] <= 0 {
 				validBranches = false
 				break
 			}

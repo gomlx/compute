@@ -455,6 +455,67 @@ func layerNormHalf(
 	gammaData := extractLayerNormParamFloat32(gamma, gScratch[:], conv)
 	betaData := extractLayerNormParamFloat32(beta, bScratch[:], conv)
 
+	if aDim, bDim, cDim, dDim, ok := classifyStridedLayerNormAxes(dims, axes); ok {
+		sliceSize := bDim * cDim * dDim
+		outIsF32 := output.RawShape.DType == dtypes.Float32
+		var outF32All []float32
+		if outIsF32 {
+			outF32All = output.Flat.([]float32)
+		}
+		runChunk := func(aStart, aEnd int) {
+			var inBuf, resBuf *gobackend.Buffer
+			var inF32, resF32 []float32
+			if backend != nil {
+				if b, err := backend.GetBuffer(shapes.Make(dtypes.Float32, sliceSize)); err == nil {
+					inBuf = b
+					inF32 = b.Flat.([]float32)
+					defer backend.PutBuffer(inBuf)
+				}
+			}
+			if inF32 == nil {
+				inF32 = make([]float32, sliceSize)
+			}
+			if residual != nil {
+				if backend != nil {
+					if b, err := backend.GetBuffer(shapes.Make(dtypes.Float32, sliceSize)); err == nil {
+						resBuf = b
+						resF32 = b.Flat.([]float32)
+						defer backend.PutBuffer(resBuf)
+					}
+				}
+				if resF32 == nil {
+					resF32 = make([]float32, sliceSize)
+				}
+			}
+			for a := aStart; a < aEnd; a++ {
+				off := a * sliceSize
+				convertHalfToFloat32Slice(input, off, sliceSize, inF32, conv)
+				if residual != nil {
+					convertHalfToFloat32Slice(residual, off, sliceSize, resF32, conv)
+					for i := range inF32 {
+						inF32[i] += resF32[i]
+					}
+				}
+				outF32 := inF32
+				if outIsF32 {
+					outF32 = outF32All[off : off+sliceSize]
+				}
+				layerNormStridedAxes(inF32, outF32, gammaData, betaData, 1, bDim, cDim, dDim, epsilon)
+				if !outIsF32 {
+					convertFloat32ToHalfOrFloat32Slice(outF32, output, off, sliceSize, conv)
+				}
+			}
+		}
+		if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() &&
+			!backend.Scheduler.IsBusy() && aDim > 1 && totalElements > minLayerNormParallelElements {
+			minA := max(1, minLayerNormParallelElements/max(1, sliceSize))
+			backend.Scheduler.ParallelizeChunks(aDim, minA, runChunk)
+		} else {
+			runChunk(0, aDim)
+		}
+		return
+	}
+
 	inF32 := make([]float32, totalElements)
 	convertHalfToFloat32Slice(input, 0, totalElements, inF32, conv)
 	if residual != nil {
@@ -472,11 +533,7 @@ func layerNormHalf(
 		outF32 = inF32
 	}
 
-	if aDim, bDim, cDim, dDim, ok := classifyStridedLayerNormAxes(dims, axes); ok {
-		layerNormStridedAxes(inF32, outF32, gammaData, betaData, aDim, bDim, cDim, dDim, epsilon)
-	} else {
-		layerNormArbitraryAxes(inF32, outF32, gammaData, betaData, dims, axes, normSize, epsilon)
-	}
+	layerNormArbitraryAxes(inF32, outF32, gammaData, betaData, dims, axes, normSize, epsilon)
 	if output.RawShape.DType != dtypes.Float32 {
 		convertFloat32ToHalfOrFloat32Slice(outF32, output, 0, totalElements, conv)
 	}

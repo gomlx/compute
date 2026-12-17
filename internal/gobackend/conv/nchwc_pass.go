@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/gomlx/compute"
-	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapes"
 )
@@ -23,21 +22,21 @@ type reduceWindowConfigProvider interface {
 	ReduceWindowConfig() (compute.ReduceOpType, []int, []int, []int, []int, [][2]int)
 }
 
-func isStatic4DFloat32(s shapes.Shape) bool {
-	return s.DType == dtypes.Float32 && s.Rank() == 4 && !s.IsDynamic() &&
+func isStatic4DFloatOrHalf(s shapes.Shape) bool {
+	return isFloatOrHalfDType(s.DType) && s.Rank() == 4 && !s.IsDynamic() &&
 		s.Dimensions[0] > 0 && s.Dimensions[1] > 0 && s.Dimensions[2] > 0 && s.Dimensions[3] > 0
 }
 
-// isNCHWcActivationShape matches 4D Float32 NCHW activations with static C, H, W (> 0)
+// isNCHWcActivationShape matches 4D Float32/Float16/BFloat16 NCHW activations with static C, H, W (> 0)
 // and either a static (> 0) or dynamic batch dimension B.
 func isNCHWcActivationShape(s shapes.Shape) bool {
-	return s.DType == dtypes.Float32 && s.Rank() == 4 &&
+	return isFloatOrHalfDType(s.DType) && s.Rank() == 4 &&
 		(s.Dimensions[0] > 0 || s.Dimensions[0] == shapes.DynamicDim) &&
 		s.Dimensions[1] > 0 && s.Dimensions[2] > 0 && s.Dimensions[3] > 0
 }
 
 func isChannelOrScalarBiasFor(s, ref4D shapes.Shape) bool {
-	if s.DType != dtypes.Float32 {
+	if s.DType != ref4D.DType || !isFloatOrHalfDType(s.DType) {
 		return false
 	}
 	if s.IsScalar() {
@@ -80,7 +79,8 @@ func classifyConvForNCHWc(node *gobackend.Node, cBlk int) (kind nchwcConvKind, b
 	}
 	in0 := node.Inputs[0]
 	ker := node.Inputs[1]
-	if !isNCHWcActivationShape(in0.Shape) || !isStatic4DFloat32(ker.Shape) {
+	if !isNCHWcActivationShape(in0.Shape) || !isStatic4DFloatOrHalf(ker.Shape) ||
+		in0.Shape.DType != node.Shape.DType || ker.Shape.DType != node.Shape.DType {
 		return 0, nil, false
 	}
 	if len(c.paddings) == 2 && (c.paddings[0][0] < 0 || c.paddings[0][1] < 0 || c.paddings[1][0] < 0 || c.paddings[1][1] < 0) {
@@ -116,7 +116,7 @@ func classifyConvForNCHWc(node *gobackend.Node, cBlk int) (kind nchwcConvKind, b
 			} else {
 				brNode = node.Inputs[c.concatExtraStartIdx+br-1]
 			}
-			if !isNCHWcActivationShape(brNode.Shape) {
+			if !isNCHWcActivationShape(brNode.Shape) || brNode.Shape.DType != node.Shape.DType {
 				return 0, nil, false
 			}
 			branchInCs[br] = brNode.Shape.Dimensions[1]
@@ -161,7 +161,7 @@ func isSpatialReduceSum(node *gobackend.Node) bool {
 	if node.OpType != compute.OpTypeReduceSum || len(node.Inputs) != 1 {
 		return false
 	}
-	if !isNCHWcActivationShape(node.Inputs[0].Shape) || node.Shape.DType != dtypes.Float32 || node.Shape.Rank() != 2 ||
+	if !isNCHWcActivationShape(node.Inputs[0].Shape) || node.Shape.DType != node.Inputs[0].Shape.DType || node.Shape.Rank() != 2 ||
 		node.Shape.Dimensions[1] <= 0 {
 		return false
 	}
@@ -177,7 +177,8 @@ func isSpatialReduceWindow(node *gobackend.Node) (compute.ReduceOpType, int, int
 	if node.OpType != compute.OpTypeReduceWindow || len(node.Inputs) != 1 {
 		return 0, 0, 0, 0, 0, 0, 0, false
 	}
-	if !isNCHWcActivationShape(node.Inputs[0].Shape) || !isNCHWcActivationShape(node.Shape) {
+	if !isNCHWcActivationShape(node.Inputs[0].Shape) || !isNCHWcActivationShape(node.Shape) ||
+		node.Inputs[0].Shape.DType != node.Shape.DType {
 		return 0, 0, 0, 0, 0, 0, 0, false
 	}
 	if node.Inputs[0].Shape.Dimensions[0] != node.Shape.Dimensions[0] ||
@@ -290,8 +291,8 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 			}
 		case compute.OpTypeClamp:
 			if len(node.Inputs) == 3 && isBlocked[node.Inputs[1].Index] &&
-				node.Inputs[0].Shape.DType == dtypes.Float32 && node.Inputs[0].Shape.IsScalar() &&
-				node.Inputs[2].Shape.DType == dtypes.Float32 && node.Inputs[2].Shape.IsScalar() {
+				node.Inputs[0].Shape.DType == node.Shape.DType && node.Inputs[0].Shape.IsScalar() &&
+				node.Inputs[2].Shape.DType == node.Shape.DType && node.Inputs[2].Shape.IsScalar() {
 				isBlocked[idx] = true
 			}
 		case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul:
@@ -311,7 +312,7 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				allBlocked := true
 				anyBlocked := false
 				for _, in := range node.Inputs {
-					if !isNCHWcActivationShape(in.Shape) {
+					if !isNCHWcActivationShape(in.Shape) || in.Shape.DType != node.Shape.DType {
 						allValid = false
 						break
 					}
@@ -463,10 +464,10 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				branchInCs: info.branchInCs,
 			}
 
-			// Pre-pack constant kernel once at compile time.
+			// Pre-pack constant kernel once at compile time (converting Half -> Float32 once).
 			if node.Inputs[1].OpType == compute.OpTypeConstant {
 				if cd, ok := node.Inputs[1].Data.(*gobackend.ConstantData); ok && cd.Buffer() != nil {
-					wFlat := cd.Buffer().Flat.([]float32)
+					wFlat := bufferToFloat32Copy(cd.Buffer())
 					ocBlocks := nchwcBlocks(data.outC, cBlk)
 					switch kind {
 					case nchwcKindDepthwise:
@@ -490,13 +491,13 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				}
 			}
 
-			// Pre-pad constant bias once at compile time.
+			// Pre-pad constant bias once at compile time (converting Half -> Float32 once).
 			if c.postOp.biasInputIdx >= 0 {
 				bNode := node.Inputs[c.postOp.biasInputIdx]
 				if bNode.OpType == compute.OpTypeConstant {
 					if cd, ok := bNode.Data.(*gobackend.ConstantData); ok && cd.Buffer() != nil {
 						data.cachedBias = make([]float32, nchwcBlocks(data.outC, cBlk)*cBlk)
-						buildPaddedBiasNCHWc(cd.Buffer().Flat.([]float32), data.outC, data.cachedBias)
+						buildPaddedBiasNCHWc(bufferToFloat32Copy(cd.Buffer()), data.outC, data.cachedBias)
 					}
 				}
 			}

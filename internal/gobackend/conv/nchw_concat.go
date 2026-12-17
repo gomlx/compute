@@ -38,7 +38,7 @@ func (c *convNode) CanFuseConvConcatInput(concatShape, kernelShape, outShape sha
 		c.hasInputDilations || c.hasKernelDilations {
 		return false
 	}
-	if concatShape.DType != dtypes.Float32 || kernelShape.DType != dtypes.Float32 || outShape.DType != dtypes.Float32 {
+	if !isFloatOrHalfDType(concatShape.DType) || kernelShape.DType != concatShape.DType || outShape.DType != concatShape.DType {
 		return false
 	}
 	rank := concatShape.Rank()
@@ -127,6 +127,11 @@ func execConvNCHWConcat1x1(
 	if outShape.IsDynamic() {
 		return nil, errors.Errorf("ConvGeneral (fused Concatenate) requires resolved concrete output shape, got %s", outShape)
 	}
+	if isHalfDType(outShape.DType) {
+		return execConvHalfViaFloat32(backend, node, inputs, func(b *gobackend.Backend, n *gobackend.Node, ins []*gobackend.Buffer, _ []bool) (*gobackend.Buffer, error) {
+			return execConvNCHWConcat1x1(b, n, params, ins)
+		})
+	}
 	rank := outShape.Rank()
 	B := outShape.Dimensions[0]
 	outC := outShape.Dimensions[1]
@@ -196,11 +201,12 @@ func execConvNCHWConcat1x1(
 		return output, nil
 	}
 
-	postOp, err := resolveConvPostOpFloat32(params, inputs)
+	postOp, err := resolveConvPostOpFloat32(backend, params, inputs)
 	if err != nil {
 		backend.PutBuffer(output)
 		return nil, err
 	}
+	defer postOp.release(backend)
 
 	kerFlat := kernel.Flat.([]float32)
 	outFlat := output.Flat.([]float32)

@@ -174,25 +174,86 @@ func execClampOrdered[T cmp.Ordered](backend *gobackend.Backend, minS, xS, maxS,
 	}
 }
 
-func execClampFloat16(backend *gobackend.Backend, minS, xS, maxS, outS []float16.Float16, minScalar, maxScalar bool) {
+const clampHalfFallbackTile = 1024
+
+func execClampHalf[T any](
+	backend *gobackend.Backend,
+	minS, xS, maxS, outS []T,
+	minScalar, maxScalar bool,
+	toF32 func(dst []float32, src []T),
+	fromF32 func(dst []T, src []float32),
+) {
 	n := len(xS)
+	var scalarLo, scalarHi float32
+	if minScalar {
+		var tmp [1]float32
+		toF32(tmp[:], minS[:1])
+		scalarLo = tmp[0]
+	}
+	if maxScalar {
+		var tmp [1]float32
+		toF32(tmp[:], maxS[:1])
+		scalarHi = tmp[0]
+	}
 	runChunk := func(start, end int) {
-		for i := start; i < end; i++ {
-			loIdx, hiIdx := i, i
-			if minScalar {
-				loIdx = 0
+		var xBuf [clampHalfFallbackTile]float32
+		var loBuf [clampHalfFallbackTile]float32
+		var hiBuf [clampHalfFallbackTile]float32
+		for p := start; p < end; p += clampHalfFallbackTile {
+			tile := min(clampHalfFallbackTile, end-p)
+			xt := xBuf[:tile]
+			toF32(xt, xS[p:p+tile])
+			switch {
+			case minScalar && maxScalar:
+				for i, v := range xt {
+					if v < scalarLo {
+						v = scalarLo
+					}
+					if v > scalarHi {
+						v = scalarHi
+					}
+					xt[i] = v
+				}
+			case minScalar:
+				ht := hiBuf[:tile]
+				toF32(ht, maxS[p:p+tile])
+				for i, v := range xt {
+					if v < scalarLo {
+						v = scalarLo
+					}
+					if v > ht[i] {
+						v = ht[i]
+					}
+					xt[i] = v
+				}
+			case maxScalar:
+				lt := loBuf[:tile]
+				toF32(lt, minS[p:p+tile])
+				for i, v := range xt {
+					if v < lt[i] {
+						v = lt[i]
+					}
+					if v > scalarHi {
+						v = scalarHi
+					}
+					xt[i] = v
+				}
+			default:
+				lt := loBuf[:tile]
+				ht := hiBuf[:tile]
+				toF32(lt, minS[p:p+tile])
+				toF32(ht, maxS[p:p+tile])
+				for i, v := range xt {
+					if v < lt[i] {
+						v = lt[i]
+					}
+					if v > ht[i] {
+						v = ht[i]
+					}
+					xt[i] = v
+				}
 			}
-			if maxScalar {
-				hiIdx = 0
-			}
-			v := xS[i].Float32()
-			if lo := minS[loIdx].Float32(); v < lo {
-				v = lo
-			}
-			if hi := maxS[hiIdx].Float32(); v > hi {
-				v = hi
-			}
-			outS[i] = float16.FromFloat32(v)
+			fromF32(outS[p:p+tile], xt)
 		}
 	}
 	if n >= clampMinParallelSize && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
@@ -202,30 +263,12 @@ func execClampFloat16(backend *gobackend.Backend, minS, xS, maxS, outS []float16
 	}
 }
 
+func execClampFloat16(backend *gobackend.Backend, minS, xS, maxS, outS []float16.Float16, minScalar, maxScalar bool) {
+	conv := gobackend.ActiveHalfSliceConverters()
+	execClampHalf(backend, minS, xS, maxS, outS, minScalar, maxScalar, conv.Float16ToFloat32, conv.Float32ToFloat16)
+}
+
 func execClampBFloat16(backend *gobackend.Backend, minS, xS, maxS, outS []bfloat16.BFloat16, minScalar, maxScalar bool) {
-	n := len(xS)
-	runChunk := func(start, end int) {
-		for i := start; i < end; i++ {
-			loIdx, hiIdx := i, i
-			if minScalar {
-				loIdx = 0
-			}
-			if maxScalar {
-				hiIdx = 0
-			}
-			v := xS[i].Float32()
-			if lo := minS[loIdx].Float32(); v < lo {
-				v = lo
-			}
-			if hi := maxS[hiIdx].Float32(); v > hi {
-				v = hi
-			}
-			outS[i] = bfloat16.FromFloat32(v)
-		}
-	}
-	if n >= clampMinParallelSize && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
-		backend.Scheduler.ParallelizeChunks(n, clampMinParallelSize/2, runChunk)
-	} else {
-		runChunk(0, n)
-	}
+	conv := gobackend.ActiveHalfSliceConverters()
+	execClampHalf(backend, minS, xS, maxS, outS, minScalar, maxScalar, conv.BFloat16ToFloat32, conv.Float32ToBFloat16)
 }

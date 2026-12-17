@@ -28,12 +28,27 @@ func execReduceSumSpatialNCHWc(backend *gobackend.Backend, node *gobackend.Node,
 	hw := d.logicalIn.Dimensions[2] * d.logicalIn.Dimensions[3]
 	cBlocks := nchwcBlocks(C, cBlk)
 
-	outBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, B, C))
+	outDType := d.outShape.DType
+	outBuf, err := backend.GetBuffer(shapes.Make(outDType, B, C))
 	if err != nil {
 		return nil, err
 	}
+	if backend.NoOps || outBuf.RawShape.IsZeroSize() {
+		return outBuf, nil
+	}
 	inFlat := inputs[0].Flat.([]float32)
-	outFlat := outBuf.Flat.([]float32)
+	var outFlat []float32
+	var outF32Scratch *gobackend.Buffer
+	if outDType == dtypes.Float32 {
+		outFlat = outBuf.Flat.([]float32)
+	} else {
+		outF32Scratch, outFlat, err = GetScratchFloat32(backend, B*C)
+		if err != nil {
+			backend.PutBuffer(outBuf)
+			return nil, err
+		}
+		defer backend.PutBuffer(outF32Scratch)
+	}
 
 	blockStride := hw * cBlk
 	batchStride := cBlocks * blockStride
@@ -71,6 +86,9 @@ func execReduceSumSpatialNCHWc(backend *gobackend.Backend, node *gobackend.Node,
 		for t := range totalTasks {
 			runBlock(t)
 		}
+	}
+	if outF32Scratch != nil {
+		convertFloat32ToHalfBuffer(backend, outFlat, outBuf)
 	}
 	return outBuf, nil
 }
@@ -183,15 +201,21 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 		} else {
 			xFlat = outFlat
 		}
-		cFlat = inputs[1].Flat.([]float32)
 	} else {
 		cBuf = inputs[0]
-		cFlat = inputs[0].Flat.([]float32)
 		if inputs[1] != nil {
 			xFlat = inputs[1].Flat.([]float32)
 		} else {
 			xFlat = outFlat
 		}
+	}
+	cFlat, cScratch, err := bufferToFloat32Slice(backend, cBuf)
+	if err != nil {
+		backend.PutBuffer(outBuf)
+		return nil, err
+	}
+	if cScratch != nil {
+		defer backend.PutBuffer(cScratch)
 	}
 
 	isBatchedChan := cBuf.RawShape.Rank() >= 4 && cBuf.RawShape.Dimensions[0] > 1
@@ -305,8 +329,8 @@ func execUnaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*
 	outFlat := outBuf.Flat.([]float32)
 
 	if d.isClamp {
-		cMin := inputs[0].Flat.([]float32)[0]
-		cMax := inputs[2].Flat.([]float32)[0]
+		cMin := scalarBufferToFloat32(inputs[0])
+		cMax := scalarBufferToFloat32(inputs[2])
 		n := len(outFlat)
 		runChunk := func(start, end int) {
 			src, dst := inFlat[start:end], outFlat[start:end]

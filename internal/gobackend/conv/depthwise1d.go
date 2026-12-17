@@ -4,7 +4,6 @@ package conv
 
 import (
 	"github.com/gomlx/compute"
-	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 )
 
@@ -28,7 +27,7 @@ var conv1DDepthwiseGeneralFloat32Fn func(inFlat, kerFlat, outRow []float32, inBa
 // keeping overlapping input rows hot in L1/L2 cache.
 func execConv1DDepthwise(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, _ []bool) (*gobackend.Buffer, error) {
 	input, kernel := inputs[0], inputs[1]
-	if input.RawShape.DType != dtypes.Float32 || kernel.RawShape.DType != dtypes.Float32 {
+	if !isFloatOrHalfDType(input.RawShape.DType) || kernel.RawShape.DType != input.RawShape.DType {
 		return nil, gobackend.ErrFallback
 	}
 	params, ok := node.Data.(*convNode)
@@ -69,6 +68,9 @@ func execConv1DDepthwise(backend *gobackend.Backend, node *gobackend.Node, input
 	outShape := node.Shape
 	if outShape.IsDynamic() {
 		return nil, gobackend.ErrFallback
+	}
+	if isHalfDType(input.RawShape.DType) {
+		return execConvHalfViaFloat32(backend, node, inputs, execConv1DDepthwise)
 	}
 	outS := outShape.Dimensions[1]
 	output, err := backend.GetBuffer(outShape)

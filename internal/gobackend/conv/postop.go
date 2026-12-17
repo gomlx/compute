@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/gomlx/compute"
-	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/activations"
 	"github.com/gomlx/compute/internal/gobackend/dot/matmul"
@@ -48,10 +47,10 @@ func (p convPostOp) equal(o convPostOp) bool {
 }
 
 // CanFuseConvPostOp implements gobackend.ConvPostOpFusionTarget.
-// Currently opts in 1D (NCW) and 2D (NCHW) Float32 convolutions with batchGroupCount == 1
+// Opts in 1D (NCW) and 2D (NCHW) Float32/Float16/BFloat16 convolutions with batchGroupCount == 1
 // that do not already carry fused post-ops.
 func (c *convNode) CanFuseConvPostOp(outShape shapes.Shape) bool {
-	if c.postOp.hasAny() || c.batchGroupCount != 1 || outShape.DType != dtypes.Float32 {
+	if c.postOp.hasAny() || c.batchGroupCount != 1 || !isFloatOrHalfDType(outShape.DType) {
 		return false
 	}
 	rank := outShape.Rank()
@@ -109,20 +108,33 @@ func (c *convNode) WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.
 
 // convPostOpRuntime holds resolved runtime slices and shared activation kernel for a fused ConvGeneral.
 type convPostOpRuntime struct {
-	hasAny      bool
-	bias        []float32 // nil, len 1 (scalar), or len outC (per-channel)
-	residual    []float32 // nil or len B*outC*outHW
-	actType     compute.ActivationType
-	actFn       activations.InPlaceFn[float32]
-	rowPostOpFn activations.RowPostOpFn[float32]
-	biasTileFn  activations.BiasTileFn[float32]
-	actMinChunk int
-	hasClamp    bool
-	clampMin    float32
-	clampMax    float32
+	hasAny          bool
+	bias            []float32 // nil, len 1 (scalar), or len outC (per-channel)
+	residual        []float32 // nil or len B*outC*outHW
+	biasScratch     *gobackend.Buffer
+	residualScratch *gobackend.Buffer
+	actType         compute.ActivationType
+	actFn           activations.InPlaceFn[float32]
+	rowPostOpFn     activations.RowPostOpFn[float32]
+	biasTileFn      activations.BiasTileFn[float32]
+	actMinChunk     int
+	hasClamp        bool
+	clampMin        float32
+	clampMax        float32
 }
 
-func resolveConvPostOpFloat32(params *convNode, inputs []*gobackend.Buffer) (convPostOpRuntime, error) {
+func (rt *convPostOpRuntime) release(backend *gobackend.Backend) {
+	if rt.biasScratch != nil {
+		backend.PutBuffer(rt.biasScratch)
+		rt.biasScratch = nil
+	}
+	if rt.residualScratch != nil {
+		backend.PutBuffer(rt.residualScratch)
+		rt.residualScratch = nil
+	}
+}
+
+func resolveConvPostOpFloat32(backend *gobackend.Backend, params *convNode, inputs []*gobackend.Buffer) (convPostOpRuntime, error) {
 	p := params.postOp
 	if !p.hasAny() {
 		return convPostOpRuntime{}, nil
@@ -131,20 +143,30 @@ func resolveConvPostOpFloat32(params *convNode, inputs []*gobackend.Buffer) (con
 		hasAny: true,
 	}
 	if p.biasInputIdx >= 0 {
-		rt.bias = inputs[p.biasInputIdx].Flat.([]float32)
+		var err error
+		rt.bias, rt.biasScratch, err = bufferToFloat32Slice(backend, inputs[p.biasInputIdx])
+		if err != nil {
+			return convPostOpRuntime{}, err
+		}
 	}
 	if p.residualInputIdx >= 0 {
-		rt.residual = inputs[p.residualInputIdx].Flat.([]float32)
+		var err error
+		rt.residual, rt.residualScratch, err = bufferToFloat32Slice(backend, inputs[p.residualInputIdx])
+		if err != nil {
+			rt.release(backend)
+			return convPostOpRuntime{}, err
+		}
 	}
 	if p.clampMinInputIdx >= 0 && p.clampMaxInputIdx >= 0 {
 		rt.hasClamp = true
-		rt.clampMin = inputs[p.clampMinInputIdx].Flat.([]float32)[0]
-		rt.clampMax = inputs[p.clampMaxInputIdx].Flat.([]float32)[0]
+		rt.clampMin = scalarBufferToFloat32(inputs[p.clampMinInputIdx])
+		rt.clampMax = scalarBufferToFloat32(inputs[p.clampMaxInputIdx])
 	}
 	if p.activation.Type != compute.ActivationNone {
 		rt.actType = p.activation.Type
 		actFn, meta := activations.GetForConfig[float32](p.activation)
 		if actFn == nil {
+			rt.release(backend)
 			return convPostOpRuntime{}, errors.Wrapf(compute.ErrNotImplemented,
 				"ConvGeneral fused activation %s not implemented for Float32", p.activation.Type)
 		}

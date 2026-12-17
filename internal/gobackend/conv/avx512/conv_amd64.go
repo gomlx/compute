@@ -117,14 +117,25 @@ func ConvKernelGradAVX512_1x32Float32Asm(
 
 func execConvGeneralAVX512(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, _ []bool) (*gobackend.Buffer, error) {
 	input, kernel := inputs[0], inputs[1]
-	if input.RawShape.DType != dtypes.Float32 {
+	dt := input.RawShape.DType
+	if dt != dtypes.Float32 && !conv.IsHalfDType(dt) {
 		return nil, gobackend.ErrFallback
 	}
 	p := conv.GetConv2DParams(node)
 	switch p.Kind {
 	case conv.Conv2DStandard:
+		if conv.IsHalfDType(dt) {
+			return conv.ExecHalfViaFloat32(backend, input, kernel, node.Shape, func(inF32, kerF32 *gobackend.Buffer, outShapeF32 shapes.Shape) (*gobackend.Buffer, error) {
+				return execConvStandardAVX512(backend, &p, inF32, kerF32, outShapeF32)
+			})
+		}
 		return execConvStandardAVX512(backend, &p, input, kernel, node.Shape)
 	case conv.Conv2DKernelGrad:
+		if conv.IsHalfDType(dt) {
+			return conv.ExecHalfViaFloat32(backend, input, kernel, node.Shape, func(inF32, kerF32 *gobackend.Buffer, outShapeF32 shapes.Shape) (*gobackend.Buffer, error) {
+				return execConvKernelGradAVX512(backend, &p, inF32, kerF32, outShapeF32)
+			})
+		}
 		return execConvKernelGradAVX512(backend, &p, input, kernel, node.Shape)
 	default:
 		return nil, gobackend.ErrFallback
