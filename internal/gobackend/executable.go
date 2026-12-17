@@ -172,6 +172,60 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		}
 	}
 
+	// Fuse single-consumer NCHW/NCW Float32 ConvGeneral -> [Add(bias)] -> [Add(residual)] ->
+	// [FusedActivation | Clamp(scalarMin, ·, scalarMax)] chains into the ConvGeneral node so
+	// bias, residual, and activation execute inline via the shared matmul.Epilogue while tiles
+	// are hot in L1/L2 cache.
+	if fe.fuseConvPostOps() {
+		clear(fe.NumUses)
+		for i := range fe.Dependents {
+			fe.Dependents[i] = fe.Dependents[i][:0]
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
+
+	// Fuse single-consumer Concatenate(axis=C) -> 1x1 NCHW/NCW Float32 ConvGeneral pairs into
+	// the ConvGeneral node (preserving any post-ops fused above) so the concatenated activation
+	// tensor is never materialized in DRAM.
+	if fe.fuseConvConcatInputs() {
+		clear(fe.NumUses)
+		for i := range fe.Dependents {
+			fe.Dependents[i] = fe.Dependents[i][:0]
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
+
+	// Run optional internal layout optimization pass (e.g., NCHW16c blocked-channel layout
+	// propagation for Float32 2D vision convolution subgraphs).
+	if layoutOptimizationPass != nil && layoutOptimizationPass(fe) {
+		if err := f.DAGSort(); err != nil {
+			return nil, errors.WithMessage(err, "DAG sorting after layout optimization pass failed")
+		}
+		numNodesToProcess = 0
+		for _, output := range f.Outputs {
+			numNodesToProcess = max(numNodesToProcess, output.Index+1)
+		}
+		fe.NumNodesToProcess = numNodesToProcess
+		fe.NumUses = make([]int, numNodesToProcess)
+		fe.Dependents = make([][]int, numNodesToProcess)
+		fe.MaxInputs = 0
+		for nodeIdx := range numNodesToProcess {
+			node := f.Nodes[nodeIdx]
+			totalCaptured := 0
+			for _, closureCaptures := range node.CapturedInputs {
+				totalCaptured += len(closureCaptures)
+			}
+			fe.MaxInputs = max(fe.MaxInputs, len(node.Inputs)+totalCaptured)
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
+
 	// Fuse sibling FusedDense / FusedQuantizedDense projections sharing the same activation
 	// input x (e.g., gate_proj + up_proj, or q_proj + k_proj + v_proj) into a single
 	// multi-output node so LHS is read/packed/quantized once and M<=6 decode runs all
@@ -964,6 +1018,293 @@ func (fe *FunctionExecutable) fuseSingleConsumerResidualAddIntoLayerNorm() bool 
 	return rewired
 }
 
+// ConvPostOpFusionTarget is implemented by convNode so compile-time graph optimization can
+// fuse single-consumer ConvGeneral -> [Add(bias)] -> [Add(residual)] -> [FusedActivation | Clamp]
+// chains into a single ConvGeneral node with inline L1/L2 epilogue execution.
+type ConvPostOpFusionTarget interface {
+	CanFuseConvPostOp(outShape shapes.Shape) bool
+	WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.ActivationConfig, clampMinIdx, clampMaxIdx int) any
+}
+
+// ConvConcatInputFusionTarget is implemented by convNode so compile-time graph optimization can
+// fuse single-consumer Concatenate(axis=C) -> 1x1 NCHW/NCW Float32 ConvGeneral pairs without
+// materializing the concatenated activation tensor.
+type ConvConcatInputFusionTarget interface {
+	CanFuseConvConcatInput(concatShape, kernelShape, outShape shapes.Shape) bool
+	WithFusedConvConcatInput(extraStartIdx, extraCount int) any
+}
+
+var layoutOptimizationPass func(fe *FunctionExecutable) bool
+
+// RegisterLayoutOptimizationPass registers an optional compile-time graph pass (such as
+// NCHW16c blocked-channel layout propagation) that runs after Conv post-op and concat fusions.
+func RegisterLayoutOptimizationPass(fn func(fe *FunctionExecutable) bool) {
+	layoutOptimizationPass = fn
+}
+
+func isNCHWChannelBiasShape(biasShape, convOutShape shapes.Shape) bool {
+	if biasShape.DType != convOutShape.DType || biasShape.IsDynamic() {
+		return false
+	}
+	if biasShape.DType != dtypes.Float32 && biasShape.DType != dtypes.Float16 && biasShape.DType != dtypes.BFloat16 {
+		return false
+	}
+	if biasShape.IsScalar() {
+		return true
+	}
+	if biasShape.Rank() != convOutShape.Rank() {
+		return false
+	}
+	if biasShape.Dimensions[0] != 1 {
+		return false
+	}
+	outC := convOutShape.Dimensions[1]
+	if biasShape.Dimensions[1] != 1 && (outC <= 0 || biasShape.Dimensions[1] != outC) {
+		return false
+	}
+	for d := 2; d < biasShape.Rank(); d++ {
+		if biasShape.Dimensions[d] != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// fuseConvPostOps forward-folds single-consumer post-convolution chains:
+//
+//	ConvGeneral(x, W) -> [Add(bias)] -> [Add(residual)] -> [FusedActivation | Clamp(scalarMin, ·, scalarMax)]
+//
+// into the final node in the chain, preserving topological order even when bias/residual nodes
+// were created after the original ConvGeneral node.
+func (fe *FunctionExecutable) fuseConvPostOps() bool {
+	f := fe.Function
+	isOutput := make([]bool, fe.NumNodesToProcess)
+	for _, out := range f.Outputs {
+		if out != nil && out.Index >= 0 && out.Index < fe.NumNodesToProcess {
+			isOutput[out.Index] = true
+		}
+	}
+
+	soleConsumer := func(n *Node) *Node {
+		idx := n.Index
+		if idx < 0 || idx >= fe.NumNodesToProcess || isOutput[idx] {
+			return nil
+		}
+		if fe.NumUses[idx] != 1 || len(fe.Dependents[idx]) != 1 {
+			return nil
+		}
+		depIdx := fe.Dependents[idx][0]
+		if depIdx < 0 || depIdx >= fe.NumNodesToProcess || fe.NumUses[depIdx] == 0 {
+			return nil
+		}
+		return f.Nodes[depIdx]
+	}
+
+	rewired := false
+	for nodeIdx := range fe.NumNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		convNode := f.Nodes[nodeIdx]
+		if convNode.OpType != compute.OpTypeConvGeneral || len(convNode.Inputs) != 2 {
+			continue
+		}
+		convTarget, ok := convNode.Data.(ConvPostOpFusionTarget)
+		if !ok || !convTarget.CanFuseConvPostOp(convNode.Shape) {
+			continue
+		}
+
+		cur := convNode
+		var (
+			biasNode     *Node
+			residualNode *Node
+			actCfg       compute.ActivationConfig
+			clampMinNode *Node
+			clampMaxNode *Node
+			absorbed     []*Node
+		)
+
+		// Stage 1: optional channel/scalar bias Add.
+		if next := soleConsumer(cur); next != nil && next.OpType == compute.OpTypeAdd && len(next.Inputs) == 2 {
+			var other *Node
+			if next.Inputs[0] == cur {
+				other = next.Inputs[1]
+			} else if next.Inputs[1] == cur {
+				other = next.Inputs[0]
+			}
+			if other != nil && other != cur && next.Shape.Equal(convNode.Shape) && isNCHWChannelBiasShape(other.Shape, convNode.Shape) {
+				biasNode = other
+				cur = next
+				absorbed = append(absorbed, next)
+			}
+		}
+
+		// Stage 2: optional same-shape residual Add.
+		if next := soleConsumer(cur); next != nil && next.OpType == compute.OpTypeAdd && len(next.Inputs) == 2 {
+			var other *Node
+			if next.Inputs[0] == cur {
+				other = next.Inputs[1]
+			} else if next.Inputs[1] == cur {
+				other = next.Inputs[0]
+			}
+			if other != nil && other != cur && next.Shape.Equal(convNode.Shape) &&
+				other.Shape.DType == convNode.Shape.DType && other.Shape.Equal(convNode.Shape) {
+				residualNode = other
+				cur = next
+				absorbed = append(absorbed, next)
+			}
+		}
+
+		// Stage 3: optional shape-preserving FusedActivation or scalar-bounded Clamp (e.g. ReLU6).
+		if next := soleConsumer(cur); next != nil {
+			if next.OpType == compute.OpTypeFusedActivation && len(next.Inputs) == 1 && next.Inputs[0] == cur {
+				if actSource, ok := next.Data.(FusedActivationSource); ok {
+					cfg := actSource.ActivationConfig()
+					if cfg.Type != compute.ActivationNone && cfg.Type != compute.ActivationSwiGLU && next.Shape.Equal(convNode.Shape) {
+						actCfg = cfg
+						cur = next
+						absorbed = append(absorbed, next)
+					}
+				}
+			} else if next.OpType == compute.OpTypeClamp && len(next.Inputs) == 3 && next.Inputs[1] == cur {
+				minN, maxN := next.Inputs[0], next.Inputs[2]
+				if minN != cur && maxN != cur &&
+					minN.Shape.DType == convNode.Shape.DType && minN.Shape.IsScalar() &&
+					maxN.Shape.DType == convNode.Shape.DType && maxN.Shape.IsScalar() &&
+					next.Shape.Equal(convNode.Shape) {
+					clampMinNode = minN
+					clampMaxNode = maxN
+					cur = next
+					absorbed = append(absorbed, next)
+				}
+			}
+		}
+
+		if cur == convNode {
+			continue
+		}
+
+		// Forward-fold the entire chain into cur (preserving topological DAG order).
+		newInputs := make([]*Node, 2, 6)
+		newInputs[0] = convNode.Inputs[0]
+		newInputs[1] = convNode.Inputs[1]
+		biasIdx, residualIdx, clampMinIdx, clampMaxIdx := -1, -1, -1, -1
+		if biasNode != nil {
+			biasIdx = len(newInputs)
+			newInputs = append(newInputs, biasNode)
+		}
+		if residualNode != nil {
+			residualIdx = len(newInputs)
+			newInputs = append(newInputs, residualNode)
+		}
+		if clampMinNode != nil && clampMaxNode != nil {
+			clampMinIdx = len(newInputs)
+			newInputs = append(newInputs, clampMinNode)
+			clampMaxIdx = len(newInputs)
+			newInputs = append(newInputs, clampMaxNode)
+		}
+
+		mergedAnns := slices.Clone(convNode.Annotations)
+		for _, ab := range absorbed {
+			mergedAnns = profile.MergeAnnotations(mergedAnns, ab.Annotations, ab.OpType)
+		}
+
+		cur.OpType = compute.OpTypeConvGeneral
+		cur.Inputs = newInputs
+		cur.Data = convTarget.WithFusedConvPostOp(biasIdx, residualIdx, actCfg, clampMinIdx, clampMaxIdx)
+		cur.Annotations = mergedAnns
+
+		totalCaptured := 0
+		for _, closureCaptures := range cur.CapturedInputs {
+			totalCaptured += len(closureCaptures)
+		}
+		fe.MaxInputs = max(fe.MaxInputs, len(cur.Inputs)+totalCaptured)
+		rewired = true
+	}
+	return rewired
+}
+
+// fuseConvConcatInputs folds single-consumer Concatenate(axis=1, x_0, x_1, ..., x_{k-1}) into a
+// consuming 1x1 NCHW/NCW Float32 ConvGeneral node (which may already carry fused post-ops).
+//
+// Inputs[0] is replaced with x_0, Inputs[1] (kernel) and any existing post-op inputs remain at
+// their exact indices, and x_1..x_{k-1} are appended at [extraStartIdx : extraStartIdx+extraCount].
+// Because every x_j precedes the Concatenate node, topological DAG order is strictly preserved.
+func (fe *FunctionExecutable) fuseConvConcatInputs() bool {
+	f := fe.Function
+	isOutput := make([]bool, fe.NumNodesToProcess)
+	for _, out := range f.Outputs {
+		if out != nil && out.Index >= 0 && out.Index < fe.NumNodesToProcess {
+			isOutput[out.Index] = true
+		}
+	}
+
+	rewired := false
+	for nodeIdx := range fe.NumNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		convNode := f.Nodes[nodeIdx]
+		if convNode.OpType != compute.OpTypeConvGeneral || len(convNode.Inputs) < 2 {
+			continue
+		}
+		convTarget, ok := convNode.Data.(ConvConcatInputFusionTarget)
+		if !ok {
+			continue
+		}
+		concatNode := convNode.Inputs[0]
+		if concatNode == nil || concatNode.OpType != compute.OpTypeConcatenate || len(concatNode.Inputs) < 2 {
+			continue
+		}
+		concatIdx := concatNode.Index
+		if concatIdx < 0 || concatIdx >= fe.NumNodesToProcess || isOutput[concatIdx] {
+			continue
+		}
+		if fe.NumUses[concatIdx] != 1 || len(fe.Dependents[concatIdx]) != 1 || fe.Dependents[concatIdx][0] != nodeIdx {
+			continue
+		}
+		axis, ok := concatNode.Data.(int)
+		if !ok || axis != 1 {
+			continue
+		}
+		if !convTarget.CanFuseConvConcatInput(concatNode.Shape, convNode.Inputs[1].Shape, convNode.Shape) {
+			continue
+		}
+		expectedRank := concatNode.Shape.Rank()
+		totalC := 0
+		validBranches := true
+		for _, br := range concatNode.Inputs {
+			if br == nil || br.Shape.DType != concatNode.Shape.DType || br.Shape.Rank() != expectedRank || br.Shape.Dimensions[1] <= 0 {
+				validBranches = false
+				break
+			}
+			totalC += br.Shape.Dimensions[1]
+		}
+		if !validBranches || totalC != concatNode.Shape.Dimensions[1] {
+			continue
+		}
+
+		origLen := len(convNode.Inputs)
+		extraCount := len(concatNode.Inputs) - 1
+		newInputs := make([]*Node, origLen+extraCount)
+		copy(newInputs, convNode.Inputs)
+		newInputs[0] = concatNode.Inputs[0]
+		copy(newInputs[origLen:], concatNode.Inputs[1:])
+
+		convNode.Inputs = newInputs
+		convNode.Data = convTarget.WithFusedConvConcatInput(origLen, extraCount)
+		convNode.Annotations = profile.MergeAnnotations(convNode.Annotations, concatNode.Annotations, concatNode.OpType)
+
+		totalCaptured := 0
+		for _, closureCaptures := range convNode.CapturedInputs {
+			totalCaptured += len(closureCaptures)
+		}
+		fe.MaxInputs = max(fe.MaxInputs, len(convNode.Inputs)+totalCaptured)
+		rewired = true
+	}
+	return rewired
+}
+
 // funcExecBuffers holds intermediate results during function execution.
 type funcExecBuffers struct {
 	// results hold the calculated computations at each step (indexed by idx).
@@ -1183,6 +1524,7 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 	}
 
 	// Collect outputs
+	isTopLevel := fe.Function.RawParent == nil
 	outputs := make([]*Buffer, len(fe.OutputNodes))
 	for i, outNode := range fe.OutputNodes {
 		outIdx := outNode.Index
@@ -1195,9 +1537,15 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 			fe.ExecutionBuffersPool.Put(execBuf)
 			return nil, errors.Errorf("output %d not computed", i)
 		}
-		if !execBuf.owned[outIdx] || execBuf.results[outIdx].IsView() {
-			// Clone the buffer since we don't own it or it is a zero-copy view over another buffer.
-			outputs[i], err = backend.CloneBuffer(execBuf.results[outIdx])
+		mustDetachArena := isTopLevel && execBuf.results[outIdx].isArenaBacked()
+		if !execBuf.owned[outIdx] || execBuf.results[outIdx].IsView() || mustDetachArena {
+			// Clone the buffer since we don't own it, it is a zero-copy view over another buffer,
+			// or it is backed by activationArena (which must not escape top-level Execute).
+			if isTopLevel {
+				outputs[i], err = backend.cloneBufferOffArena(execBuf.results[outIdx])
+			} else {
+				outputs[i], err = backend.CloneBuffer(execBuf.results[outIdx])
+			}
 			if err != nil {
 				for j := range i {
 					backend.PutBuffer(outputs[j])
@@ -1206,7 +1554,7 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 				fe.ExecutionBuffersPool.Put(execBuf)
 				return nil, err
 			}
-			if execBuf.owned[outIdx] && execBuf.results[outIdx].IsView() {
+			if execBuf.owned[outIdx] && (execBuf.results[outIdx].IsView() || mustDetachArena) {
 				backend.PutBuffer(execBuf.results[outIdx])
 			}
 		} else {
@@ -1749,6 +2097,19 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		execBuf.results[nodeIdx] = result
 		execBuf.owned[nodeIdx] = true
 
+	case node.CustomExecutor != nil:
+		result, err := node.CustomExecutor(backend, node, inputBuffers, inputsOwned)
+		if err != nil {
+			return errors.WithMessagef(err, "executing %s", node.OpType)
+		}
+		if klog.V(1).Enabled() {
+			if err := result.Check(); err != nil {
+				klog.Errorf("executing %s: output buffer %p: %v", node.OpType, result, err)
+			}
+		}
+		execBuf.results[nodeIdx] = result
+		execBuf.owned[nodeIdx] = true
+
 	case closureExecutor != nil:
 		// Build []ClosureInputs from node.capturedInputs (already grouped per closure).
 		closureInputs := make([]ClosureInputs, len(node.CapturedInputs))
@@ -1887,9 +2248,9 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		if fe.foldedConstants != nil && fe.isFoldedFrontier[nodeIdx] && !backend.NoOps {
 			cacheBuf := result
 			cloned := false
-			if result.IsView() || result.HasLiveViews() {
+			if result.IsView() || result.HasLiveViews() || result.isArenaBacked() {
 				var cloneErr error
-				cacheBuf, cloneErr = backend.CloneBuffer(result)
+				cacheBuf, cloneErr = backend.cloneBufferOffArena(result)
 				if cloneErr == nil {
 					cloned = true
 				} else {

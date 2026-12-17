@@ -126,10 +126,10 @@ func FusedQuantizedDenseWithInfo(x, weight, bias shapes.Shape, options Quantized
 	if options.WeightQuantization == nil {
 		return info, errors.Errorf("FusedQuantizedDense: options.WeightQuantization must not be nil")
 	}
-	for _, q := range []*QuantizationShapes{options.WeightQuantization, options.XQuantization, options.OutputQuantization} {
+	for _, q := range []*QuantizationShapes{options.XQuantization, options.OutputQuantization} {
 		if q != nil && q.PackedDType != dtypes.InvalidDType {
 			return info, errors.Wrapf(compute.ErrNotImplemented,
-				"FusedQuantizedDense: PackedDType (%s) is not yet supported", q.PackedDType)
+				"FusedQuantizedDense: PackedDType (%s) is only supported on WeightQuantization", q.PackedDType)
 		}
 	}
 
@@ -475,6 +475,27 @@ func validateQuantizedWeight(opName string, weight shapes.Shape, wq *Quantizatio
 	}
 	if layout != compute.DenseLayoutInputOutputs && layout != compute.DenseLayoutOutputsInput {
 		return 0, 0, scaleLayout, zpLayout, errors.Errorf("%s: unknown WeightLayout %v", opName, layout)
+	}
+
+	if wq.PackedDType != dtypes.InvalidDType {
+		pdt := wq.PackedDType
+		if !pdt.IsPacked() {
+			return 0, 0, scaleLayout, zpLayout, errors.Errorf(
+				"%s: WeightQuantization.PackedDType must be a sub-byte integer dtype (Int2/Uint2/Int4/Uint4), got %s", opName, pdt)
+		}
+		if wq.Scheme == compute.QuantGGML {
+			return 0, 0, scaleLayout, zpLayout, errors.Errorf(
+				"%s: WeightQuantization.PackedDType (%s) cannot be used with QuantGGML", opName, pdt)
+		}
+		if weight.DType != dtypes.Uint8 {
+			return 0, 0, scaleLayout, zpLayout, errors.Errorf(
+				"%s: when WeightQuantization.PackedDType (%s) is set, weight must have DType Uint8, got %s", opName, pdt, weight.DType)
+		}
+		weight = shapes.Shape{
+			DType:      pdt,
+			Dimensions: []int{weight.Dimensions[0], weight.Dimensions[1] * pdt.ValuesPerStorageUnit()},
+			AxisNames:  weight.AxisNames,
+		}
 	}
 
 	switch wq.Scheme {

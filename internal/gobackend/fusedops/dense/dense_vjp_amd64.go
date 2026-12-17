@@ -12,8 +12,8 @@ import (
 
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
-	"github.com/gomlx/compute/internal/gobackend/ops/avx2"
-	"github.com/gomlx/compute/internal/gobackend/ops/avx512"
+	"github.com/gomlx/compute/internal/gobackend/conv/avx2"
+	"github.com/gomlx/compute/internal/gobackend/conv/avx512"
 	"github.com/gomlx/compute/shapes"
 )
 

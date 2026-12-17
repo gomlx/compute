@@ -40,11 +40,12 @@ func quantizedFloatChunkSize(totalCols, rowLen, maxScratchFloats int) int {
 func buildQuantizedFloatMatmulEpilogue(actCfg compute.ActivationConfig, bias []float32) (epilogue matmul.Epilogue[float32], appliedAct bool) {
 	epilogue.Bias = bias
 	if actCfg.Type != compute.ActivationNone && actCfg.Type != compute.ActivationSwiGLU {
-		actFn, actMeta := activations.GetWithMetadata[float32](actCfg.Type)
+		actFn, actMeta := activations.GetForConfig[float32](actCfg)
 		if actFn != nil {
 			epilogue.Activation = actFn
 			epilogue.ActivationMinParallelChunk = actMeta.EffectiveMinParallelChunk()
-			epilogue.BiasTileActivation = activations.GetBiasTile[float32](actCfg.Type)
+			epilogue.BiasTileActivation = activations.GetBiasTileForConfig[float32](actCfg)
+			epilogue.RowPostOp = activations.GetRowPostOpForConfig[float32](actCfg)
 			appliedAct = true
 		}
 	}
@@ -341,7 +342,7 @@ func execQuantizedDenseLinearOrNF4FloatMatmul(
 			data.floatDotNodeData,
 			maxScratchFloats,
 			func(nStart, nEnd int, dst []float32) {
-				dequantLinearOrNF4ColsChunk(backend, scheme, wBuf, wScales, wZPF32, K, N, nStart, nEnd, sLayout, zpLayout, dst)
+				dequantLinearOrNF4ColsChunk(backend, scheme, wBuf, data.weightDType, wScales, wZPF32, K, N, nStart, nEnd, sLayout, zpLayout, dst)
 			},
 		)
 	}
@@ -357,7 +358,7 @@ func execQuantizedDenseLinearOrNF4FloatMatmul(
 		data.floatDotNodeData,
 		maxScratchFloats,
 		func(nStart, nEnd int, dst []float32) {
-			dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, wScales, wZPF32, nStart, nEnd, K, sLayout, zpLayout, dst)
+			dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScales, wZPF32, nStart, nEnd, K, sLayout, zpLayout, dst)
 		},
 	)
 }
@@ -368,6 +369,7 @@ func dequantLinearOrNF4RowsChunk(
 	backend *gobackend.Backend,
 	scheme compute.QuantizationScheme,
 	wBuf *gobackend.Buffer,
+	wDT dtypes.DType,
 	wScales, wZPs []float32,
 	rStart, rEnd, rowLen int,
 	sLayout, zpLayout shapeinference.BlockParamLayout,
@@ -377,7 +379,7 @@ func dequantLinearOrNF4RowsChunk(
 	if numRows <= 0 || rowLen <= 0 {
 		return
 	}
-	reader := makeWeightRowReader(wBuf, rowLen)
+	reader := makeWeightRowReaderWithDType(wBuf, wDT, rowLen)
 	colStep := sLayout.ColBlockSize
 	if wZPs != nil && zpLayout.ColBlockSize < colStep {
 		colStep = zpLayout.ColBlockSize
@@ -484,6 +486,7 @@ func dequantLinearOrNF4ColsChunk(
 	backend *gobackend.Backend,
 	scheme compute.QuantizationScheme,
 	wBuf *gobackend.Buffer,
+	wDT dtypes.DType,
 	wScales, wZPs []float32,
 	K, N, nStart, nEnd int,
 	sLayout, zpLayout shapeinference.BlockParamLayout,
@@ -493,7 +496,7 @@ func dequantLinearOrNF4ColsChunk(
 	if K <= 0 || colLen <= 0 {
 		return
 	}
-	reader := makeWeightRowReader(wBuf, N)
+	reader := makeWeightRowReaderWithDType(wBuf, wDT, N)
 	colStep := sLayout.ColBlockSize
 	if wZPs != nil && zpLayout.ColBlockSize < colStep {
 		colStep = zpLayout.ColBlockSize

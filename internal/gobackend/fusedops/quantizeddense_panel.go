@@ -354,7 +354,7 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 			totalStrips := (N + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 			cached := backend.AllocConstantBytes(data.wConstantData, totalStrips*stripBytes)
 			unpackQuantLinearStrips(
-				backend, in.weight, isIO, wScales, wZPF32, wSLayout, wZPLayout,
+				backend, in.weight, data.weightDType, isIO, wScales, wZPF32, wSLayout, wZPLayout,
 				K, N, 0, N, kBlock, quadsPerSubBlk, numSubBlocks, panelFmt, cached,
 			)
 			return cached
@@ -423,7 +423,7 @@ func execQuantizedDenseLinearPanelDynamicInt8(
 		chunkCols := min(colChunk, N-nStart)
 		numStrips := (chunkCols + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 		unpackQuantLinearStrips(
-			backend, in.weight, isIO, wScales, wZPF32, wSLayout, wZPLayout,
+			backend, in.weight, data.weightDType, isIO, wScales, wZPF32, wSLayout, wZPLayout,
 			K, N, nStart, chunkCols, kBlock, quadsPerSubBlk, numSubBlocks, panelFmt,
 			panel[:numStrips*stripBytes],
 		)
@@ -524,10 +524,10 @@ func quantizeSymmetricInt8PanelRowsScalar(
 	}
 }
 
-func quantLinearShiftAndReader(wBuf *gobackend.Buffer) (shiftC int32, isUint8 bool) {
-	switch wBuf.RawShape.DType {
+func quantLinearShiftAndReader(wDT dtypes.DType) (shiftC int32, isUint8 bool) {
+	switch wDT {
 	case dtypes.Uint8, dtypes.Uint4, dtypes.Uint2:
-		return 0, wBuf.RawShape.DType == dtypes.Uint8
+		return 0, wDT == dtypes.Uint8
 	case dtypes.Int8:
 		return 128, false
 	case dtypes.Int4:
@@ -542,6 +542,7 @@ func quantLinearShiftAndReader(wBuf *gobackend.Buffer) (shiftC int32, isUint8 bo
 func unpackQuantLinearStrips(
 	backend *gobackend.Backend,
 	wBuf *gobackend.Buffer,
+	wDT dtypes.DType,
 	isIO bool,
 	wScales, wZPF32 []float32,
 	wSLayout, wZPLayout interface {
@@ -551,7 +552,7 @@ func unpackQuantLinearStrips(
 	panelFmt gobackend.QuantizedPanelFormat,
 	panel []uint8,
 ) {
-	shiftC, _ := quantLinearShiftAndReader(wBuf)
+	shiftC, _ := quantLinearShiftAndReader(wDT)
 	shiftF32 := float32(shiftC)
 	bPad := quadsPerSubBlk * 4
 	stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, quadsPerSubBlk)
@@ -636,7 +637,6 @@ func unpackQuantLinearStrips(
 	// Fast direct nibble-packing path for OutputsInput [N, K] packed Uint4/Int4 ->
 	// QuantizedPanelUint4F16 / QuantizedPanelUint4F16Sym: avoids unpacking to []int8
 	// entirely when rows are byte-aligned (K%2 == 0 and kBlock%8 == 0).
-	wDT := wBuf.RawShape.DType
 	isU4Sym := panelFmt == gobackend.QuantizedPanelUint4F16Sym
 	fastPacked4Bit := !isIO && (panelFmt == gobackend.QuantizedPanelUint4F16 || isU4Sym) &&
 		(wDT == dtypes.Uint4 || wDT == dtypes.Int4) && K%2 == 0 && kBlock%8 == 0 && K%kBlock == 0
@@ -735,7 +735,7 @@ func unpackQuantLinearStrips(
 
 		if isIO {
 			// W has shape [K, N]. Unpack row-by-row across the strip's 16 columns.
-			reader := makeWeightRowReader(wBuf, N)
+			reader := makeWeightRowReaderWithDType(wBuf, wDT, N)
 			var rowScratch []int8
 			if reader.needsScratch() {
 				rowScratch = make([]int8, N)
@@ -782,7 +782,7 @@ func unpackQuantLinearStrips(
 		}
 
 		// OutputsInput: W has shape [N, K]. Each row n is contiguous along K!
-		reader := makeWeightRowReader(wBuf, K)
+		reader := makeWeightRowReaderWithDType(wBuf, wDT, K)
 		var rowScratch []int8
 		if reader.needsScratch() {
 			rowScratch = make([]int8, K)

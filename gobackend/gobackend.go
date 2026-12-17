@@ -24,6 +24,11 @@
 //     off-heap mmap chunks advised with MADV_HUGEPAGE on Linux, reference-counted per Builder/Executable
 //     so chunks are unmapped back to the OS when all referencing executables are finalized (default: true;
 //     can also be configured via GOMLX_GO_CONSTANT_ARENA).
+//   - activation_arena[=<true|false>]: allocate transient execution activation and op scratch buffers
+//     (>= 64 KiB) from a dynamic coalescing 2 MiB-aligned off-heap mmap + MADV_HUGEPAGE arena instead of
+//     per-size-bucket Go-heap buffer pools, keeping live working sets compact in L3 cache and reducing
+//     dTLB misses and GC overhead without restricting execution order or parallelism (default: true;
+//     can also be configured via GOMLX_GO_ACTIVATION_ARENA).
 //   - no_probe[=<true|false>]: disable the one-time cached DRAM bandwidth saturation probe used to
 //     pick an optimal worker count for strictly memory-bound ops such as M==1 LLM decode (default: false;
 //     can also be configured via GOMLX_GO_NO_PROBE). Useful for small/memory-constrained processes that

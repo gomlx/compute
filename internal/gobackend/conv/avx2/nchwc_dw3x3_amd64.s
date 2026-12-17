@@ -1,0 +1,377 @@
+// Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+//go:build amd64 && goexperiment.simd && go1.27
+
+#include "textflag.h"
+
+// nchwcDW3x3PlaneArgs layout (104 bytes):
+//    0(DI): R0Ptr      (*float32) - input row 0 at (yIntStart, xIntStart)
+//    8(DI): R1Ptr      (*float32) - input row 1 at (yIntStart, xIntStart)
+//   16(DI): R2Ptr      (*float32) - input row 2 at (yIntStart, xIntStart)
+//   24(DI): WPtr       (*float32) - packed weights [9][8]float32
+//   32(DI): OutPtr     (*float32) - output at (yIntStart, xIntStart)
+//   40(DI): BiasPtr    (*float32) - [8]float32 bias or nil
+//   48(DI): ResPtr     (*float32) - residual at (yIntStart, xIntStart) or nil
+//   56(DI): Count      (int64)    - interior pixels per row (xIntEnd - xIntStart)
+//   64(DI): NumRows    (int64)    - interior rows (yIntEnd - yIntStart)
+//   72(DI): InRowStep  (int64)    - byte delta from row end to next row start for R0/R1/R2
+//   80(DI): OutRowStep (int64)    - byte delta from row end to next row start for Out/Res
+//   88(DI): Flags      (int64)    - bit1=Relu, bit2=Clamp
+//   96(DI): ClampMin   (float32)
+//  100(DI): ClampMax   (float32)
+//
+// Register budget (all 16 YMMs, zero stack spills, weights loaded once per plane strip):
+//   Y0..Y8:   9 pinned weights (w00..w22)
+//   Y9..Y12:  4 output pixel accumulators (a0..a3)
+//   Y13:      vInit (bias or 0)
+//   Y14:      sliding input vector load
+//   Y15:      epilogue scratch (0 / clampMin / clampMax)
+
+#define DW8_S1_ROW4(PTR, W0, W1, W2) \
+	VMOVUPS 0(PTR), Y14; \
+	VFMADD231PS W0, Y14, Y9; \
+	VMOVUPS 32(PTR), Y14; \
+	VFMADD231PS W1, Y14, Y9; \
+	VFMADD231PS W0, Y14, Y10; \
+	VMOVUPS 64(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y9; \
+	VFMADD231PS W1, Y14, Y10; \
+	VFMADD231PS W0, Y14, Y11; \
+	VMOVUPS 96(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y10; \
+	VFMADD231PS W1, Y14, Y11; \
+	VFMADD231PS W0, Y14, Y12; \
+	VMOVUPS 128(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y11; \
+	VFMADD231PS W1, Y14, Y12; \
+	VMOVUPS 160(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y12
+
+#define DW8_S2_ROW4(PTR, W0, W1, W2) \
+	VMOVUPS 0(PTR), Y14; \
+	VFMADD231PS W0, Y14, Y9; \
+	VMOVUPS 32(PTR), Y14; \
+	VFMADD231PS W1, Y14, Y9; \
+	VMOVUPS 64(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y9; \
+	VFMADD231PS W0, Y14, Y10; \
+	VMOVUPS 96(PTR), Y14; \
+	VFMADD231PS W1, Y14, Y10; \
+	VMOVUPS 128(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y10; \
+	VFMADD231PS W0, Y14, Y11; \
+	VMOVUPS 160(PTR), Y14; \
+	VFMADD231PS W1, Y14, Y11; \
+	VMOVUPS 192(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y11; \
+	VFMADD231PS W0, Y14, Y12; \
+	VMOVUPS 224(PTR), Y14; \
+	VFMADD231PS W1, Y14, Y12; \
+	VMOVUPS 256(PTR), Y14; \
+	VFMADD231PS W2, Y14, Y12
+
+// func convNCHW8cDW3x3PlaneS1AVX2Asm(args *nchwcDW3x3PlaneArgs)
+TEXT ·convNCHW8cDW3x3PlaneS1AVX2Asm(SB), NOSPLIT, $0-8
+	MOVQ args+0(FP), DI
+	MOVQ 64(DI), SI
+	TESTQ SI, SI
+	JLE s1_ret
+	CMPQ 56(DI), $0
+	JLE s1_ret
+
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 24(DI), AX
+	MOVQ 32(DI), R11
+	MOVQ 40(DI), BX
+	MOVQ 48(DI), R12
+	MOVQ 88(DI), DX
+
+	VMOVUPS 0(AX), Y0
+	VMOVUPS 32(AX), Y1
+	VMOVUPS 64(AX), Y2
+	VMOVUPS 96(AX), Y3
+	VMOVUPS 128(AX), Y4
+	VMOVUPS 160(AX), Y5
+	VMOVUPS 192(AX), Y6
+	VMOVUPS 224(AX), Y7
+	VMOVUPS 256(AX), Y8
+
+	VXORPS Y13, Y13, Y13
+	TESTQ BX, BX
+	JZ s1_no_bias
+	VMOVUPS 0(BX), Y13
+s1_no_bias:
+	MOVQ 72(DI), BX // InRowStep
+	MOVQ 80(DI), AX // OutRowStep
+
+s1_row_loop:
+	MOVQ 56(DI), CX
+
+s1_loop4:
+	CMPQ CX, $4
+	JL s1_loop1
+
+	VMOVAPS Y13, Y9
+	VMOVAPS Y13, Y10
+	VMOVAPS Y13, Y11
+	VMOVAPS Y13, Y12
+
+	DW8_S1_ROW4(R8, Y0, Y1, Y2)
+	DW8_S1_ROW4(R9, Y3, Y4, Y5)
+	DW8_S1_ROW4(R10, Y6, Y7, Y8)
+
+	TESTQ R12, R12
+	JZ s1_ep4
+	VADDPS 0(R12), Y9, Y9
+	VADDPS 32(R12), Y10, Y10
+	VADDPS 64(R12), Y11, Y11
+	VADDPS 96(R12), Y12, Y12
+	ADDQ $128, R12
+s1_ep4:
+	TESTQ $2, DX
+	JZ s1_clamp4
+	VXORPS Y15, Y15, Y15
+	VMAXPS Y15, Y9, Y9
+	VMAXPS Y15, Y10, Y10
+	VMAXPS Y15, Y11, Y11
+	VMAXPS Y15, Y12, Y12
+	JMP s1_store4
+s1_clamp4:
+	TESTQ $4, DX
+	JZ s1_store4
+	VBROADCASTSS 96(DI), Y15
+	VMAXPS Y15, Y9, Y9
+	VMAXPS Y15, Y10, Y10
+	VMAXPS Y15, Y11, Y11
+	VMAXPS Y15, Y12, Y12
+	VBROADCASTSS 100(DI), Y15
+	VMINPS Y15, Y9, Y9
+	VMINPS Y15, Y10, Y10
+	VMINPS Y15, Y11, Y11
+	VMINPS Y15, Y12, Y12
+s1_store4:
+	VMOVUPS Y9, 0(R11)
+	VMOVUPS Y10, 32(R11)
+	VMOVUPS Y11, 64(R11)
+	VMOVUPS Y12, 96(R11)
+
+	ADDQ $128, R8
+	ADDQ $128, R9
+	ADDQ $128, R10
+	ADDQ $128, R11
+	SUBQ $4, CX
+	JMP s1_loop4
+
+s1_loop1:
+	TESTQ CX, CX
+	JLE s1_next_row
+
+	VMOVAPS Y13, Y9
+	VFMADD231PS 0(R8), Y0, Y9
+	VFMADD231PS 32(R8), Y1, Y9
+	VFMADD231PS 64(R8), Y2, Y9
+	VFMADD231PS 0(R9), Y3, Y9
+	VFMADD231PS 32(R9), Y4, Y9
+	VFMADD231PS 64(R9), Y5, Y9
+	VFMADD231PS 0(R10), Y6, Y9
+	VFMADD231PS 32(R10), Y7, Y9
+	VFMADD231PS 64(R10), Y8, Y9
+
+	TESTQ R12, R12
+	JZ s1_ep1
+	VADDPS 0(R12), Y9, Y9
+	ADDQ $32, R12
+s1_ep1:
+	TESTQ $2, DX
+	JZ s1_clamp1
+	VXORPS Y15, Y15, Y15
+	VMAXPS Y15, Y9, Y9
+	JMP s1_store1
+s1_clamp1:
+	TESTQ $4, DX
+	JZ s1_store1
+	VBROADCASTSS 96(DI), Y15
+	VMAXPS Y15, Y9, Y9
+	VBROADCASTSS 100(DI), Y15
+	VMINPS Y15, Y9, Y9
+s1_store1:
+	VMOVUPS Y9, 0(R11)
+
+	ADDQ $32, R8
+	ADDQ $32, R9
+	ADDQ $32, R10
+	ADDQ $32, R11
+	DECQ CX
+	JMP s1_loop1
+
+s1_next_row:
+	DECQ SI
+	JZ s1_done
+	ADDQ BX, R8
+	ADDQ BX, R9
+	ADDQ BX, R10
+	ADDQ AX, R11
+	TESTQ R12, R12
+	JZ s1_row_loop
+	ADDQ AX, R12
+	JMP s1_row_loop
+
+s1_done:
+	VZEROUPPER
+s1_ret:
+	RET
+
+// func convNCHW8cDW3x3PlaneS2AVX2Asm(args *nchwcDW3x3PlaneArgs)
+TEXT ·convNCHW8cDW3x3PlaneS2AVX2Asm(SB), NOSPLIT, $0-8
+	MOVQ args+0(FP), DI
+	MOVQ 64(DI), SI
+	TESTQ SI, SI
+	JLE s2_ret
+	CMPQ 56(DI), $0
+	JLE s2_ret
+
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 24(DI), AX
+	MOVQ 32(DI), R11
+	MOVQ 40(DI), BX
+	MOVQ 48(DI), R12
+	MOVQ 88(DI), DX
+
+	VMOVUPS 0(AX), Y0
+	VMOVUPS 32(AX), Y1
+	VMOVUPS 64(AX), Y2
+	VMOVUPS 96(AX), Y3
+	VMOVUPS 128(AX), Y4
+	VMOVUPS 160(AX), Y5
+	VMOVUPS 192(AX), Y6
+	VMOVUPS 224(AX), Y7
+	VMOVUPS 256(AX), Y8
+
+	VXORPS Y13, Y13, Y13
+	TESTQ BX, BX
+	JZ s2_no_bias
+	VMOVUPS 0(BX), Y13
+s2_no_bias:
+	MOVQ 72(DI), BX // InRowStep
+	MOVQ 80(DI), AX // OutRowStep
+
+s2_row_loop:
+	MOVQ 56(DI), CX
+
+s2_loop4:
+	CMPQ CX, $4
+	JL s2_loop1
+
+	VMOVAPS Y13, Y9
+	VMOVAPS Y13, Y10
+	VMOVAPS Y13, Y11
+	VMOVAPS Y13, Y12
+
+	DW8_S2_ROW4(R8, Y0, Y1, Y2)
+	DW8_S2_ROW4(R9, Y3, Y4, Y5)
+	DW8_S2_ROW4(R10, Y6, Y7, Y8)
+
+	TESTQ R12, R12
+	JZ s2_ep4
+	VADDPS 0(R12), Y9, Y9
+	VADDPS 32(R12), Y10, Y10
+	VADDPS 64(R12), Y11, Y11
+	VADDPS 96(R12), Y12, Y12
+	ADDQ $128, R12
+s2_ep4:
+	TESTQ $2, DX
+	JZ s2_clamp4
+	VXORPS Y15, Y15, Y15
+	VMAXPS Y15, Y9, Y9
+	VMAXPS Y15, Y10, Y10
+	VMAXPS Y15, Y11, Y11
+	VMAXPS Y15, Y12, Y12
+	JMP s2_store4
+s2_clamp4:
+	TESTQ $4, DX
+	JZ s2_store4
+	VBROADCASTSS 96(DI), Y15
+	VMAXPS Y15, Y9, Y9
+	VMAXPS Y15, Y10, Y10
+	VMAXPS Y15, Y11, Y11
+	VMAXPS Y15, Y12, Y12
+	VBROADCASTSS 100(DI), Y15
+	VMINPS Y15, Y9, Y9
+	VMINPS Y15, Y10, Y10
+	VMINPS Y15, Y11, Y11
+	VMINPS Y15, Y12, Y12
+s2_store4:
+	VMOVUPS Y9, 0(R11)
+	VMOVUPS Y10, 32(R11)
+	VMOVUPS Y11, 64(R11)
+	VMOVUPS Y12, 96(R11)
+
+	ADDQ $256, R8
+	ADDQ $256, R9
+	ADDQ $256, R10
+	ADDQ $128, R11
+	SUBQ $4, CX
+	JMP s2_loop4
+
+s2_loop1:
+	TESTQ CX, CX
+	JLE s2_next_row
+
+	VMOVAPS Y13, Y9
+	VFMADD231PS 0(R8), Y0, Y9
+	VFMADD231PS 32(R8), Y1, Y9
+	VFMADD231PS 64(R8), Y2, Y9
+	VFMADD231PS 0(R9), Y3, Y9
+	VFMADD231PS 32(R9), Y4, Y9
+	VFMADD231PS 64(R9), Y5, Y9
+	VFMADD231PS 0(R10), Y6, Y9
+	VFMADD231PS 32(R10), Y7, Y9
+	VFMADD231PS 64(R10), Y8, Y9
+
+	TESTQ R12, R12
+	JZ s2_ep1
+	VADDPS 0(R12), Y9, Y9
+	ADDQ $32, R12
+s2_ep1:
+	TESTQ $2, DX
+	JZ s2_clamp1
+	VXORPS Y15, Y15, Y15
+	VMAXPS Y15, Y9, Y9
+	JMP s2_store1
+s2_clamp1:
+	TESTQ $4, DX
+	JZ s2_store1
+	VBROADCASTSS 96(DI), Y15
+	VMAXPS Y15, Y9, Y9
+	VBROADCASTSS 100(DI), Y15
+	VMINPS Y15, Y9, Y9
+s2_store1:
+	VMOVUPS Y9, 0(R11)
+
+	ADDQ $64, R8
+	ADDQ $64, R9
+	ADDQ $64, R10
+	ADDQ $32, R11
+	DECQ CX
+	JMP s2_loop1
+
+s2_next_row:
+	DECQ SI
+	JZ s2_done
+	ADDQ BX, R8
+	ADDQ BX, R9
+	ADDQ BX, R10
+	ADDQ AX, R11
+	TESTQ R12, R12
+	JZ s2_row_loop
+	ADDQ AX, R12
+	JMP s2_row_loop
+
+s2_done:
+	VZEROUPPER
+s2_ret:
+	RET

@@ -97,6 +97,7 @@ var Capabilities = compute.Capabilities{
 		compute.OpTypeArgMinMax:             true,
 		compute.OpTypeBitcast:               true,
 		compute.OpTypeBroadcastInDim:        true,
+		compute.OpTypeClamp:                 true,
 		compute.OpTypeDynamicBroadcastInDim: true,
 		compute.OpTypeConcatenate:           true,
 		compute.OpTypeConvertDType:          true,

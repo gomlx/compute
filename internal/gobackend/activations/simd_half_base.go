@@ -1390,3 +1390,160 @@ func vjpSwiGLUBFloat16SIMD(x, dOutput, dx []bfloat16.BFloat16, numRows, hiddenDi
 		}
 	}
 }
+
+func SoftplusBFloat16SIMD(in, out []bfloat16.BFloat16) { //alt:bfloat16
+//alt:float16 func SoftplusFloat16SIMD(in, out []float16.Float16) {
+	n := len(in)
+	if n == 0 {
+		return
+	}
+	vecLen := simd.BroadcastUint16s(0).Len()
+	i := 0
+	for ; i+vecLen <= n; i += vecLen {
+		v := bfloat16.LoadBFloat16s(in[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 v := float16.LoadFloat16s(in[i : i+vecLen])
+		even, odd := bfloat16.ToFloat32SIMD(v) //alt:bfloat16
+		//alt:float16 even, odd := float16.ToFloat32SIMD(v)
+		even = simdmath.SoftplusFloat32(even)
+		odd = simdmath.SoftplusFloat32(odd)
+		res := bfloat16.FromFloat32SIMD(even, odd) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(even, odd)
+		bfloat16.StoreBFloat16s(res, out[i:i+vecLen]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16s(res, out[i:i+vecLen])
+	}
+	if i < n {
+		v, _ := bfloat16.LoadBFloat16sPart(in[i:]) //alt:bfloat16
+		//alt:float16 v, _ := float16.LoadFloat16sPart(in[i:])
+		even, odd := bfloat16.ToFloat32SIMD(v) //alt:bfloat16
+		//alt:float16 even, odd := float16.ToFloat32SIMD(v)
+		even = simdmath.SoftplusFloat32(even)
+		odd = simdmath.SoftplusFloat32(odd)
+		res := bfloat16.FromFloat32SIMD(even, odd) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(even, odd)
+		bfloat16.StoreBFloat16sPart(res, out[i:]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16sPart(res, out[i:])
+	}
+}
+
+func SoftplusWithBetaBFloat16SIMD(in, out []bfloat16.BFloat16, beta float64) { //alt:bfloat16
+//alt:float16 func SoftplusWithBetaFloat16SIMD(in, out []float16.Float16, beta float64) {
+	n := len(in)
+	if n == 0 {
+		return
+	}
+	vecLen := simd.BroadcastUint16s(0).Len()
+	vBeta := simd.BroadcastFloat32s(float32(beta))
+	vInvBeta := simd.BroadcastFloat32s(float32(1.0 / beta))
+	i := 0
+	for ; i+vecLen <= n; i += vecLen {
+		v := bfloat16.LoadBFloat16s(in[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 v := float16.LoadFloat16s(in[i : i+vecLen])
+		even, odd := bfloat16.ToFloat32SIMD(v) //alt:bfloat16
+		//alt:float16 even, odd := float16.ToFloat32SIMD(v)
+		even = simdmath.SoftplusBetaFloat32(even, vBeta, vInvBeta)
+		odd = simdmath.SoftplusBetaFloat32(odd, vBeta, vInvBeta)
+		res := bfloat16.FromFloat32SIMD(even, odd) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(even, odd)
+		bfloat16.StoreBFloat16s(res, out[i:i+vecLen]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16s(res, out[i:i+vecLen])
+	}
+	if i < n {
+		v, _ := bfloat16.LoadBFloat16sPart(in[i:]) //alt:bfloat16
+		//alt:float16 v, _ := float16.LoadFloat16sPart(in[i:])
+		even, odd := bfloat16.ToFloat32SIMD(v) //alt:bfloat16
+		//alt:float16 even, odd := float16.ToFloat32SIMD(v)
+		even = simdmath.SoftplusBetaFloat32(even, vBeta, vInvBeta)
+		odd = simdmath.SoftplusBetaFloat32(odd, vBeta, vInvBeta)
+		res := bfloat16.FromFloat32SIMD(even, odd) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(even, odd)
+		bfloat16.StoreBFloat16sPart(res, out[i:]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16sPart(res, out[i:])
+	}
+}
+
+func vjpSoftplusBFloat16SIMD(y, x, dOutput, dx []bfloat16.BFloat16) { //alt:bfloat16
+//alt:float16 func vjpSoftplusFloat16SIMD(y, x, dOutput, dx []float16.Float16) {
+	_ = y
+	n := len(dOutput)
+	if n == 0 {
+		return
+	}
+	vecLen := simd.BroadcastUint16s(0).Len()
+	i := 0
+	for ; i+vecLen <= n; i += vecLen {
+		vX := bfloat16.LoadBFloat16s(x[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 vX := float16.LoadFloat16s(x[i : i+vecLen])
+		evenX, oddX := bfloat16.ToFloat32SIMD(vX) //alt:bfloat16
+		//alt:float16 evenX, oddX := float16.ToFloat32SIMD(vX)
+		vDOut := bfloat16.LoadBFloat16s(dOutput[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 vDOut := float16.LoadFloat16s(dOutput[i : i+vecLen])
+		evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+		//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+		evenDx := evenDOut.Mul(simdmath.SigmoidFloat32(evenX))
+		oddDx := oddDOut.Mul(simdmath.SigmoidFloat32(oddX))
+		res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+		bfloat16.StoreBFloat16s(res, dx[i:i+vecLen]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16s(res, dx[i:i+vecLen])
+	}
+	if i < n {
+		vX, _ := bfloat16.LoadBFloat16sPart(x[i:]) //alt:bfloat16
+		//alt:float16 vX, _ := float16.LoadFloat16sPart(x[i:])
+		evenX, oddX := bfloat16.ToFloat32SIMD(vX) //alt:bfloat16
+		//alt:float16 evenX, oddX := float16.ToFloat32SIMD(vX)
+		vDOut, _ := bfloat16.LoadBFloat16sPart(dOutput[i:]) //alt:bfloat16
+		//alt:float16 vDOut, _ := float16.LoadFloat16sPart(dOutput[i:])
+		evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+		//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+		evenDx := evenDOut.Mul(simdmath.SigmoidFloat32(evenX))
+		oddDx := oddDOut.Mul(simdmath.SigmoidFloat32(oddX))
+		res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+		bfloat16.StoreBFloat16sPart(res, dx[i:]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16sPart(res, dx[i:])
+	}
+}
+
+func vjpSoftplusWithBetaBFloat16SIMD(y, x, dOutput, dx []bfloat16.BFloat16, beta float64) { //alt:bfloat16
+//alt:float16 func vjpSoftplusWithBetaFloat16SIMD(y, x, dOutput, dx []float16.Float16, beta float64) {
+	_ = y
+	n := len(dOutput)
+	if n == 0 {
+		return
+	}
+	vecLen := simd.BroadcastUint16s(0).Len()
+	vBeta := simd.BroadcastFloat32s(float32(beta))
+	i := 0
+	for ; i+vecLen <= n; i += vecLen {
+		vX := bfloat16.LoadBFloat16s(x[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 vX := float16.LoadFloat16s(x[i : i+vecLen])
+		evenX, oddX := bfloat16.ToFloat32SIMD(vX) //alt:bfloat16
+		//alt:float16 evenX, oddX := float16.ToFloat32SIMD(vX)
+		vDOut := bfloat16.LoadBFloat16s(dOutput[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 vDOut := float16.LoadFloat16s(dOutput[i : i+vecLen])
+		evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+		//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+		evenDx := evenDOut.Mul(simdmath.SigmoidFloat32(evenX.Mul(vBeta)))
+		oddDx := oddDOut.Mul(simdmath.SigmoidFloat32(oddX.Mul(vBeta)))
+		res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+		bfloat16.StoreBFloat16s(res, dx[i:i+vecLen]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16s(res, dx[i:i+vecLen])
+	}
+	if i < n {
+		vX, _ := bfloat16.LoadBFloat16sPart(x[i:]) //alt:bfloat16
+		//alt:float16 vX, _ := float16.LoadFloat16sPart(x[i:])
+		evenX, oddX := bfloat16.ToFloat32SIMD(vX) //alt:bfloat16
+		//alt:float16 evenX, oddX := float16.ToFloat32SIMD(vX)
+		vDOut, _ := bfloat16.LoadBFloat16sPart(dOutput[i:]) //alt:bfloat16
+		//alt:float16 vDOut, _ := float16.LoadFloat16sPart(dOutput[i:])
+		evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+		//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+		evenDx := evenDOut.Mul(simdmath.SigmoidFloat32(evenX.Mul(vBeta)))
+		oddDx := oddDOut.Mul(simdmath.SigmoidFloat32(oddX.Mul(vBeta)))
+		res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+		bfloat16.StoreBFloat16sPart(res, dx[i:]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16sPart(res, dx[i:])
+	}
+}

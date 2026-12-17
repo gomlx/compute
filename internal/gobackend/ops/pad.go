@@ -314,6 +314,75 @@ func padWithConcreteConfig(backend *gobackend.Backend, operand, fillValue *gobac
 		return output, nil
 	}
 
+	// Fast path for zero-fill 2D spatial padding on interior-free (H, W) axes with optional outer
+	// untouched axis (e.g. NCHW [B, C, H, W] padded on H and W): parallelizes across outer planes
+	// and avoids clearing pixels overwritten by operand.
+	if isZero && len(outputBytes) > 0 && len(operandBytes) > 0 &&
+		((numMerged == 2 && mergedAxes[0].config.Interior == 0 && mergedAxes[1].config.Interior == 0) ||
+			(numMerged == 3 && isUntouched(mergedAxes[0].config) && mergedAxes[1].config.Interior == 0 && mergedAxes[2].config.Interior == 0)) {
+		outerDim := 1
+		hAxis := mergedAxes[0]
+		wAxis := mergedAxes[1]
+		if numMerged == 3 {
+			outerDim = mergedAxes[0].operandDim
+			hAxis = mergedAxes[1]
+			wAxis = mergedAxes[2]
+		}
+		yStartIn := max(0, -hAxis.config.Start)
+		yEndIn := min(hAxis.operandDim, hAxis.outputDim-hAxis.config.Start)
+		xStartIn := max(0, -wAxis.config.Start)
+		xEndIn := min(wAxis.operandDim, wAxis.outputDim-wAxis.config.Start)
+		if yStartIn >= yEndIn || xStartIn >= xEndIn {
+			clear(outputBytes)
+			return output, nil
+		}
+		outRowBytes := wAxis.outputDim * virtualElementSize
+		opRowBytes := wAxis.operandDim * virtualElementSize
+		outPlaneBytes := hAxis.outputDim * outRowBytes
+		opPlaneBytes := hAxis.operandDim * opRowBytes
+		yStartOut := hAxis.config.Start + yStartIn
+		yEndOut := hAxis.config.Start + yEndIn
+		xCopyStartOut := (wAxis.config.Start + xStartIn) * virtualElementSize
+		xCopyStartOp := xStartIn * virtualElementSize
+		xCopyBytes := (xEndIn - xStartIn) * virtualElementSize
+		xCopyEndOut := xCopyStartOut + xCopyBytes
+
+		runPlanes := func(oStart, oEnd int) {
+			for o := oStart; o < oEnd; o++ {
+				outPlaneBase := o * outPlaneBytes
+				opPlaneBase := o * opPlaneBytes
+				if yStartOut > 0 {
+					clear(outputBytes[outPlaneBase : outPlaneBase+yStartOut*outRowBytes])
+				}
+				for yIn := yStartIn; yIn < yEndIn; yIn++ {
+					yOut := hAxis.config.Start + yIn
+					outRow := outPlaneBase + yOut*outRowBytes
+					opRow := opPlaneBase + yIn*opRowBytes
+					if xCopyStartOut > 0 {
+						clear(outputBytes[outRow : outRow+xCopyStartOut])
+					}
+					copy(outputBytes[outRow+xCopyStartOut:outRow+xCopyEndOut],
+						operandBytes[opRow+xCopyStartOp:opRow+xCopyStartOp+xCopyBytes])
+					if xCopyEndOut < outRowBytes {
+						clear(outputBytes[outRow+xCopyEndOut : outRow+outRowBytes])
+					}
+				}
+				if yEndOut < hAxis.outputDim {
+					clear(outputBytes[outPlaneBase+yEndOut*outRowBytes : outPlaneBase+outPlaneBytes])
+				}
+			}
+		}
+		const minPadParallelBytes = 256 * 1024
+		if outerDim > 1 && len(outputBytes) >= minPadParallelBytes &&
+			backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			minOuter := max(1, (128*1024)/max(1, outPlaneBytes))
+			backend.Scheduler.ParallelizeChunks(outerDim, minOuter, runPlanes)
+		} else {
+			runPlanes(0, outerDim)
+		}
+		return output, nil
+	}
+
 	if isZero {
 		// Fast path: clear raw bytes directly (uses runtime SIMD memclr).
 		clear(outputBytes)

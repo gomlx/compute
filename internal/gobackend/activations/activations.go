@@ -1,5 +1,19 @@
 // Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
 
+// Package activations implements and registers activation functions, their VJPs,
+// and fused epilogue kernels (BiasTileFn and RowPostOpFn) for gobackend.
+//
+// Adding a new element-wise compute.ActivationType:
+//  1. compute/ops_fused.go: add enum value, VJPRequiresInput(), and regenerate enumer.
+//  2. activations/nosimd.go: implement & register forward and VJP kernels for Float32, Float64, BFloat16, Float16.
+//  3. activations/simd_full_base.go & simd_half_base.go: implement portable SIMD forward & VJP kernels
+//     (using support/simdmath helpers as needed), and register them in activations/simd.go.
+//  4. activations/simd_rowpostop_base.go: implement single-pass fused RowPostOp (bias+residual+activation)
+//     for Float32/Float64 and register it in activations/simd.go. (If omitted, GetRowPostOpForConfig
+//     falls back safely to a two-pass add + kernel wrapper.)
+//  5. Optional arch-specific assembly in activations/{avx512,avx2,neon}: register KernelFn, BiasTileFn,
+//     and/or MakeTwoPassRowPostOp at PriorityAVX512/PriorityAVX2/PriorityNEON when asm beats portable SIMD.
+//  6. Run `go generate ./internal/gobackend/activations/...` and add tests in activations_test.go.
 package activations
 
 import (
@@ -19,13 +33,24 @@ import (
 type InPlaceFn[T any] func(data []T)
 
 // BiasTileFn applies bias addition and activation in-place to a 2D sub-tile of output rows:
-//   for r := 0; r < numRows; r++ {
-//       for c := 0; c < width; c++ {
-//           out[r*rowStride + c] = act(out[r*rowStride + c] + bias[c])
-//       }
-//   }
+//
+//	for r := 0; r < numRows; r++ {
+//	    for c := 0; c < width; c++ {
+//	        out[r*rowStride + c] = act(out[r*rowStride + c] + bias[c])
+//	    }
+//	}
+//
 // out must have length at least (numRows-1)*rowStride + width, and bias must have length at least width.
 type BiasTileFn[T any] func(out []T, rowStride, numRows, width int, bias []T)
+
+// RowPostOpFn applies fused copy/in-place scalar bias, elementwise vector addition, and activation
+// across a single contiguous row:
+//
+//	dst[i] = act(src[i] + (bias if hasBias) + (res[i] if len(res) >= len(dst)))
+//
+// dst and src may alias for in-place execution. res may be nil/empty, a ConvGeneral residual row,
+// or a FusedDense column-bias vector (with hasBias == false).
+type RowPostOpFn[T any] func(dst, src, res []T, hasBias bool, bias T)
 
 // KernelFn applies an activation function from in to out (in and out can be the same slice).
 type KernelFn[T any] func(in, out []T)
@@ -99,9 +124,24 @@ var (
 	registryMu        sync.RWMutex
 	registry          = make(map[registrationKey]*registeredImpl)
 	biasTileRegistry  = make(map[registrationKey]*registeredSwiGLUImpl)
+	rowPostOpRegistry = make(map[registrationKey]*registeredSwiGLUImpl)
 	swigluRegistry    = make(map[dtypes.DType]*registeredSwiGLUImpl)
 	vjpRegistry       = make(map[registrationKey]*registeredVJPImpl)
 	swigluVJPRegistry = make(map[dtypes.DType]*registeredSwiGLUImpl)
+
+	// Optional portable SIMD hooks populated by simd.go when built with GOEXPERIMENT=simd.
+	rowAddFloat32SIMDFn               func(dst, src, res []float32, hasBias bool, bias float32)
+	rowAddFloat64SIMDFn               func(dst, src, res []float64, hasBias bool, bias float64)
+	softplusWithBetaFloat32SIMDFn     func(in, out []float32, beta float64)
+	softplusWithBetaFloat64SIMDFn     func(in, out []float64, beta float64)
+	softplusWithBetaBF16SIMDFn        func(in, out []bfloat16.BFloat16, beta float64)
+	softplusWithBetaF16SIMDFn         func(in, out []float16.Float16, beta float64)
+	vjpSoftplusWithBetaFloat32SIMDFn  func(y, x, dOutput, dx []float32, beta float64)
+	vjpSoftplusWithBetaFloat64SIMDFn  func(y, x, dOutput, dx []float64, beta float64)
+	vjpSoftplusWithBetaBF16SIMDFn     func(y, x, dOutput, dx []bfloat16.BFloat16, beta float64)
+	vjpSoftplusWithBetaF16SIMDFn      func(y, x, dOutput, dx []float16.Float16, beta float64)
+	rowPostOpSoftplusBetaFloat32SIMDFn func(dst, src, res []float32, hasBias bool, bias float32, beta float64)
+	rowPostOpSoftplusBetaFloat64SIMDFn func(dst, src, res []float64, hasBias bool, bias float64, beta float64)
 )
 
 // RegisterBiasTile registers a fused bias + activation 2D tile kernel for a specific activation type and data type.
@@ -141,6 +181,158 @@ func GetBiasTile[T gotype.Supported](act compute.ActivationType) BiasTileFn[T] {
 		return nil
 	}
 	return impl.kernel.(BiasTileFn[T])
+}
+
+// RegisterRowPostOp registers a fused copy/in-place bias + residual + activation row kernel
+// for a specific activation type and data type.
+func RegisterRowPostOp[T gotype.Supported](name string, act compute.ActivationType, fn RowPostOpFn[T], priority gobackend.RegisterPriority) {
+	dtype := dtypes.FromGenericsType[T]()
+	key := registrationKey{act: act, dtype: dtype}
+
+	registryMu.Lock()
+	defer registryMu.Unlock()
+
+	current, exists := rowPostOpRegistry[key]
+	if exists && priority < current.priority {
+		return
+	}
+	rowPostOpRegistry[key] = &registeredSwiGLUImpl{
+		name:     name,
+		kernel:   fn,
+		priority: priority,
+	}
+	klog.V(2).Infof("Registered row-postop activation %s/%s: %q (priority %d)", act, dtype, name, priority)
+}
+
+// GetRowPostOp returns the registered RowPostOpFn for the given activation type and data type T,
+// or nil if none is explicitly registered.
+func GetRowPostOp[T gotype.Supported](act compute.ActivationType) RowPostOpFn[T] {
+	if act == compute.ActivationNone {
+		return nil
+	}
+	dtype := dtypes.FromGenericsType[T]()
+	key := registrationKey{act: act, dtype: dtype}
+
+	registryMu.RLock()
+	impl, exists := rowPostOpRegistry[key]
+	registryMu.RUnlock()
+
+	if !exists || impl == nil {
+		return nil
+	}
+	return impl.kernel.(RowPostOpFn[T])
+}
+
+// RowAdd applies fused copy/in-place scalar bias and/or elementwise vector addition:
+//
+//	dst[i] = src[i] + (bias if hasBias) + (res[i] if len(res) >= len(dst))
+func RowAdd[T gotype.Supported](dst, src, res []T, hasBias bool, bias T) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	switch d := any(dst).(type) {
+	case []float32:
+		s := any(src).([]float32)
+		var r []float32
+		if len(res) >= n {
+			r = any(res).([]float32)
+		}
+		b := any(bias).(float32)
+		if fn := rowAddFloat32SIMDFn; fn != nil {
+			fn(d, s, r, hasBias, b)
+			return
+		}
+		rowAddScalar(d, s, r, hasBias, b)
+	case []float64:
+		s := any(src).([]float64)
+		var r []float64
+		if len(res) >= n {
+			r = any(res).([]float64)
+		}
+		b := any(bias).(float64)
+		if fn := rowAddFloat64SIMDFn; fn != nil {
+			fn(d, s, r, hasBias, b)
+			return
+		}
+		rowAddScalar(d, s, r, hasBias, b)
+	case []bfloat16.BFloat16:
+		s := any(src).([]bfloat16.BFloat16)
+		hasRes := len(res) >= n
+		var r []bfloat16.BFloat16
+		if hasRes {
+			r = any(res).([]bfloat16.BFloat16)
+		}
+		b := any(bias).(bfloat16.BFloat16).Float32()
+		for i := range n {
+			v := s[i].Float32()
+			if hasBias {
+				v += b
+			}
+			if hasRes {
+				v += r[i].Float32()
+			}
+			d[i] = bfloat16.FromFloat32(v)
+		}
+	case []float16.Float16:
+		s := any(src).([]float16.Float16)
+		hasRes := len(res) >= n
+		var r []float16.Float16
+		if hasRes {
+			r = any(res).([]float16.Float16)
+		}
+		b := any(bias).(float16.Float16).Float32()
+		for i := range n {
+			v := s[i].Float32()
+			if hasBias {
+				v += b
+			}
+			if hasRes {
+				v += r[i].Float32()
+			}
+			d[i] = float16.FromFloat32(v)
+		}
+	}
+}
+
+func rowAddScalar[T float32 | float64](dst, src, res []T, hasBias bool, bias T) {
+	n := len(dst)
+	hasRes := len(res) >= n
+	switch {
+	case hasBias && hasRes:
+		for i := range n {
+			dst[i] = src[i] + bias + res[i]
+		}
+	case hasBias:
+		for i := range n {
+			dst[i] = src[i] + bias
+		}
+	case hasRes:
+		for i := range n {
+			dst[i] = src[i] + res[i]
+		}
+	default:
+		copy(dst, src[:n])
+	}
+}
+
+// MakeTwoPassRowPostOp builds a RowPostOpFn that uses RowAdd followed by kernelFn in-place.
+// When neither bias nor residual is present, it invokes kernelFn(src, dst) directly in one pass.
+// Used both as the generic fallback and by arch packages whose handwritten assembly activation
+// kernels (e.g. AVX-512/AVX2/NEON SiLU, GELU, Sigmoid, Tanh) outperform single-pass portable SIMD.
+func MakeTwoPassRowPostOp[T gotype.Supported](kernelFn KernelFn[T]) RowPostOpFn[T] {
+	return func(dst, src, res []T, hasBias bool, bias T) {
+		n := len(dst)
+		if n == 0 {
+			return
+		}
+		if !hasBias && len(res) < n {
+			kernelFn(src[:n], dst)
+			return
+		}
+		RowAdd(dst, src, res, hasBias, bias)
+		kernelFn(dst, dst)
+	}
 }
 
 // Register registers an in-place activation function for a specific activation type and data type.
@@ -297,20 +489,78 @@ func GetKernelForConfig[T gotype.Supported](cfg compute.ActivationConfig) (Kerne
 		beta := cfg.EffectiveBeta()
 		switch dtypes.FromGenericsType[T]() {
 		case dtypes.Float32:
+			if simdFn := softplusWithBetaFloat32SIMDFn; simdFn != nil {
+				fn := KernelFn[float32](func(in, out []float32) { simdFn(in, out, beta) })
+				return any(fn).(KernelFn[T]), &DefaultKernelMetadata
+			}
 			fn := KernelFn[float32](func(in, out []float32) { SoftplusWithBetaNoSIMD(in, out, beta) })
 			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
 		case dtypes.Float64:
+			if simdFn := softplusWithBetaFloat64SIMDFn; simdFn != nil {
+				fn := KernelFn[float64](func(in, out []float64) { simdFn(in, out, beta) })
+				return any(fn).(KernelFn[T]), &DefaultKernelMetadata
+			}
 			fn := KernelFn[float64](func(in, out []float64) { SoftplusWithBetaNoSIMD(in, out, beta) })
 			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
 		case dtypes.BFloat16:
+			if simdFn := softplusWithBetaBF16SIMDFn; simdFn != nil {
+				fn := KernelFn[bfloat16.BFloat16](func(in, out []bfloat16.BFloat16) { simdFn(in, out, beta) })
+				return any(fn).(KernelFn[T]), &DefaultKernelMetadata
+			}
 			fn := KernelFn[bfloat16.BFloat16](func(in, out []bfloat16.BFloat16) { softplusBF16WithBetaNoSIMD(in, out, beta) })
 			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
 		case dtypes.Float16:
+			if simdFn := softplusWithBetaF16SIMDFn; simdFn != nil {
+				fn := KernelFn[float16.Float16](func(in, out []float16.Float16) { simdFn(in, out, beta) })
+				return any(fn).(KernelFn[T]), &DefaultKernelMetadata
+			}
 			fn := KernelFn[float16.Float16](func(in, out []float16.Float16) { softplusF16WithBetaNoSIMD(in, out, beta) })
 			return any(fn).(KernelFn[T]), &NoSIMDTranscendentalMetadata
 		}
 	}
 	return GetKernelWithMetadata[T](cfg.Type)
+}
+
+// GetRowPostOpForConfig returns the best fused RowPostOpFn for cfg (supporting all element-wise
+// activations including parameterized Softplus with custom Beta != 1.0).
+// If no specialized RowPostOpFn is registered for (cfg, T), falls back to MakeTwoPassRowPostOp
+// wrapping GetKernelForConfig[T](cfg). Returns nil for ActivationNone or unimplemented activations.
+func GetRowPostOpForConfig[T gotype.Supported](cfg compute.ActivationConfig) RowPostOpFn[T] {
+	if cfg.Type == compute.ActivationNone {
+		return nil
+	}
+	if cfg.Type == compute.ActivationSoftplus && cfg.EffectiveBeta() != 1.0 {
+		beta := cfg.EffectiveBeta()
+		switch dtypes.FromGenericsType[T]() {
+		case dtypes.Float32:
+			if simdFn := rowPostOpSoftplusBetaFloat32SIMDFn; simdFn != nil {
+				fn := RowPostOpFn[float32](func(dst, src, res []float32, hasBias bool, bias float32) {
+					simdFn(dst, src, res, hasBias, bias, beta)
+				})
+				return any(fn).(RowPostOpFn[T])
+			}
+		case dtypes.Float64:
+			if simdFn := rowPostOpSoftplusBetaFloat64SIMDFn; simdFn != nil {
+				fn := RowPostOpFn[float64](func(dst, src, res []float64, hasBias bool, bias float64) {
+					simdFn(dst, src, res, hasBias, bias, beta)
+				})
+				return any(fn).(RowPostOpFn[T])
+			}
+		}
+		kernelFn, _ := GetKernelForConfig[T](cfg)
+		if kernelFn == nil {
+			return nil
+		}
+		return MakeTwoPassRowPostOp(kernelFn)
+	}
+	if fn := GetRowPostOp[T](cfg.Type); fn != nil {
+		return fn
+	}
+	kernelFn, _ := GetKernelForConfig[T](cfg)
+	if kernelFn == nil {
+		return nil
+	}
+	return MakeTwoPassRowPostOp(kernelFn)
 }
 
 // GetForConfig returns the in-place activation function and metadata for cfg.
@@ -488,15 +738,31 @@ func GetVJPKernelForConfig[T gotype.Supported](cfg compute.ActivationConfig) (VJ
 		beta := cfg.EffectiveBeta()
 		switch dtypes.FromGenericsType[T]() {
 		case dtypes.Float32:
+			if simdFn := vjpSoftplusWithBetaFloat32SIMDFn; simdFn != nil {
+				fn := VJPKernelFn[float32](func(y, x, dOutput, dx []float32) { simdFn(y, x, dOutput, dx, beta) })
+				return any(fn).(VJPKernelFn[T]), &DefaultKernelMetadata
+			}
 			fn := VJPKernelFn[float32](func(y, x, dOutput, dx []float32) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
 			return any(fn).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
 		case dtypes.Float64:
+			if simdFn := vjpSoftplusWithBetaFloat64SIMDFn; simdFn != nil {
+				fn := VJPKernelFn[float64](func(y, x, dOutput, dx []float64) { simdFn(y, x, dOutput, dx, beta) })
+				return any(fn).(VJPKernelFn[T]), &DefaultKernelMetadata
+			}
 			fn := VJPKernelFn[float64](func(y, x, dOutput, dx []float64) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
 			return any(fn).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
 		case dtypes.BFloat16:
+			if simdFn := vjpSoftplusWithBetaBF16SIMDFn; simdFn != nil {
+				fn := VJPKernelFn[bfloat16.BFloat16](func(y, x, dOutput, dx []bfloat16.BFloat16) { simdFn(y, x, dOutput, dx, beta) })
+				return any(fn).(VJPKernelFn[T]), &DefaultKernelMetadata
+			}
 			f32Fn := VJPKernelFn[float32](func(y, x, dOutput, dx []float32) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
 			return any(MakeBF16VJPKernelFromF32(f32Fn)).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
 		case dtypes.Float16:
+			if simdFn := vjpSoftplusWithBetaF16SIMDFn; simdFn != nil {
+				fn := VJPKernelFn[float16.Float16](func(y, x, dOutput, dx []float16.Float16) { simdFn(y, x, dOutput, dx, beta) })
+				return any(fn).(VJPKernelFn[T]), &DefaultKernelMetadata
+			}
 			f32Fn := VJPKernelFn[float32](func(y, x, dOutput, dx []float32) { vjpSoftplusWithBetaNoSIMD(y, x, dOutput, dx, beta) })
 			return any(MakeF16VJPKernelFromF32(f32Fn)).(VJPKernelFn[T]), &NoSIMDTranscendentalMetadata
 		}

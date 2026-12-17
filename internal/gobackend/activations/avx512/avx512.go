@@ -221,6 +221,13 @@ func registerAVX512() {
 	activations.RegisterBiasTile[float32]("avx512:silu", compute.ActivationSilu, SiluBiasTileAVX512, PriorityAVX512)
 	activations.RegisterBiasTile[float32]("avx512:gelu", compute.ActivationGelu, GeluExactBiasTileAVX512, PriorityAVX512)
 	activations.RegisterBiasTile[float32]("avx512:geluapprox", compute.ActivationGeluApproximate, GeluApproxBiasTileAVX512, PriorityAVX512)
+	// For activations backed by handwritten AVX-512 assembly (1.4x-2.9x faster than portable SIMD),
+	// two-pass SIMD bias/residual + asm beats single-pass portable SIMD even on L1-resident rows.
+	activations.RegisterRowPostOp[float32]("avx512:row_sigmoid", compute.ActivationSigmoid, activations.MakeTwoPassRowPostOp(SigmoidKernelAVX512), PriorityAVX512)
+	activations.RegisterRowPostOp[float32]("avx512:row_silu", compute.ActivationSilu, activations.MakeTwoPassRowPostOp(SiluKernelAVX512), PriorityAVX512)
+	activations.RegisterRowPostOp[float32]("avx512:row_tanh", compute.ActivationTanh, activations.MakeTwoPassRowPostOp(TanhKernelAVX512), PriorityAVX512)
+	activations.RegisterRowPostOp[float32]("avx512:row_gelu", compute.ActivationGelu, activations.MakeTwoPassRowPostOp(GeluExactAVX512), PriorityAVX512)
+	activations.RegisterRowPostOp[float32]("avx512:row_geluapprox", compute.ActivationGeluApproximate, activations.MakeTwoPassRowPostOp(GeluAVX512), PriorityAVX512)
 	activations.RegisterSwiGLU[float32]("avx512:swiglu", SwiGLUAVX512, PriorityAVX512, &AVX512SimpleMetadata)
 	activations.RegisterVJPKernel[float32]("avx512:vjp_silu", compute.ActivationSilu, SiluVJPAVX512, PriorityAVX512, &AVX512TranscendentalMetadata)
 

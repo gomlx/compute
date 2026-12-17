@@ -19,8 +19,9 @@ import (
 //
 //	[weight, dOutput, x?, bias?, y?, wScale?, wZeroPoint?]
 type nodeFusedQuantizedDenseVJP struct {
-	weightScheme     compute.QuantizationScheme
-	weightGGMLType   compute.GGMLQuantType
+	weightScheme    compute.QuantizationScheme
+	weightGGMLType  compute.GGMLQuantType
+	weightDType     dtypes.DType
 	weightLayout    compute.DenseLayout
 	quantizedMatmul bool
 	activation      compute.ActivationConfig
@@ -41,6 +42,7 @@ func (d *nodeFusedQuantizedDenseVJP) EqualNodeData(other gobackend.NodeDataCompa
 	o := other.(*nodeFusedQuantizedDenseVJP)
 	return d.weightScheme == o.weightScheme &&
 		d.weightGGMLType == o.weightGGMLType &&
+		d.weightDType == o.weightDType &&
 		d.weightLayout == o.weightLayout &&
 		d.quantizedMatmul == o.quantizedMatmul &&
 		d.activation == o.activation &&
@@ -159,9 +161,14 @@ func FusedQuantizedDenseVJP(
 		inputs = append(inputs, wZPNode)
 	}
 
+	logicalWeightDType := wNode.Shape.DType
+	if wqs.PackedDType != dtypes.InvalidDType {
+		logicalWeightDType = wqs.PackedDType
+	}
 	data := &nodeFusedQuantizedDenseVJP{
 		weightScheme:          wqs.Scheme,
 		weightGGMLType:        wqs.GGMLType,
+		weightDType:           logicalWeightDType,
 		weightLayout:          options.WeightLayout,
 		quantizedMatmul:       options.QuantizedMatmul,
 		activation:            options.Activation,
@@ -484,7 +491,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 				backend, dZ, dx, M, K, N,
 				defaultQuantizedFloatMaxScratchFloats,
 				func(kStart, kEnd int, dst []float32) {
-					dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, wScales, wZPs, kStart, kEnd, N, sLayout, zpLayout, dst)
+					dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScales, wZPs, kStart, kEnd, N, sLayout, zpLayout, dst)
 				},
 			)
 		}
@@ -492,7 +499,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 			backend, dZ, dx, M, K, N,
 			defaultQuantizedFloatMaxScratchFloats,
 			func(nStart, nEnd int, dst []float32) {
-				dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, wScales, wZPs, nStart, nEnd, K, sLayout, zpLayout, dst)
+				dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScales, wZPs, nStart, nEnd, K, sLayout, zpLayout, dst)
 			},
 		)
 	}
@@ -500,7 +507,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 	if data.weightLayout == compute.DenseLayoutInputOutputs {
 		// Weight is [K, N]: dx[m, k] = sum_{n=0..N-1} dZ[m, n] * W_deq[k, n].
 		// Both dZ[m, 0..N) and W[k, 0..N) are stride-1 along n!
-		reader := makeWeightRowReader(wBuf, N)
+		reader := makeWeightRowReaderWithDType(wBuf, data.weightDType, N)
 		numWorkers := quantizedDenseParallelTileCount(backend, M, N, K)
 		var scratchRows [][]int8
 		if reader.needsScratch() {
@@ -593,7 +600,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 
 	// DenseLayoutOutputsInput: Weight is [N, K], dx[m, k] = sum_{n=0..N-1} dZ[m, n] * W_deq[n, k].
 	// Both dx[m, kStart:kEnd] and W[n, kStart:kEnd] are stride-1 along k!
-	reader := makeWeightRowReader(wBuf, K)
+	reader := makeWeightRowReaderWithDType(wBuf, data.weightDType, K)
 	numWorkers := quantizedDenseParallelTileCount(backend, M, N, K)
 	var scratchRows [][]int8
 	if reader.needsScratch() {

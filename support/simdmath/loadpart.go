@@ -8,7 +8,7 @@ import "simd"
 
 // Temporary safe replacements for simd.Load*sPart.
 //
-// In Go 1.27.1–1.27.3, simd/archsimd.Load*Part on amd64 lowers to an unmasked
+// In Go 1.27.1–1.27.4, simd/archsimd.Load*Part on amd64 lowers to an unmasked
 // full-vector load (VMOVDQU / VMOVDQU64) followed by a register-to-register mask
 // instead of a hardware fault-suppressing masked load (VPMASKMOV* / VMOVDQU* K).
 // When a tail slice is within 64 bytes of an unmapped page boundary, the over-read

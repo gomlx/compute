@@ -13,6 +13,7 @@ import (
 
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
+	convneon "github.com/gomlx/compute/internal/gobackend/conv/neon"
 	"github.com/gomlx/compute/internal/gobackend/simdarch"
 	"github.com/gomlx/compute/shapes"
 )
@@ -151,7 +152,7 @@ func ExecTallSkinnyAtBFloat32ARM64(
 			mCount := min(mBlockSME, mEnd-m0)
 			aBaseIdx := m0*p + pStart
 			bBaseIdx := m0*q + qStart
-			ConvKernelGradSME32x32Float32Asm(
+			convneon.ConvKernelGradSME32x32Float32Asm(
 				unsafe.Pointer(&a[aBaseIdx]),
 				unsafe.Pointer(&b[bBaseIdx]),
 				unsafe.Pointer(&dstOut[outIdx]),
@@ -254,7 +255,7 @@ func tallSkinnyAtBTileNEONFloat32(
 			cIn := pStart + rOff
 			aBaseIdx := m0*p + cIn
 			outIdx := cIn*q + cOut
-			ConvKernelGradNEON4x16Float32Asm(
+			convneon.ConvKernelGradNEON4x16Float32Asm(
 				unsafe.Pointer(&a[aBaseIdx]),
 				unsafe.Pointer(&b[bBaseIdx]),
 				unsafe.Pointer(&out[outIdx]),
@@ -267,7 +268,7 @@ func tallSkinnyAtBTileNEONFloat32(
 			cIn := pStart + rOff
 			aBaseIdx := m0*p + cIn
 			outIdx := cIn*q + cOut
-			ConvKernelGradNEON1x16Float32Asm(
+			convneon.ConvKernelGradNEON1x16Float32Asm(
 				unsafe.Pointer(&a[aBaseIdx]),
 				unsafe.Pointer(&b[bBaseIdx]),
 				unsafe.Pointer(&out[outIdx]),

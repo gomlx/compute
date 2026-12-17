@@ -157,7 +157,9 @@ func neonLargeWithParamsAndEpilogueFloat32( //alt:f32
 	useM1Direct := NEONUseAsm && lhsCrossSize == 1 && !hasCachedLHS && (params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16 || params.RHSL1KernelCols == 32) //alt:f32|bf16
 	//alt:f64 useM1Direct := NEONUseAsm && lhsCrossSize == 1 && !hasCachedLHS && (params.RHSL1KernelCols == 4 || params.RHSL1KernelCols == 8 || params.RHSL1KernelCols == 16)
 	//alt:f16 useM1Direct := false
-	if eff < unscaled {
+	if nodeData != nil && nodeData.SingleThreaded {
+		maxWorkers = 1
+	} else if eff < unscaled {
 		flopsPerWorker := minFlopsPerWorker
 		if isSMEKernel && !useM1Direct {
 			flopsPerWorker = 256 * 1024 * 1024
@@ -1172,6 +1174,38 @@ func neonLargeMultiWithParamsFloat32( //alt:f32
 	}
 	flops := batchSize * lhsCrossSize * totalRHSCrossSize * contractingSize
 	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold)) {
+		if batchSize == 1 && len(targets) > 1 && lhs != nil && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			canParallelSmall := true
+			for i := range targets {
+				if targets[i].RHS == nil || targets[i].Epilogue.HasWork() {
+					canParallelSmall = false
+					break
+				}
+			}
+			if canParallelSmall {
+				flopsPerTarget := max(1, flops/len(targets))
+				targetsPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+flopsPerTarget-1)/flopsPerTarget)
+				if len(targets) > targetsPerWorker {
+					backend.Scheduler.ParallelizeChunks(len(targets), targetsPerWorker, func(start, end int) {
+						for i := start; i < end; i++ {
+							t := &targets[i]
+							if layout == dot.LayoutNonTransposed {
+								neonSmallFloat32(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output) //alt:f32
+								//alt:bf16 neonSmallBFloat16(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								//alt:f16 neonSmallFloat16(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								//alt:f64 neonSmallFloat64(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+							} else {
+								neonSmallFloat32Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output) //alt:f32
+								//alt:bf16 neonSmallBFloat16Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								//alt:f16 neonSmallFloat16Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								//alt:f64 neonSmallFloat64Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+							}
+						}
+					})
+					return true
+				}
+			}
+		}
 		return false
 	}
 	if isSMERouter {

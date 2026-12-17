@@ -50,6 +50,22 @@ func avx512RouterFloat32( //alt:f32
 	}
 
 	if useSmallVariant {
+		if nodeData != nil && nodeData.SingleThreaded {
+			if layout == dot.LayoutNonTransposed {
+				avx512SmallFloat32( //alt:f32
+					//alt:bf16 avx512SmallBFloat16(
+					//alt:f16 avx512SmallFloat16(
+					//alt:f64 avx512SmallFloat64(
+					lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+			} else {
+				avx512SmallFloat32Transposed( //alt:f32
+					//alt:bf16 avx512SmallBFloat16Transposed(
+					//alt:f16 avx512SmallFloat16Transposed(
+					//alt:f64 avx512SmallFloat64Transposed(
+					lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
+			}
+			return
+		}
 		avx512SmallFloat32Parallel( //alt:f32
 			//alt:bf16 avx512SmallBFloat16Parallel(
 			//alt:f16 avx512SmallFloat16Parallel(

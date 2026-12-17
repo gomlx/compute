@@ -61,7 +61,6 @@ func registerAVX2() {
 		DispatchConcat2StridedBytesAVX2,
 	)
 	ops.SetWhereFloat32ArchDispatcher(gobackend.PriorityAVX2, DispatchWhereFloat32AVX2)
-	gobackend.SetNodeExecutor(compute.OpTypeConvGeneral, gobackend.PriorityAVX2, execConvGeneralAVX2)
 }
 
 //go:noescape

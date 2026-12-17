@@ -36,7 +36,7 @@ func noSIMDHalfPrecisionRouter[I gotype.HalfPrecision[I], O gotype.NumericNotCom
 	flopsPerMatrix := lhsCrossSize * rhsCrossSize * contractingSize
 	flops := batchSize * flopsPerMatrix
 	maxWorkers := 1
-	if backend != nil && backend.Scheduler != nil {
+	if (nodeData == nil || !nodeData.SingleThreaded) && backend != nil && backend.Scheduler != nil {
 		maxWorkers = backend.Scheduler.AdjustedMaxParallelism()
 	}
 	hasPackedCache := nodeData != nil && (nodeData.LHSConstantData.CachedForm() != nil || nodeData.RHSConstantData.CachedForm() != nil)

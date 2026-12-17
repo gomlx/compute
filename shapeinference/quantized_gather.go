@@ -105,8 +105,10 @@ func QuantizedGatherWithInfo(x, indices shapes.Shape, xQuantization *Quantizatio
 
 	case xQuantization.Scheme == compute.QuantLinear || xQuantization.Scheme == compute.QuantNF4:
 		var err error
+		wqLogical := *xQuantization
+		wqLogical.PackedDType = dtypes.InvalidDType // logicalX is already expanded above.
 		K, _, info.ScaleLayout, info.ZeroPointLayout, err = validateQuantizedWeight(
-			"QuantizedGather", logicalX, xQuantization, compute.DenseLayoutOutputsInput)
+			"QuantizedGather", logicalX, &wqLogical, compute.DenseLayoutOutputsInput)
 		if err != nil {
 			return info, err
 		}

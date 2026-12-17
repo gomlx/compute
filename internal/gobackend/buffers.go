@@ -80,6 +80,14 @@ type Buffer struct {
 	// pendingPool records that PutBuffer was called on this owning buffer while viewRefCount > 0,
 	// deferring pool return/finalization until the last view is released.
 	pendingPool atomic.Bool
+
+	// arenaBlock is non-nil when RawBytes is sub-allocated from Backend.activationArena.
+	arenaBlock *bfcBlock
+}
+
+// isArenaBacked reports whether this buffer's storage comes from activationArena.
+func (b *Buffer) isArenaBacked() bool {
+	return b != nil && b.arenaBlock != nil
 }
 
 // EqualNodeData implements nodeDataComparable for Buffer.
@@ -374,6 +382,21 @@ func (b *Backend) GetBuffer(shape shapes.Shape) (*Buffer, error) {
 	dtype := shape.DType
 	length := shape.Size()
 	requestedSizeInBytes := dtype.SizeForDimensions(length)
+	if b.UseActivationArena && b.activationArena != nil && requestedSizeInBytes >= activationArenaMinBytes {
+		buf, err := b.activationArena.allocBuffer(b, shape, requestedSizeInBytes)
+		if err != nil {
+			return nil, err
+		}
+		if buf != nil {
+			return buf, nil
+		}
+	}
+	return b.getPoolBuffer(shape, dtype, length, requestedSizeInBytes), nil
+}
+
+// getPoolBuffer allocates or reuses a Go-heap buffer from the size-bucketed bufferPools,
+// bypassing activationArena.
+func (b *Backend) getPoolBuffer(shape shapes.Shape, dtype dtypes.DType, length, requestedSizeInBytes int) *Buffer {
 	bucketedSize := support.TwoBitBucketLen(requestedSizeInBytes)
 	pool := b.getBufferPool(bucketedSize)
 	buf := pool.Get()
@@ -385,6 +408,7 @@ func (b *Backend) GetBuffer(shape shapes.Shape) (*Buffer, error) {
 	buf.InUse = true
 	buf.isUserFed = false
 	buf.isDonated = false
+	buf.arenaBlock = nil
 	buf.RawShape = shape
 	buf.RawShape.AxisNames = nil
 	rank := len(shape.Dimensions)
@@ -398,7 +422,7 @@ func (b *Backend) GetBuffer(shape shapes.Shape) (*Buffer, error) {
 		buf.recast(dtype, length)
 	}
 	// buf.randomize() // Useful to help finding where zero-initialized is needed but missing.
-	return buf, nil
+	return buf
 }
 
 // // randomize fills the buffer with random bits -- useful for testing.
@@ -513,6 +537,13 @@ func (b *Backend) PutBuffer(buffer *Buffer) {
 }
 
 func (b *Backend) releaseBufferNow(buffer *Buffer) {
+	if buffer.arenaBlock != nil {
+		if b.activationArena != nil {
+			b.activationArena.freeBuffer(buffer)
+			return
+		}
+		buffer.arenaBlock = nil
+	}
 	if buffer.isUserFed {
 		// User-fed buffers are not returned to the pool to avoid unbounded growth
 		// when looping through large datasets.
@@ -538,6 +569,7 @@ func (buffer *Buffer) shallowClone() *Buffer {
 		Flat:       buffer.Flat,
 		flatDType:  buffer.flatDType,
 		flatLen:    buffer.flatLen,
+		arenaBlock: buffer.arenaBlock,
 	}
 	rank := len(buffer.RawShape.Dimensions)
 	if rank <= len(newBuf.ShapeDimensionsBuffer) {
@@ -721,6 +753,23 @@ func (b *Backend) CloneBuffer(buffer *Buffer) (*Buffer, error) {
 	return newBuffer, nil
 }
 
+// cloneBufferOffArena clones buffer into a Go-heap-backed Buffer (never activationArena),
+// used when a buffer escapes top-level Execute() to callers or enters long-lived caches.
+func (b *Backend) cloneBufferOffArena(buffer *Buffer) (*Buffer, error) {
+	if buffer == nil || buffer.Flat == nil || !buffer.RawShape.Ok() || !buffer.InUse {
+		return b.CloneBuffer(buffer)
+	}
+	if b.IsFinalized() {
+		return nil, errors.WithStack(ErrBackendAlreadyFinalized)
+	}
+	shape := buffer.RawShape
+	dtype := shape.DType
+	length := shape.Size()
+	newBuffer := b.getPoolBuffer(shape, dtype, length, dtype.SizeForDimensions(length))
+	CopyFlat(newBuffer.Flat, buffer.Flat)
+	return newBuffer, nil
+}
+
 // NewBuffer creates a buffer with an exact-sized newly allocated flat space, not owned by the buffer pool.
 func NewBuffer(shape shapes.Shape) *Buffer {
 	dtype := shape.DType
@@ -761,6 +810,7 @@ func (buffer *Buffer) markDonated() {
 	buffer.flatLen = 0
 	buffer.RawBytes = nil
 	buffer.RawShape = shapes.Invalid()
+	buffer.arenaBlock = nil
 }
 
 // Finalize allows the client to inform the backend that the buffer is no longer needed and associated resources
@@ -770,6 +820,13 @@ func (buffer *Buffer) markDonated() {
 func (buffer *Buffer) Finalize() error {
 	if buffer == nil {
 		return nil
+	}
+	if buffer.arenaBlock != nil {
+		blk := buffer.arenaBlock
+		buffer.arenaBlock = nil
+		if buffer.RawBackend != nil && buffer.RawBackend.activationArena != nil {
+			buffer.RawBackend.activationArena.freeBlockOnly(blk)
+		}
 	}
 	buffer.isDonated = false
 	buffer.InUse = false

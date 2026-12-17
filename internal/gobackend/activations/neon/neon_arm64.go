@@ -173,6 +173,11 @@ func registerNEON() {
 	activations.RegisterBiasTile[float32]("neon:silu", compute.ActivationSilu, SiluBiasTileNEON, PriorityNEON)
 	activations.RegisterBiasTile[float32]("neon:gelu", compute.ActivationGelu, GeluExactBiasTileNEON, PriorityNEON)
 	activations.RegisterBiasTile[float32]("neon:geluapprox", compute.ActivationGeluApproximate, GeluApproxBiasTileNEON, PriorityNEON)
+	// For activations backed by handwritten NEON assembly, two-pass SIMD bias/residual + asm
+	// beats single-pass portable SIMD even on L1-resident rows.
+	activations.RegisterRowPostOp[float32]("neon:row_silu", compute.ActivationSilu, activations.MakeTwoPassRowPostOp(SiluFloat32NEON), PriorityNEON)
+	activations.RegisterRowPostOp[float32]("neon:row_gelu", compute.ActivationGelu, activations.MakeTwoPassRowPostOp(GeluExactFloat32NEON), PriorityNEON)
+	activations.RegisterRowPostOp[float32]("neon:row_geluapprox", compute.ActivationGeluApproximate, activations.MakeTwoPassRowPostOp(GeluApproxFloat32NEON), PriorityNEON)
 	activations.RegisterKernel[float32]("neon:tanh", compute.ActivationTanh, TanhFloat32NEON, PriorityNEON, &NEONTranscendentalMetadata)
 	activations.RegisterVJPKernel[float32]("neon:vjp_silu", compute.ActivationSilu, SiluVJPFloat32NEON, PriorityNEON, &NEONTranscendentalMetadata)
 	activations.RegisterSwiGLU[float32]("neon:swiglu", SwiGLUFloat32NEON, PriorityNEON, &NEONSimpleMetadata)

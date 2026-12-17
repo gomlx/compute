@@ -21,6 +21,11 @@ func execQuantizedDenseLinearOrNF4Core(
 ) (bool, error) {
 	// Case 1: Pre-quantized XQuantization (QuantLinear Int32 matmul).
 	if data.hasXQuant {
+		if handled, appliedAct, err := execQuantizedDenseLinearPanelPreQuant(backend, data, in, M, K, N, outF32, inTileAct); err != nil {
+			return false, err
+		} else if handled {
+			return appliedAct, nil
+		}
 		wScales, releaseWScale, err := resolveCachedFloat32Slice(backend, in.wScale, data.wScaleConstantData)
 		if err != nil {
 			return false, err
@@ -229,7 +234,7 @@ func execQuantizedDenseLinearIntMatmul(
 	wZPLayout := data.info.WeightZeroPointLayout
 
 	if data.weightLayout == compute.DenseLayoutInputOutputs {
-		reader := makeWeightRowReader(in.weight, N)
+		reader := makeWeightRowReaderWithDType(in.weight, data.weightDType, N)
 		numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 		accBufs := make([][]int32, numWorkers)
 		for i := range accBufs {
@@ -284,8 +289,20 @@ func execQuantizedDenseLinearIntMatmul(
 					if reader.isUint8 {
 						wRow := reader.rowUint8(k)
 						if wZPs != nil {
-							for n := nStart; n < nEnd; n++ {
-								acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPs[wZPRowOff+n/wZPLayout.ColBlockSize])
+							if wZPLayout.ColBlockSize == 1 {
+								wZPRow := wZPs[wZPRowOff:]
+								for n := nStart; n < nEnd; n++ {
+									acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPRow[n])
+								}
+							} else if wZPLayout.ColBlockSize >= N {
+								wZPVal := wZPs[wZPRowOff]
+								for n := nStart; n < nEnd; n++ {
+									acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPVal)
+								}
+							} else {
+								for n := nStart; n < nEnd; n++ {
+									acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPs[wZPRowOff+n/wZPLayout.ColBlockSize])
+								}
 							}
 						} else {
 							for n := nStart; n < nEnd; n++ {
@@ -295,8 +312,20 @@ func execQuantizedDenseLinearIntMatmul(
 					} else {
 						wRow := reader.rowInt8(k, scratch)
 						if wZPs != nil {
-							for n := nStart; n < nEnd; n++ {
-								acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPs[wZPRowOff+n/wZPLayout.ColBlockSize])
+							if wZPLayout.ColBlockSize == 1 {
+								wZPRow := wZPs[wZPRowOff:]
+								for n := nStart; n < nEnd; n++ {
+									acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPRow[n])
+								}
+							} else if wZPLayout.ColBlockSize >= N {
+								wZPVal := wZPs[wZPRowOff]
+								for n := nStart; n < nEnd; n++ {
+									acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPVal)
+								}
+							} else {
+								for n := nStart; n < nEnd; n++ {
+									acc[n-nStart] += xDiff * (int32(wRow[n]) - wZPs[wZPRowOff+n/wZPLayout.ColBlockSize])
+								}
 							}
 						} else {
 							for n := nStart; n < nEnd; n++ {
@@ -327,7 +356,7 @@ func execQuantizedDenseLinearIntMatmul(
 	}
 
 	// DenseLayoutOutputsInput: weight is [N, K].
-	reader := makeWeightRowReader(in.weight, K)
+	reader := makeWeightRowReaderWithDType(in.weight, data.weightDType, K)
 	numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 	var scratchRows [][]int8
 	if reader.needsScratch() {
@@ -478,7 +507,7 @@ func execQuantizedDenseLinearDynamicInt8(
 
 	// Execute integer accumulation using the dynamically quantized xQ & xScales.
 	if data.weightLayout == compute.DenseLayoutInputOutputs {
-		reader := makeWeightRowReader(wBuf, N)
+		reader := makeWeightRowReaderWithDType(wBuf, data.weightDType, N)
 		numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 		accBufs := make([][]int32, numWorkers)
 		for i := range accBufs {
@@ -554,7 +583,7 @@ func execQuantizedDenseLinearDynamicInt8(
 	}
 
 	// DenseLayoutOutputsInput: weight is [N, K].
-	reader := makeWeightRowReader(wBuf, K)
+	reader := makeWeightRowReaderWithDType(wBuf, data.weightDType, K)
 	numWorkers := quantizedDenseParallelTileCount(backend, M, K, N)
 	var scratchRows [][]int8
 	if reader.needsScratch() {

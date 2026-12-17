@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend/activations"
@@ -101,6 +102,9 @@ func registerBaseline() {
 		f32Registry.Register("Selu", "NoSIMD", PriorityNoSIMD, activations.SeluNoSIMD[float32])
 		f32Registry.Register("Selu", "PortableSIMD", PriorityPortableSIMD, activations.SeluFloat32SIMD)
 
+		f32Registry.Register("Softplus", "NoSIMD", PriorityNoSIMD, activations.SoftplusNoSIMD[float32])
+		f32Registry.Register("Softplus", "PortableSIMD", PriorityPortableSIMD, activations.SoftplusFloat32SIMD)
+
 		// BFloat16
 		bf16Registry.Register("BFloat16_Relu", "NoSIMD", PriorityNoSIMD, activations.ReluBF16NoSIMD)
 		bf16Registry.Register("BFloat16_Relu", "PortableSIMD", PriorityPortableSIMD, activations.ReluBFloat16SIMD)
@@ -181,6 +185,47 @@ func BenchmarkFlavorsComparison(b *testing.B) {
 				inF64[i] = float64(inF32[i])
 			}
 			runRegistryBenchmarks(b, f64Registry, inF64, outF64)
+		})
+	}
+}
+
+func BenchmarkRowPostOpFloat32(b *testing.B) {
+	const n = 512
+	src := make([]float32, n)
+	res := make([]float32, n)
+	dst := make([]float32, n)
+	for i := range n {
+		src[i] = rand.Float32()*4 - 2
+		res[i] = rand.Float32()*2 - 1
+	}
+	ops := []struct {
+		name string
+		act  compute.ActivationType
+	}{
+		{"Relu", compute.ActivationRelu},
+		{"LeakyRelu", compute.ActivationLeakyRelu},
+		{"HardSigmoid", compute.ActivationHardSigmoid},
+		{"HardSwish", compute.ActivationHardSwish},
+		{"Sigmoid", compute.ActivationSigmoid},
+		{"Silu", compute.ActivationSilu},
+		{"Selu", compute.ActivationSelu},
+		{"Tanh", compute.ActivationTanh},
+		{"Gelu", compute.ActivationGelu},
+		{"GeluApprox", compute.ActivationGeluApproximate},
+		{"Softplus", compute.ActivationSoftplus},
+	}
+	for _, tc := range ops {
+		rowFn := activations.GetRowPostOp[float32](tc.act)
+		twoPass := activations.MakeTwoPassRowPostOp(activations.GetKernel[float32](tc.act))
+		b.Run(tc.name+"/FusedRowPostOp", func(b *testing.B) {
+			for b.Loop() {
+				rowFn(dst, src, res, true, 0.25)
+			}
+		})
+		b.Run(tc.name+"/TwoPass", func(b *testing.B) {
+			for b.Loop() {
+				twoPass(dst, src, res, true, 0.25)
+			}
 		})
 	}
 }

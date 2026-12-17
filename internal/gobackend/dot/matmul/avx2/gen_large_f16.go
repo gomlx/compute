@@ -77,10 +77,13 @@ func avx2LargeWithEpilogueFloat16( //alt:f16
 	if nodeData != nil && (nodeData.RHSConstantData.CachedForm() != nil || nodeData.LHSConstantData.CachedForm() != nil) {
 		minFlopsPerWorker = matmul.MinCachedLargeMatMulFlopsPerWorker
 	}
-	maxWorkers := min(
-		backend.Scheduler.AdjustedMaxParallelism(),
-		max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
-	)
+	maxWorkers := 1
+	if (nodeData == nil || !nodeData.SingleThreaded) && backend != nil && backend.Scheduler != nil {
+		maxWorkers = min(
+			backend.Scheduler.AdjustedMaxParallelism(),
+			max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
+		)
+	}
 
 	// Strides for each matrix in the batch.
 	lhsBatchStride := lhsCrossSize * contractingSize
@@ -322,6 +325,13 @@ func avx2LargeWithEpilogueFloat16( //alt:f16
 	// For multi-worker execution on uncached dynamic RHS inputs when workers split across M/N within a batch,
 	// allocate shared RHS panel buffers with per-panel atomic state (0=unpacked, 1=packing, 2=ready)
 	// so RHS panels are packed at most once across all workers instead of redundantly per worker.
+	rhsSharedAcrossWorkers := false
+	for _, wi := range workItems {
+		if wi.LHSRowStart > 0 || wi.LHSRowEnd < lhsCrossSize {
+			rhsSharedAcrossWorkers = true
+			break
+		}
+	}
 	var (
 		sharedRHSBufRef *gobackend.Buffer
 		//alt:f32 sharedRHSPanels   [][]float32
@@ -331,7 +341,7 @@ func avx2LargeWithEpilogueFloat16( //alt:f16
 		sharedRHSReadyBuf [2048]atomic.Uint32
 		sharedRHSReady    []atomic.Uint32
 	)
-	if batchSize < maxWorkers && len(cachedRHSPanels) == 0 && batchSize*rhsPanelsPerBatch <= len(sharedRHSReadyBuf) {
+	if rhsSharedAcrossWorkers && batchSize < maxWorkers && len(cachedRHSPanels) == 0 && batchSize*rhsPanelsPerBatch <= len(sharedRHSReadyBuf) {
 		rhsPanelBufSize := params.PanelContractingSize * params.RHSPanelCrossSize
 		totalPanels := batchSize * rhsPanelsPerBatch
 		//alt:f32 var flat []float32
@@ -561,6 +571,40 @@ func avx2LargeMultiFloat16( //alt:f16
 	flops := batchSize * lhsCrossSize * totalRHSCrossSize * contractingSize
 	useSmallVariant := !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold))
 	if useSmallVariant {
+		// Parallelize small Multi-RHS calls across targets in a single wave instead of falling back
+		// to sequential per-target calls.
+		if batchSize == 1 && len(targets) > 1 && lhs != nil && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			canParallelSmall := true
+			for i := range targets {
+				if targets[i].RHS == nil || targets[i].Epilogue.HasWork() {
+					canParallelSmall = false
+					break
+				}
+			}
+			if canParallelSmall {
+				flopsPerTarget := max(1, flops/len(targets))
+				targetsPerWorker := max(1, (matmul.MinMatMulFlopsPerWorker+flopsPerTarget-1)/flopsPerTarget)
+				if len(targets) > targetsPerWorker {
+					backend.Scheduler.ParallelizeChunks(len(targets), targetsPerWorker, func(start, end int) {
+						for i := start; i < end; i++ {
+							t := &targets[i]
+							if layout == dot.LayoutNonTransposed {
+								//alt:f32 avx2SmallFloat32(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								//alt:bf16  avx2SmallBFloat16(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								avx2SmallFloat16(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output) //alt:f16
+								//alt:f64  avx2SmallFloat64(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+							} else {
+								//alt:f32 avx2SmallFloat32Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								//alt:bf16  avx2SmallBFloat16Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+								avx2SmallFloat16Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output) //alt:f16
+								//alt:f64  avx2SmallFloat64Transposed(lhs, t.RHS, 0, 1, lhsCrossSize, t.RHSCrossSize, contractingSize, t.Output)
+							}
+						}
+					})
+					return true
+				}
+			}
+		}
 		return false
 	}
 	if len(targets) == 1 {
@@ -772,12 +816,22 @@ func avx2LargeMultiFloat16( //alt:f16
 	}
 	lhsAllocPanels := maxMPanelsPerSubChunk * numKPanels
 
+	needSharedRHS := maxItemRows > maxMPanelsPerSubChunk*params.LHSPanelCrossSize
+	if !needSharedRHS {
+		for _, wi := range workItems {
+			if wi.LHSRowStart > 0 || wi.LHSRowEnd < lhsCrossSize {
+				needSharedRHS = true
+				break
+			}
+		}
+	}
+
 	//alt:f32 sharedRHSPanels := make([][][]float32, numTargets)
 	//alt:bf16  sharedRHSPanels := make([][][]bfloat16.BFloat16, numTargets)
 	sharedRHSPanels := make([][][]float16.Float16, numTargets) //alt:f16
 	//alt:f64  sharedRHSPanels := make([][][]float64, numTargets)
 	sharedRHSReady := make([][]atomic.Uint32, numTargets)
-	if maxWorkers > 1 && batchSize < maxWorkers && needPackedRHS {
+	if needSharedRHS && maxWorkers > 1 && batchSize < maxWorkers && needPackedRHS {
 		needPackedRHS = false
 		rhsPanelBufSize := params.PanelContractingSize * params.RHSPanelCrossSize
 		for tIdx := range numTargets {

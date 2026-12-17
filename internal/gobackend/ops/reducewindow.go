@@ -5,6 +5,8 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/dtypes/gotype"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapeinference"
@@ -24,6 +26,10 @@ type reduceWindowNode struct {
 	reductionType                                              compute.ReduceOpType
 	windowDimensions, strides, inputDilations, windowDilations []int
 	paddings                                                   [][2]int
+}
+
+func (r *reduceWindowNode) ReduceWindowConfig() (compute.ReduceOpType, []int, []int, []int, []int, [][2]int) {
+	return r.reductionType, r.windowDimensions, r.strides, r.inputDilations, r.windowDilations, r.paddings
 }
 
 // EqualNodeData implements nodeDataComparable for reduceWindowNode.
@@ -127,8 +133,10 @@ func execReduceWindow(backend *gobackend.Backend, node *gobackend.Node, inputs [
 		effWindowDilations = xslices.SliceWithValue(rank, 1)
 	}
 
-	// Fast path for 1D/2D ChannelsLast Float32 pooling (Max, Min, Sum) with unit batch/channel windows and no dilation.
-	if dtype == dtypes.Float32 && (rank == 3 || rank == 4) &&
+	// Fast path for 1D/2D ChannelsLast Float32/Float16/BFloat16 pooling (Max, Min, Sum)
+	// with unit batch/channel windows and no dilation.
+	isFloatOrHalf := dtype == dtypes.Float32 || dtype == dtypes.Float16 || dtype == dtypes.BFloat16
+	if isFloatOrHalf && (rank == 3 || rank == 4) &&
 		(opData.reductionType == compute.ReduceOpMax || opData.reductionType == compute.ReduceOpMin || opData.reductionType == compute.ReduceOpSum) &&
 		effWindowDimensions[0] == 1 && effWindowDimensions[rank-1] == 1 &&
 		effStrides[0] == 1 && effStrides[rank-1] == 1 &&
@@ -142,10 +150,56 @@ func execReduceWindow(backend *gobackend.Backend, node *gobackend.Node, inputs [
 			}
 		}
 		if noDilation {
-			execReduceWindowChannelsLastFloat32(
+			if dtype == dtypes.Float32 {
+				execReduceWindowChannelsLastFloat32(
+					backend, operand, output, opData.reductionType,
+					effWindowDimensions, effStrides, effPaddings,
+				)
+				return output, nil
+			}
+			if err := execReduceWindowHalfViaFloat32(
 				backend, operand, output, opData.reductionType,
 				effWindowDimensions, effStrides, effPaddings,
-			)
+				execReduceWindowChannelsLastFloat32,
+			); err != nil {
+				backend.PutBuffer(output)
+				return nil, err
+			}
+			return output, nil
+		}
+	}
+
+	// Fast path for 1D (NCW) / 2D (NCHW) ChannelsFirst Float32/Float16/BFloat16 pooling (Max, Min, Sum)
+	// with unit batch/channel windows, zero batch/channel padding, and no dilations.
+	if isFloatOrHalf && (rank == 3 || rank == 4) &&
+		(opData.reductionType == compute.ReduceOpMax || opData.reductionType == compute.ReduceOpMin || opData.reductionType == compute.ReduceOpSum) &&
+		effWindowDimensions[0] == 1 && effWindowDimensions[1] == 1 &&
+		effStrides[0] == 1 && effStrides[1] == 1 &&
+		effPaddings[0][0] == 0 && effPaddings[0][1] == 0 &&
+		effPaddings[1][0] == 0 && effPaddings[1][1] == 0 {
+		noDilation := true
+		for axis := range rank {
+			if effBaseDilations[axis] != 1 || effWindowDilations[axis] != 1 {
+				noDilation = false
+				break
+			}
+		}
+		if noDilation {
+			if dtype == dtypes.Float32 {
+				execReduceWindowChannelsFirstFloat32(
+					backend, operand, output, opData.reductionType,
+					effWindowDimensions, effStrides, effPaddings,
+				)
+				return output, nil
+			}
+			if err := execReduceWindowHalfViaFloat32(
+				backend, operand, output, opData.reductionType,
+				effWindowDimensions, effStrides, effPaddings,
+				execReduceWindowChannelsFirstFloat32,
+			); err != nil {
+				backend.PutBuffer(output)
+				return nil, err
+			}
 			return output, nil
 		}
 	}
@@ -521,4 +575,50 @@ func execReduceWindowChannelsLastFloat32(
 		return
 	}
 	runPixels(0, totalPixels)
+}
+
+func execReduceWindowHalfViaFloat32(
+	backend *gobackend.Backend,
+	operand, output *gobackend.Buffer,
+	reductionType compute.ReduceOpType,
+	effWindowDimensions, effStrides []int,
+	effPaddings [][2]int,
+	fn func(backend *gobackend.Backend, operand, output *gobackend.Buffer, reductionType compute.ReduceOpType, effWindowDimensions, effStrides []int, effPaddings [][2]int),
+) error {
+	if backend.NoOps || output.RawShape.IsZeroSize() {
+		return nil
+	}
+	inShapeF32 := operand.RawShape.Clone()
+	inShapeF32.DType = dtypes.Float32
+	inF32Buf, err := backend.GetBuffer(inShapeF32)
+	if err != nil {
+		return err
+	}
+	defer backend.PutBuffer(inF32Buf)
+
+	outShapeF32 := output.RawShape.Clone()
+	outShapeF32.DType = dtypes.Float32
+	outF32Buf, err := backend.GetBuffer(outShapeF32)
+	if err != nil {
+		return err
+	}
+	defer backend.PutBuffer(outF32Buf)
+
+	conv := gobackend.ActiveHalfSliceConverters()
+	switch operand.RawShape.DType {
+	case dtypes.Float16:
+		gobackend.ParallelConvertSlice(backend, inF32Buf.Flat.([]float32), operand.Flat.([]float16.Float16), conv.Float16ToFloat32)
+	case dtypes.BFloat16:
+		gobackend.ParallelConvertSlice(backend, inF32Buf.Flat.([]float32), operand.Flat.([]bfloat16.BFloat16), conv.BFloat16ToFloat32)
+	}
+
+	fn(backend, inF32Buf, outF32Buf, reductionType, effWindowDimensions, effStrides, effPaddings)
+
+	switch output.RawShape.DType {
+	case dtypes.Float16:
+		gobackend.ParallelConvertSlice(backend, output.Flat.([]float16.Float16), outF32Buf.Flat.([]float32), conv.Float32ToFloat16)
+	case dtypes.BFloat16:
+		gobackend.ParallelConvertSlice(backend, output.Flat.([]bfloat16.BFloat16), outF32Buf.Flat.([]float32), conv.Float32ToBFloat16)
+	}
+	return nil
 }

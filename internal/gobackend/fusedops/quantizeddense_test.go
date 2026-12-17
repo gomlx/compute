@@ -911,23 +911,23 @@ func TestQuantizedFloatChunkedMatmul(t *testing.T) {
 					zpL := info.WeightZeroPointLayout
 					if layout == compute.DenseLayoutInputOutputs {
 						if err := execQuantizedVJPInputOutputsMatmul(be, dZ, dxSingle, M, K, N, 0, func(k0, k1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, k0, k1, N, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, k0, k1, N, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 						if err := execQuantizedVJPInputOutputsMatmul(be, dZ, dxChunked, M, K, N, 256, func(k0, k1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, k0, k1, N, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, k0, k1, N, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 					} else {
 						if err := execQuantizedVJPOutputsInputMatmul(be, dZ, dxSingle, M, K, N, 0, func(n0, n1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, n0, n1, K, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, n0, n1, K, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 						if err := execQuantizedVJPOutputsInputMatmul(be, dZ, dxChunked, M, K, N, 256, func(n0, n1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, scales, zps, n0, n1, K, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, n0, n1, K, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
@@ -1555,18 +1555,21 @@ func TestQuantizedCacheQuantLinearAndSupportConstants(t *testing.T) {
 		outs[0].Finalize()
 
 		qd := y.(*gobackend.Node).Data.(*nodeFusedQuantizedDense)
-		if qd.IsInputCached(1) {
-			t.Errorf("Mode B1: weight should never trigger caching (no repacking)")
+		if !qd.IsInputCached(1) {
+			t.Errorf("Mode B1: weight should be repacked and cached into K4 pre-quantized panel")
 		}
-		if qd.IsInputCached(qd.wScaleIdx) {
-			t.Errorf("Mode B1: Float32 wScale should never trigger caching (already Float32)")
+		if !qd.IsInputCached(qd.wScaleIdx) {
+			t.Errorf("Mode B1: wScale should be baked into cached K4 pre-quantized panel")
 		}
 		if !qd.IsInputCached(qd.xScaleIdx) || !qd.IsInputCached(qd.biasIdx) {
 			t.Errorf("Mode B1: Float16 xScale and bias should be cached, got xScale=%v bias=%v",
 				qd.IsInputCached(qd.xScaleIdx), qd.IsInputCached(qd.biasIdx))
 		}
-		if wC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() == nil {
-			t.Errorf("Mode B1: uncached weight raw buffer should still be alive")
+		if wC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() != nil {
+			t.Errorf("Mode B1: donated weight raw buffer should be released after panel caching")
+		}
+		if wsC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() != nil {
+			t.Errorf("Mode B1: donated wScale raw buffer should be released after baking into panel")
 		}
 		if bC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() != nil {
 			t.Errorf("Mode B1: donated Float16 bias raw buffer should be released after caching")
