@@ -1555,18 +1555,21 @@ func TestQuantizedCacheQuantLinearAndSupportConstants(t *testing.T) {
 		outs[0].Finalize()
 
 		qd := y.(*gobackend.Node).Data.(*nodeFusedQuantizedDense)
-		if qd.IsInputCached(1) {
-			t.Errorf("Mode B1: weight should never trigger caching (no repacking)")
+		if !qd.IsInputCached(1) {
+			t.Errorf("Mode B1: weight should be repacked and cached into K4 pre-quantized panel")
 		}
-		if qd.IsInputCached(qd.wScaleIdx) {
-			t.Errorf("Mode B1: Float32 wScale should never trigger caching (already Float32)")
+		if !qd.IsInputCached(qd.wScaleIdx) {
+			t.Errorf("Mode B1: wScale should be baked into cached K4 pre-quantized panel")
 		}
 		if !qd.IsInputCached(qd.xScaleIdx) || !qd.IsInputCached(qd.biasIdx) {
 			t.Errorf("Mode B1: Float16 xScale and bias should be cached, got xScale=%v bias=%v",
 				qd.IsInputCached(qd.xScaleIdx), qd.IsInputCached(qd.biasIdx))
 		}
-		if wC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() == nil {
-			t.Errorf("Mode B1: uncached weight raw buffer should still be alive")
+		if wC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() != nil {
+			t.Errorf("Mode B1: donated weight raw buffer should be released after panel caching")
+		}
+		if wsC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() != nil {
+			t.Errorf("Mode B1: donated wScale raw buffer should be released after baking into panel")
 		}
 		if bC.(*gobackend.Node).Data.(*gobackend.ConstantData).Buffer() != nil {
 			t.Errorf("Mode B1: donated Float16 bias raw buffer should be released after caching")

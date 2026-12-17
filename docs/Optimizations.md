@@ -941,6 +941,39 @@ Profiling all `f16` and `q4f16` ONNX vision models revealed `4.4×–240×` slow
 | `Xenova/convnext-tiny-224:f16` | `1,322 ms` (`12.1 img/s`) | **`111.1 ms` (`144.0 img/s`)** | **`11.9×`** | `291.7 ms` (`54.9 img/s`) | **`2.63×` faster** |
 | `Xenova/convnext-tiny-224:q4f16` | `1,367 ms` (`11.7 img/s`) | **`160.0 ms` (`100.0 img/s`)** | **`8.5×`** | `307.6 ms` (`52.0 img/s`) | **`1.92×` faster** |
 
+- **Apple M6 (`pea`, `darwin/arm64`, `batch=16`, `-warmup=5 -preload`)**:
+  - NEON+SME (`NCHW16c`) beats ORT v1.32.0 by **`2.23×–4.25×`**: `MobileNetV2:f16` **`17.9 ms` (`893 img/s`, `3.74×`)**, `MobileNetV3-Small:f16` **`8.64 ms` (`1,853 img/s`, `2.23×`)**, `MobileNetV4-Small:f16` **`9.39 ms` (`1,703 img/s`, `4.25×`)**, `HGNetV2-B4:f16` **`201.8 ms` (`p50 187 ms`, `3.25×`)**, `ConvNeXt-Tiny:f16` **`251.4 ms` (`63.6 img/s`, `2.60×`)**.
+  - Pure NEON (`GOMLX_GO_SIMD_SME=0`, `NCHW8c`) also beats ORT by **`1.50×–2.89×`** on every tested model.
+
+### Phase 9: Pre-Quantized `FusedQuantizedDense` VNNI/SIMD Panels & `Int32` `ConvGeneral` SIMD (`q8` / `int8` / `uint8`)
+
+#### Bottlenecks Identified
+1. **Pre-quantized `FusedQuantizedDense` (`XQuantization != nil`, 74%–89% of `ConvNeXt-Tiny:{q8,int8,uint8}`)**: `execQuantizedDenseLinearIntMatmul` ran a 100% scalar Go loop without SIMD, VNNI, or cached weight packing, and performed an integer division `n / wZPLayout.ColBlockSize` inside the innermost `(m, k, n)` loop whenever `wZPs != nil` (causing `4.9s` on `q8`/`uint8` vs `1.7s` on `int8`).
+2. **`Int32` `ConvGeneral` (ONNX `ConvInteger`, 80% of `MobileNetV2:q8` = `329 ms`, 20% of `ConvNeXt-Tiny:int8` = `470 ms`)**: fell through to the generic N-D coordinate iterator scalar loop in `conv/gen_exec_full.go`.
+
+#### Changes Made
+- **Pre-quantized `FusedQuantizedDense` via K4-interleaved `QuantizedPanelUint8F32`** (`fusedops/quantizeddense_prequant_panel.go`, `quantizeddense.go`, `quantizeddense_linear.go`):
+  - Shifts `Uint8` activations to exact signed `Int8` via `q_x = x_u8 ^ 0x80` (`delta_x = 128 - z_x`, or `delta_x = -z_x` for `Int8`), reusing the existing AVX-512 VNNI (`VPDPBUSD`), AVX2 (`wideFlag=1` overflow-free split), ARM64 NEON (`USDOT`), and Apple M6 SME (`SMOPA`/`USMOPA`) panel GEMM kernels with exact `Float32` `d_w`/`m_w`.
+  - Precomputes and caches exact per-sub-block weight column sums `C_w[b, n]` right after the packed panel in one 64B-aligned `ConstantData` allocation (`~1.03×–1.09×` raw weight size). For scalar `xScale`/`xZP` (`DynamicQuantizeLinear`), folds `(xScale * delta_x) * sum_b C_w` directly into `cfg.Bias` with zero extra output pass and fused in-tile activations (e.g. `GELU`).
+- **Portable SIMD `Int32` `ConvGeneral`** (`conv/int32.go`, `conv/int32_simd.go`):
+  - Added plane-parallel `dwPlaneInt32SIMD` (2-vector-unrolled `simd.Int32s` for stride-1 depthwise including ConvNeXt `7×7`), zero-copy `1×1` pointwise tiled `4×(2*vLen)` `gemmInt32SIMD`, and L2-tiled parallel `im2col` + `gemmInt32SIMD` for standard and grouped `kH×kW` convolutions across AVX-512 (16-wide), AVX2 (8-wide), and ARM64 NEON (4-wide).
+
+#### Results (`Ryzen 9 9950X3D`, AVX-512, `batch=16`, `-warmup=5 -preload`, `GOEXPERIMENT=simd`)
+
+| Model & DType | `go` Before | **`go` After** | Speedup | `onnx:cpu` (ORT v1.32.0) | **`go` vs `onnx:cpu`** |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| `mobilenet_v2:q8` | `397.3 ms` (`40.3 img/s`) | **`97.3 ms` (`164.5 img/s`)** | **`4.08×`** | `189.2 ms` (`84.6 img/s`) | **`1.94×` faster** |
+| `mobilenet_v2:int8` | `407.4 ms` (`39.3 img/s`) | **`97.5 ms` (`164.2 img/s`)** | **`4.18×`** | `187.9 ms` (`85.2 img/s`) | **`1.93×` faster** |
+| `mobilenet_v2:uint8` | `397.6 ms` (`40.2 img/s`) | **`98.3 ms` (`162.7 img/s`)** | **`4.04×`** | `186.4 ms` (`85.8 img/s`) | **`1.90×` faster** |
+| `mobilenetv3_small:q8` | `98.9 ms` (`161.8 img/s`) | **`29.4 ms` (`544.5 img/s`)** | **`3.36×`** | `47.4 ms` (`337.6 img/s`) | **`1.61×` faster** |
+| `mobilenetv4_small:q8` | `194.7 ms` (`82.2 img/s`) | **`40.7 ms` (`392.9 img/s`)** | **`4.78×`** | `51.8 ms` (`308.9 img/s`) | **`1.27×` faster** |
+| `convnext-tiny:q8` | `5,489 ms` (`2.9 img/s`) | **`169.7 ms` (`94.3 img/s`)** | **`32.3×`** | `345.8 ms` (`46.3 img/s`) | **`2.04×` faster** |
+| `convnext-tiny:int8` | `2,323 ms` (`6.9 img/s`) | **`167.2 ms` (`95.7 img/s`)** | **`13.9×`** | `326.6 ms` (`49.0 img/s`) | **`1.95×` faster** |
+| `convnext-tiny:uint8` | `5,461 ms` (`2.9 img/s`) | **`169.7 ms` (`94.3 img/s`)** | **`32.2×`** | `341.2 ms` (`46.9 img/s`) | **`2.01×` faster** |
+
+- **Apple M6 (`pea`, SME, `batch=16`, `-limit=64 -warmup=3 -preload`)**: `ConvNeXt-Tiny:q8` `mean=473 ms` (`p50=401 ms`, **`1.13×–1.34×` faster than ORT `536 ms`**) and `MobileNetV2:q8` `p50=170 ms` (**`1.28×` faster than ORT `218 ms`**).
+
+
 
 
 

@@ -129,6 +129,7 @@ type nodeFusedQuantizedDense struct {
 	hasOutScale bool
 	hasOutZP    bool
 	hasBias     bool
+	hasBiasI32  bool
 
 	// Input slot indices in node.Inputs (-1 if absent).
 	wScaleIdx   int
@@ -291,7 +292,7 @@ func (d *nodeFusedQuantizedDense) CacheSignature(inputIdx int) string {
 		if d.wScaleIdx < 0 {
 			return ""
 		}
-		if d.weightIsCached() {
+		if d.weightIsCached() && !d.hasBiasI32 {
 			return fmt.Sprintf("QDBaked(%s,slot=wScale)", d.weightCacheSig)
 		}
 		return supportCacheSig(d.wScaleCacheKind)
@@ -348,7 +349,7 @@ func (d *nodeFusedQuantizedDense) ShouldCacheInput(inputIdx int, _ *gobackend.Co
 		if d.wScaleIdx < 0 {
 			return false
 		}
-		if d.weightIsCached() {
+		if d.weightIsCached() && !d.hasBiasI32 {
 			// Already baked into the cached weight panel: 0 extra bytes and releases raw scale if donated.
 			return true
 		}
@@ -412,7 +413,7 @@ func (d *nodeFusedQuantizedDense) BindConstantData(inputIdx int, cd *gobackend.C
 	case d.wScaleIdx:
 		if d.wScaleIdx >= 0 {
 			d.wScaleConstantData = cd
-			d.wScaleBaked = d.weightIsCached()
+			d.wScaleBaked = d.weightIsCached() && !d.hasBiasI32
 		}
 	case d.wZPIdx:
 		if d.wZPIdx >= 0 {
@@ -503,6 +504,7 @@ func (d *nodeFusedQuantizedDense) EqualNodeData(other gobackend.NodeDataComparab
 		d.hasOutScale == o.hasOutScale &&
 		d.hasOutZP == o.hasOutZP &&
 		d.hasBias == o.hasBias &&
+		d.hasBiasI32 == o.hasBiasI32 &&
 		d.info.K == o.info.K &&
 		d.info.N == o.info.N &&
 		d.info.FloatComputeDType == o.info.FloatComputeDType &&
@@ -686,6 +688,7 @@ func FusedQuantizedDense(
 		hasOutScale:      oScaleNode != nil,
 		hasOutZP:         oZPNode != nil,
 		hasBias:          biasNode != nil,
+		hasBiasI32:       biasNode != nil && biasNode.Shape.DType == dtypes.Int32,
 		wScaleIdx:        wScaleIdx,
 		wZPIdx:           wZPIdx,
 		xScaleIdx:        xScaleIdx,
@@ -783,7 +786,8 @@ func configureQuantizedDenseCaching(
 		data.wScaleRawBytes = wScaleNode.Shape.ByteSize()
 	}
 	wZPWantI32 := data.weightScheme == compute.QuantLinear &&
-		(data.hasXQuant || (data.quantizedMatmul && !canCacheQuantLinearPanel(data) && !data.wZPDType.IsFloat()))
+		((data.hasXQuant && !canCacheQuantLinearPreQuantPanel(data)) ||
+			(data.quantizedMatmul && !canCacheQuantLinearPanel(data) && !data.wZPDType.IsFloat()))
 	data.wZPCacheKind, data.wZPRawBytes, data.wZPCachedBytes = configureSupportZeroPointCache(wZPNode, wZPWantI32)
 	if wZPNode != nil && !wZPNode.Shape.IsDynamic() {
 		data.wZPRawBytes = wZPNode.Shape.ByteSize()
@@ -831,6 +835,21 @@ func configureQuantizedDenseCaching(
 		data.weightCacheKind = weightCacheGGMLPanel
 		data.weightCachedBytes = int64(totalStrips) * int64(stripBytes)
 		data.weightCacheSig = fmt.Sprintf("QDGGMLPanel(type=%s,fmt=%d,K=%d,N=%d)", data.weightGGMLType, panelFmt, data.info.K, data.info.N)
+		return
+	}
+
+	if kBlock, ok := linearPreQuantPanelSpec(data); ok {
+		sSig, zpSig, constOK := scaleAndZPSigs()
+		if constOK {
+			_, totalBytes := preQuantPanelTotalBytes(data.info.K, data.info.N, kBlock)
+			data.weightCacheKind = weightCacheLinearPanel
+			data.weightCachedBytes = int64(totalBytes)
+			data.weightCacheSig = fmt.Sprintf(
+				"QDLinearPreQuantPanel(dt=%s,layout=%v,K=%d,N=%d,kBlock=%d,sL=%+v,zpL=%+v,s=%s,zp=%s)",
+				data.weightDType, data.weightLayout, data.info.K, data.info.N, kBlock,
+				data.info.WeightScaleLayout, data.info.WeightZeroPointLayout, sSig, zpSig,
+			)
+		}
 		return
 	}
 
