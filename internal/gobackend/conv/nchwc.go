@@ -488,6 +488,9 @@ func execConvNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	if err != nil {
 		return nil, err
 	}
+	if backend.NoOps || outBuf.RawShape.IsZeroSize() {
+		return outBuf, nil
+	}
 	outFlat := outBuf.Flat.([]float32)
 
 	// Prepare bias (padded to ocBlocks*cBlk).

@@ -208,19 +208,27 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	xShape := xBuf.RawShape
 	cosShape := cosBuf.RawShape
 
-	var outBuf *gobackend.Buffer
-	var err error
-	if len(inputsOwned) > 0 && inputsOwned[0] && xShape.Equal(xBuf.RawShape) {
-		outBuf = xBuf
-		inputs[0] = nil
-	} else {
-		outBuf, err = backend.GetBuffer(xShape)
-		if err != nil {
-			return nil, err
+	acquireOutBuf := func() (*gobackend.Buffer, bool, error) {
+		if len(inputsOwned) > 0 && inputsOwned[0] {
+			inputs[0] = nil
+			return xBuf, false, nil
 		}
+		buf, err := backend.GetBuffer(xShape)
+		if err != nil {
+			return nil, false, err
+		}
+		return buf, true, nil
 	}
+
 	if backend.NoOps || xShape.IsZeroSize() {
-		return outBuf, nil
+		outBuf, _, err := acquireOutBuf()
+		return outBuf, err
+	}
+
+	switch xShape.DType {
+	case dtypes.Float32, dtypes.Float64, dtypes.Float16, dtypes.BFloat16:
+	default:
+		return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedRoPE: unsupported dtype %s", xShape.DType)
 	}
 
 	rank := xShape.Rank()
@@ -237,6 +245,12 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	if err != nil {
 		return nil, err
 	}
+
+	outBuf, allocatedOut, err := acquireOutBuf()
+	if err != nil {
+		return nil, err
+	}
+
 	cosIdx := newRoPECosIndexer(outerDims, xToCosStrides)
 	totalRows := xShape.Size() / headDim
 
@@ -305,6 +319,9 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 			})
 		}
 	default:
+		if allocatedOut {
+			backend.PutBuffer(outBuf)
+		}
 		return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedRoPE: unsupported dtype %s", xShape.DType)
 	}
 	return outBuf, nil

@@ -4,8 +4,19 @@
 
 package gobackend
 
+import (
+	"math"
+
+	"github.com/pkg/errors"
+)
+
+const arenaMmapAlign = 2 * 1024 * 1024 // Matches Unix 2 MiB alignment bound.
+
 // mmapConstantArenaChunk falls back to a Go-managed byte slice on platforms without Unix mmap.
 func mmapConstantArenaChunk(size int) ([]byte, error) {
+	if size <= 0 || size > math.MaxInt-2*arenaMmapAlign+1 {
+		return nil, errors.Errorf("invalid arena chunk size %d", size)
+	}
 	return allocAlignedBytes(size), nil
 }
 
