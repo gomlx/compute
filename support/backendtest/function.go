@@ -1044,6 +1044,7 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 	// regions of XLA's reduce, select_and_scatter) must not share them across functions or closures.
 	t.Run("ReductionsInClosures", func(t *testing.T) {
 		testutil.SkipIfMissing(t, b, compute.OpTypeIf)
+		testutil.SkipIfMissing(t, b, compute.OpTypeNeg)
 		for _, tc := range []struct {
 			name   string
 			opType compute.OpType
@@ -1085,10 +1086,16 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				testutil.SkipIfMissing(t, b, tc.opType)
-				builder := b.Builder("test_reductions_in_closures")
+				builder := b.Builder("test_reductions_in_closures_" + tc.name)
 				mainFn := builder.Main()
-				pred, _ := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
-				x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 3), nil)
+				pred, err := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+				if err != nil {
+					t.Fatalf("Parameter(pred) failed: %+v", err)
+				}
+				x, err := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 3), nil)
+				if err != nil {
+					t.Fatalf("Parameter(x) failed: %+v", err)
+				}
 				mainOut, err := tc.reduce(mainFn, x)
 				if err != nil {
 					if compute.IsNotImplemented(err) {
@@ -1099,10 +1106,16 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 
 				trueBranch, err := mainFn.Closure()
 				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Closure not implemented: %v", err)
+					}
 					t.Fatalf("Closure failed: %+v", err)
 				}
 				tOut, err := tc.reduce(trueBranch, x)
 				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("%s in If true branch not implemented: %v", tc.name, err)
+					}
 					t.Fatalf("%s in If true branch failed: %+v", tc.name, err)
 				}
 				if err := trueBranch.Return([]compute.Value{tOut}, nil); err != nil {
@@ -1111,11 +1124,23 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 
 				falseBranch, err := mainFn.Closure()
 				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Closure not implemented: %v", err)
+					}
 					t.Fatalf("Closure failed: %+v", err)
 				}
-				negX, _ := falseBranch.Neg(x)
+				negX, err := falseBranch.Neg(x)
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Neg in If false branch not implemented: %v", err)
+					}
+					t.Fatalf("Neg in If false branch failed: %+v", err)
+				}
 				fOut, err := tc.reduce(falseBranch, negX)
 				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("%s in If false branch not implemented: %v", tc.name, err)
+					}
 					t.Fatalf("%s in If false branch failed: %+v", tc.name, err)
 				}
 				if err := falseBranch.Return([]compute.Value{fOut}, nil); err != nil {
@@ -1124,6 +1149,9 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 
 				ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
 				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("If not implemented: %v", err)
+					}
 					t.Fatalf("If failed: %+v", err)
 				}
 				if err := mainFn.Return([]compute.Value{mainOut, ifOuts[0]}, nil); err != nil {
@@ -1131,14 +1159,23 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 				}
 				exec, err := builder.Compile()
 				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Compile with If not implemented: %v", err)
+					}
 					t.Fatalf("Compile failed: %+v", err)
 				}
 				defer exec.Finalize()
 
-				bx, _ := testutil.ToBuffer(b, []float32{1, 2, 3})
+				bx, err := testutil.ToBuffer(b, []float32{1, 2, 3})
+				if err != nil {
+					t.Fatalf("ToBuffer(x) failed: %+v", err)
+				}
 				defer bx.Finalize()
 				for _, predValue := range []bool{true, false} {
-					bp, _ := testutil.ToBuffer(b, predValue)
+					bp, err := testutil.ToBuffer(b, predValue)
+					if err != nil {
+						t.Fatalf("ToBuffer(pred=%v) failed: %+v", predValue, err)
+					}
 					outs, err := exec.Execute([]compute.Buffer{bp, bx}, nil, 0)
 					_ = bp.Finalize()
 					if err != nil {
