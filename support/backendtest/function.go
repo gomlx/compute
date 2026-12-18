@@ -1038,4 +1038,128 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 			}
 		})
 	})
+
+	// ReductionsInClosures uses the same reduction (same op and dtype) in the main function and in both
+	// branches of an If. Backends that lower reductions to cached sub-computations (e.g.: the StableHLO
+	// regions of XLA's reduce, select_and_scatter) must not share them across functions or closures.
+	t.Run("ReductionsInClosures", func(t *testing.T) {
+		testutil.SkipIfMissing(t, b, compute.OpTypeIf)
+		for _, tc := range []struct {
+			name   string
+			opType compute.OpType
+			reduce func(f compute.Function, x compute.Value) (compute.Value, error)
+			// wantPos and wantNeg are the expected results of reduce(x) and reduce(-x), for x=[1, 2, 3].
+			wantPos, wantNeg any
+		}{
+			{
+				name:   "ReduceSum",
+				opType: compute.OpTypeReduceSum,
+				reduce: func(f compute.Function, x compute.Value) (compute.Value, error) {
+					return f.ReduceSum(x)
+				},
+				wantPos: float32(6),
+				wantNeg: float32(-6),
+			},
+			{
+				name:   "ArgMinMax",
+				opType: compute.OpTypeArgMinMax,
+				reduce: func(f compute.Function, x compute.Value) (compute.Value, error) {
+					return f.ArgMinMax(x, 0, dtypes.Int32, false)
+				},
+				wantPos: int32(2),
+				wantNeg: int32(0),
+			},
+			{
+				name:   "SelectAndScatterMax",
+				opType: compute.OpTypeSelectAndScatterMax,
+				reduce: func(f compute.Function, x compute.Value) (compute.Value, error) {
+					source, err := f.Constant([]float32{10}, 1)
+					if err != nil {
+						return nil, err
+					}
+					return f.SelectAndScatterMax(x, source, []int{3}, []int{3}, nil)
+				},
+				wantPos: []float32{0, 0, 10},
+				wantNeg: []float32{10, 0, 0},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				testutil.SkipIfMissing(t, b, tc.opType)
+				builder := b.Builder("test_reductions_in_closures")
+				mainFn := builder.Main()
+				pred, _ := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+				x, _ := mainFn.Parameter("x", shapes.Make(dtypes.Float32, 3), nil)
+				mainOut, err := tc.reduce(mainFn, x)
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("%s not implemented: %v", tc.name, err)
+					}
+					t.Fatalf("%s in main function failed: %+v", tc.name, err)
+				}
+
+				trueBranch, err := mainFn.Closure()
+				if err != nil {
+					t.Fatalf("Closure failed: %+v", err)
+				}
+				tOut, err := tc.reduce(trueBranch, x)
+				if err != nil {
+					t.Fatalf("%s in If true branch failed: %+v", tc.name, err)
+				}
+				if err := trueBranch.Return([]compute.Value{tOut}, nil); err != nil {
+					t.Fatalf("trueBranch.Return failed: %+v", err)
+				}
+
+				falseBranch, err := mainFn.Closure()
+				if err != nil {
+					t.Fatalf("Closure failed: %+v", err)
+				}
+				negX, _ := falseBranch.Neg(x)
+				fOut, err := tc.reduce(falseBranch, negX)
+				if err != nil {
+					t.Fatalf("%s in If false branch failed: %+v", tc.name, err)
+				}
+				if err := falseBranch.Return([]compute.Value{fOut}, nil); err != nil {
+					t.Fatalf("falseBranch.Return failed: %+v", err)
+				}
+
+				ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+				if err != nil {
+					t.Fatalf("If failed: %+v", err)
+				}
+				if err := mainFn.Return([]compute.Value{mainOut, ifOuts[0]}, nil); err != nil {
+					t.Fatalf("mainFn.Return failed: %+v", err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile failed: %+v", err)
+				}
+				defer exec.Finalize()
+
+				bx, _ := testutil.ToBuffer(b, []float32{1, 2, 3})
+				defer bx.Finalize()
+				for _, predValue := range []bool{true, false} {
+					bp, _ := testutil.ToBuffer(b, predValue)
+					outs, err := exec.Execute([]compute.Buffer{bp, bx}, nil, 0)
+					_ = bp.Finalize()
+					if err != nil {
+						t.Fatalf("Execute(pred=%v) failed: %+v", predValue, err)
+					}
+					wantIf := tc.wantNeg
+					if predValue {
+						wantIf = tc.wantPos
+					}
+					for i, want := range []any{tc.wantPos, wantIf} {
+						got, err := testutil.FromBuffer(b, outs[i])
+						_ = outs[i].Finalize()
+						if err != nil {
+							t.Fatalf("FromBuffer(pred=%v, output #%d) failed: %+v", predValue, i, err)
+						}
+						if ok, diff := testutil.IsEqual(want, got); !ok {
+							t.Errorf("%s(pred=%v) output #%d mismatch:\n%s", tc.name, predValue, i, diff)
+						}
+					}
+				}
+			})
+		}
+	})
 }

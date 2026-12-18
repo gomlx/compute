@@ -1,3 +1,9 @@
+## Next
+
+- 2026-12-18:
+  - `support/backendtest`:
+    - Added `Functions/ReductionsInClosures` compliance test (`support/backendtest/function.go`): uses the same reduction (`ReduceSum`, `ArgMinMax`, `SelectAndScatterMax`) in the main function and in both branches of an `If`, catching backends that share cached reduction sub-computations across functions and closures (regression test for gomlx/go-xla#66).
+
 ## v0.1.45 - 2026-12-17
 
 ## Next
