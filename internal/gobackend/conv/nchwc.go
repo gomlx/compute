@@ -528,7 +528,7 @@ func execConvNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	var flags int64
 	var clampMin, clampMax float32
 	hasClamp := d.postOp.clampMinInputIdx >= 0 && d.postOp.clampMaxInputIdx >= 0
-	genericAct := false
+	var genericActFn activations.InPlaceFn[float32]
 	if hasClamp {
 		clampMin = scalarBufferToFloat32(inputs[d.postOp.clampMinInputIdx])
 		clampMax = scalarBufferToFloat32(inputs[d.postOp.clampMaxInputIdx])
@@ -536,38 +536,47 @@ func execConvNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	} else if d.postOp.activation.Type == compute.ActivationRelu {
 		flags |= NCHWcTileFlagRelu
 	} else if d.postOp.activation.Type != compute.ActivationNone {
-		genericAct = true
+		genericActFn, _ = activations.GetForConfig[float32](d.postOp.activation)
 	}
 
+	actApplied := false
 	switch d.kind {
 	case nchwcKindDepthwise:
-		if err := d.execDepthwise(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax); err != nil {
+		if err := d.execDepthwise(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax, genericActFn); err != nil {
 			backend.PutBuffer(outBuf)
 			return nil, err
 		}
+		actApplied = genericActFn != nil
 	case nchwcKindStem:
-		if err := d.execStem(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax); err != nil {
+		if err := d.execStem(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax, genericActFn); err != nil {
 			backend.PutBuffer(outBuf)
 			return nil, err
 		}
+		actApplied = genericActFn != nil
 	case nchwcKindPointwise1x1:
-		if err := d.execPointwise1x1(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax); err != nil {
+		var err error
+		actApplied, err = d.execPointwise1x1(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax, genericActFn)
+		if err != nil {
 			backend.PutBuffer(outBuf)
 			return nil, err
 		}
 	case nchwcKindConcat1x1:
-		if err := d.execConcat1x1(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax); err != nil {
+		var err error
+		actApplied, err = d.execConcat1x1(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax, genericActFn)
+		if err != nil {
 			backend.PutBuffer(outBuf)
 			return nil, err
 		}
 	default: // nchwcKindStandard
-		if err := d.execStandard(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax); err != nil {
+		var err error
+		actApplied, err = d.execStandard(backend, inputs, outFlat, biasSlice, resFlat, flags, clampMin, clampMax, genericActFn)
+		if err != nil {
 			backend.PutBuffer(outBuf)
 			return nil, err
 		}
 	}
 
-	if genericAct {
+	if d.postOp.activation.Type != compute.ActivationNone && d.postOp.activation.Type != compute.ActivationRelu && !hasClamp && !actApplied {
 		applyGenericActivationNCHWc(backend, outFlat, d.postOp.activation)
 	}
 	if outC%cBlk != 0 && !d.postOpPreservesZero(clampMin, clampMax, hasClamp) {
@@ -603,10 +612,11 @@ func (d *nchwcConvData) execStandard(
 	backend *gobackend.Backend, inputs []*gobackend.Buffer,
 	outFlat, biasSlice, resFlat []float32,
 	flags int64, clampMin, clampMax float32,
-) error {
+	actFn activations.InPlaceFn[float32],
+) (bool, error) {
 	packedW, wBuf, err := d.getPackedStandardW(backend, inputs[1])
 	if err != nil {
-		return err
+		return false, err
 	}
 	if wBuf != nil {
 		defer backend.PutBuffer(wBuf)
@@ -642,7 +652,7 @@ func (d *nchwcConvData) execStandard(
 			ClampMax:       clampMax,
 		}
 		if d.ks.DirectConvExec(backend, &p) {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -866,6 +876,17 @@ func (d *nchwcConvData) execStandard(
 				for y := yStart; y < yEnd; y++ {
 					runRowGroup(&args, b, ocg, y)
 				}
+				if actFn != nil {
+					ocb0 := ocg * 2
+					ocPair := ocb0+1 < ocBlocks
+					stripElems := (yEnd - yStart) * outRowStrideElems
+					off0 := b*outBatchStrideElems + ocb0*outBlockStrideElems + yStart*outRowStrideElems
+					actFn(outFlat[off0 : off0+stripElems])
+					if ocPair {
+						off1 := off0 + outBlockStrideElems
+						actFn(outFlat[off1 : off1+stripElems])
+					}
+				}
 			}
 		})
 	} else {
@@ -875,20 +896,31 @@ func (d *nchwcConvData) execStandard(
 				for y := range outH {
 					runRowGroup(&args, b, ocg, y)
 				}
+				if actFn != nil {
+					ocb0 := ocg * 2
+					ocPair := ocb0+1 < ocBlocks
+					off0 := b*outBatchStrideElems + ocb0*outBlockStrideElems
+					actFn(outFlat[off0 : off0+outBlockStrideElems])
+					if ocPair {
+						off1 := off0 + outBlockStrideElems
+						actFn(outFlat[off1 : off1+outBlockStrideElems])
+					}
+				}
 			}
 		}
 	}
-	return nil
+	return actFn != nil, nil
 }
 
 func (d *nchwcConvData) execPointwise1x1(
 	backend *gobackend.Backend, inputs []*gobackend.Buffer,
 	outFlat, biasSlice, resFlat []float32,
 	flags int64, clampMin, clampMax float32,
-) error {
+	actFn activations.InPlaceFn[float32],
+) (bool, error) {
 	packedW, wBuf, err := d.getPackedStandardW(backend, inputs[1])
 	if err != nil {
-		return err
+		return false, err
 	}
 	if wBuf != nil {
 		defer backend.PutBuffer(wBuf)
@@ -927,7 +959,7 @@ func (d *nchwcConvData) execPointwise1x1(
 			ClampMax:       clampMax,
 		}
 		if d.ks.DirectConvExec(backend, &p) {
-			return nil
+			return false, nil
 		}
 	}
 	ocBlocks := nchwcBlocks(d.outC, cBlk)
@@ -952,13 +984,29 @@ func (d *nchwcConvData) execPointwise1x1(
 	rowFn := d.ks.DirectRow
 	numOCGroups := (ocBlocks + 1) / 2
 
-	pixTile := hw
-	if B*numOCGroups < 64 && hw > 384 {
-		pixTile = 384
-	} else if hw > 768 {
-		pixTile = 768
+	totalMACs := B * d.inC * d.outC * hw
+	numPixTiles := 1
+	if hw > 768 {
+		numPixTiles = (hw + 767) / 768
 	}
-	numPixTiles := (hw + pixTile - 1) / pixTile
+	if backend.Scheduler != nil && totalMACs >= 100_000 && hw >= 128 {
+		targetTasks := 2 * max(1, backend.Scheduler.MaxParallelism())
+		if B*numOCGroups*numPixTiles < targetTasks {
+			wantTiles := (targetTasks + B*numOCGroups - 1) / (B * numOCGroups)
+			maxTiles := hw / 64
+			if wantTiles > maxTiles {
+				wantTiles = maxTiles
+			}
+			if wantTiles > numPixTiles {
+				numPixTiles = wantTiles
+			}
+		}
+	}
+	pixTile := (hw + numPixTiles - 1) / numPixTiles
+	if numPixTiles > 1 {
+		pixTile = (pixTile + 7) &^ 7
+		numPixTiles = (hw + pixTile - 1) / pixTile
+	}
 	totalTasks := B * numOCGroups * numPixTiles
 
 	runTask := func(args *NCHWcTileArgs, b, ocg, pt int) {
@@ -1014,9 +1062,18 @@ func (d *nchwcConvData) execPointwise1x1(
 		args.ClampMin = clampMin
 		args.ClampMax = clampMax
 		rowFn(args, nPixels, ocPair)
+		if actFn != nil {
+			nElems := nPixels * cBlk
+			o0 := b*outBatchStrideElems + ocb0*outBlockStrideElems + pStart*cBlk
+			actFn(outFlat[o0 : o0+nElems])
+			if ocPair {
+				o1 := o0 + outBlockStrideElems
+				actFn(outFlat[o1 : o1+nElems])
+			}
+		}
 	}
 
-	if backend.Scheduler != nil && totalTasks > 1 {
+	if backend.Scheduler != nil && totalTasks > 1 && totalMACs >= 100_000 {
 		backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(start, end int) {
 			var args NCHWcTileArgs
 			for task := start; task < end; task++ {
@@ -1037,7 +1094,7 @@ func (d *nchwcConvData) execPointwise1x1(
 			}
 		}
 	}
-	return nil
+	return actFn != nil, nil
 }
 
 func (d *nchwcConvData) getPackedConcat1x1W(backend *gobackend.Backend, kernelBuf *gobackend.Buffer) ([]float32, *gobackend.Buffer, error) {
@@ -1070,10 +1127,11 @@ func (d *nchwcConvData) execConcat1x1(
 	backend *gobackend.Backend, inputs []*gobackend.Buffer,
 	outFlat, biasSlice, resFlat []float32,
 	flags int64, clampMin, clampMax float32,
-) error {
+	actFn activations.InPlaceFn[float32],
+) (bool, error) {
 	packedW, wBuf, err := d.getPackedConcat1x1W(backend, inputs[1])
 	if err != nil {
-		return err
+		return false, err
 	}
 	if wBuf != nil {
 		defer backend.PutBuffer(wBuf)
@@ -1137,7 +1195,7 @@ func (d *nchwcConvData) execConcat1x1(
 			ClampMax:       clampMax,
 		}
 		if d.ks.DirectConvExec(backend, &p) {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -1235,6 +1293,15 @@ func (d *nchwcConvData) execConcat1x1(
 			}
 			rowFn(args, nPixels, ocPair)
 		}
+		if actFn != nil {
+			nElems := nPixels * cBlk
+			o0 := b*outBatchStrideElems + ocb0*outBlockStrideElems + pStart*cBlk
+			actFn(outFlat[o0 : o0+nElems])
+			if ocPair {
+				o1 := o0 + outBlockStrideElems
+				actFn(outFlat[o1 : o1+nElems])
+			}
+		}
 	}
 
 	if backend.Scheduler != nil && totalTasks > 1 {
@@ -1267,13 +1334,14 @@ func (d *nchwcConvData) execConcat1x1(
 			}
 		}
 	}
-	return nil
+	return actFn != nil, nil
 }
 
 func (d *nchwcConvData) execStem(
 	backend *gobackend.Backend, inputs []*gobackend.Buffer,
 	outFlat, biasSlice, resFlat []float32,
 	flags int64, clampMin, clampMax float32,
+	actFn activations.InPlaceFn[float32],
 ) error {
 	cBlk := d.cBlk
 	ocBlocks := nchwcBlocks(d.outC, cBlk)
@@ -1321,11 +1389,19 @@ func (d *nchwcConvData) execStem(
 			stemFn(inBatch, d.inC, d.inH, d.inW, packedW, ocBlocks, d.kH, d.kW,
 				d.strideH, d.strideW, d.padTop, d.padLeft,
 				outBatch, d.outH, d.outW, outY, biasSlice, resBatch, flags, clampMin, clampMax)
-			return
+		} else {
+			convNCHWcStemRowScalar(inBatch, d.inC, d.inH, d.inW, packedW, ocBlocks, cBlk, d.kH, d.kW,
+				d.strideH, d.strideW, d.padTop, d.padLeft,
+				outBatch, d.outH, d.outW, outY, biasSlice, resBatch, flags, clampMin, clampMax)
 		}
-		convNCHWcStemRowScalar(inBatch, d.inC, d.inH, d.inW, packedW, ocBlocks, cBlk, d.kH, d.kW,
-			d.strideH, d.strideW, d.padTop, d.padLeft,
-			outBatch, d.outH, d.outW, outY, biasSlice, resBatch, flags, clampMin, clampMax)
+		if actFn != nil {
+			outBlockStride := d.outH * d.outW * cBlk
+			rowStride := d.outW * cBlk
+			for ocb := range ocBlocks {
+				off := ocb*outBlockStride + outY*rowStride
+				actFn(outBatch[off : off+rowStride])
+			}
+		}
 	}
 
 	if backend.Scheduler != nil && totalRows > 1 {
@@ -1346,6 +1422,7 @@ func (d *nchwcConvData) execDepthwise(
 	backend *gobackend.Backend, inputs []*gobackend.Buffer,
 	outFlat, biasSlice, resFlat []float32,
 	flags int64, clampMin, clampMax float32,
+	actFn activations.InPlaceFn[float32],
 ) error {
 	cBlk := d.cBlk
 	cBlocks := nchwcBlocks(d.outC, cBlk)
@@ -1406,14 +1483,19 @@ func (d *nchwcConvData) execDepthwise(
 			dwFn(inPlane, wBlock, outPlane, d.inH, d.inW, d.outH, d.outW, yStart, yEnd,
 				d.kH, d.kW, d.strideH, d.strideW, d.padTop, d.padLeft,
 				biasBlock, resPlane, flags, clampMin, clampMax)
-			return
+		} else {
+			convNCHWcDepthwisePlaneScalar(inPlane, wBlock, outPlane, cBlk, d.inH, d.inW, d.outH, d.outW, yStart, yEnd,
+				d.kH, d.kW, d.strideH, d.strideW, d.padTop, d.padLeft,
+				biasBlock, resPlane, flags, clampMin, clampMax)
 		}
-		convNCHWcDepthwisePlaneScalar(inPlane, wBlock, outPlane, cBlk, d.inH, d.inW, d.outH, d.outW, yStart, yEnd,
-			d.kH, d.kW, d.strideH, d.strideW, d.padTop, d.padLeft,
-			biasBlock, resPlane, flags, clampMin, clampMax)
+		if actFn != nil {
+			rowStride := d.outW * cBlk
+			actFn(outPlane[yStart*rowStride : yEnd*rowStride])
+		}
 	}
 
-	if backend.Scheduler != nil && totalTasks > 1 {
+	totalMACs := B * d.outC * d.outH * d.outW * d.kH * d.kW
+	if backend.Scheduler != nil && totalTasks > 1 && totalMACs >= 100_000 {
 		backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(start, end int) {
 			for t := start; t < end; t++ {
 				runTask(t)
