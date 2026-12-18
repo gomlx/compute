@@ -5,8 +5,11 @@
 package gobackend
 
 import (
+	"math"
 	"syscall"
 	"unsafe"
+
+	"github.com/pkg/errors"
 )
 
 const arenaMmapAlign = 2 * 1024 * 1024 // 2 MiB alignment for Linux Transparent Huge Pages.
@@ -17,10 +20,10 @@ const arenaMmapAlign = 2 * 1024 * 1024 // 2 MiB alignment for Linux Transparent 
 // On Linux, AdviseHugePages immediately advises MADV_HUGEPAGE on the entire aligned region before
 // first touch so the kernel promotes ~100% of the chunk synchronously to 2 MiB huge pages.
 func mmapConstantArenaChunk(size int) ([]byte, error) {
-	usable := (size + arenaMmapAlign - 1) &^ (arenaMmapAlign - 1)
-	if usable <= 0 {
-		usable = arenaMmapAlign
+	if size <= 0 || size > math.MaxInt-2*arenaMmapAlign+1 {
+		return nil, errors.Errorf("invalid arena mmap size %d", size)
 	}
+	usable := (size + arenaMmapAlign - 1) &^ (arenaMmapAlign - 1)
 
 	// Over-allocate virtual address space by arenaMmapAlign so we can guarantee a 2 MiB-aligned base.
 	// Untouched virtual pages consume zero physical RAM and are immediately unmapped below.

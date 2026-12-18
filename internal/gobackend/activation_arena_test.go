@@ -3,6 +3,8 @@
 package gobackend
 
 import (
+	"math"
+	"math/bits"
 	"sync"
 	"testing"
 	"unsafe"
@@ -414,4 +416,65 @@ func TestActivationArenaDisableOption(t *testing.T) {
 		t.Fatalf("expected non-arena buffer when activation_arena=false")
 	}
 	b.PutBuffer(buf)
+}
+
+func TestMmapConstantArenaChunkInvalidSizes(t *testing.T) {
+	invalidSizes := []int{
+		0,
+		-1,
+		-arenaMmapAlign,
+		math.MinInt,
+		math.MaxInt,
+		math.MaxInt - arenaMmapAlign,
+		math.MaxInt - 2*arenaMmapAlign + 2,
+	}
+	for _, size := range invalidSizes {
+		data, err := mmapConstantArenaChunk(size)
+		if err == nil {
+			munmapConstantArenaChunk(data)
+			t.Errorf("mmapConstantArenaChunk(%d) unexpectedly succeeded with len=%d", size, len(data))
+		}
+		if data != nil {
+			t.Errorf("mmapConstantArenaChunk(%d) returned non-nil data on error", size)
+		}
+	}
+}
+
+func TestActivationArenaInvalidAndOverflowSizes(t *testing.T) {
+	if got := nextPow2AtLeast(1 << (bits.UintSize - 2)); got != 1<<(bits.UintSize-2) {
+		t.Fatalf("nextPow2AtLeast(1<<%d) = %d, want %d", bits.UintSize-2, got, 1<<(bits.UintSize-2))
+	}
+	if got := nextPow2AtLeast((1 << (bits.UintSize - 2)) + 1); got != math.MaxInt {
+		t.Fatalf("nextPow2AtLeast((1<<%d)+1) = %d, want math.MaxInt", bits.UintSize-2, got)
+	}
+	if got := nextPow2AtLeast(math.MaxInt); got != math.MaxInt {
+		t.Fatalf("nextPow2AtLeast(math.MaxInt) = %d, want math.MaxInt", got)
+	}
+
+	beAny, err := New("activation_arena=true")
+	if err != nil {
+		t.Fatalf("New failed: %+v", err)
+	}
+	b := beAny.(*Backend)
+	defer b.Finalize()
+
+	dummyShape := shapes.Make(dtypes.Float32, 1)
+	invalidSizes := []int{
+		0,
+		-1,
+		math.MinInt,
+		math.MaxInt,
+		math.MaxInt - 2*activationArenaMinChunkBytes + 2,
+	}
+	for _, size := range invalidSizes {
+		buf, err := b.activationArena.allocBuffer(b, dummyShape, size)
+		if err != nil {
+			t.Errorf("allocBuffer(%d) returned unexpected error: %+v", size, err)
+		}
+		if buf != nil {
+			b.PutBuffer(buf)
+			t.Errorf("allocBuffer(%d) unexpectedly returned non-nil buffer", size)
+		}
+	}
+	b.activationArena.verifyInvariants(t)
 }

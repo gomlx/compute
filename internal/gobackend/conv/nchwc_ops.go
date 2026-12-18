@@ -144,12 +144,17 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 			inputs[1] = nil
 		}
 	}
+	allocatedOut := false
 	if outBuf == nil {
 		var err error
 		outBuf, err = backend.GetBuffer(physShape)
 		if err != nil {
 			return nil, err
 		}
+		allocatedOut = true
+	}
+	if backend.NoOps || outBuf.RawShape.IsZeroSize() {
+		return outBuf, nil
 	}
 	outFlat := outBuf.Flat.([]float32)
 
@@ -211,7 +216,9 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 	}
 	cFlat, cScratch, err := bufferToFloat32Slice(backend, cBuf)
 	if err != nil {
-		backend.PutBuffer(outBuf)
+		if allocatedOut {
+			backend.PutBuffer(outBuf)
+		}
 		return nil, err
 	}
 	if cScratch != nil {
@@ -325,6 +332,9 @@ func execUnaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*
 			return nil, err
 		}
 		inFlat = inputs[inIdx].Flat.([]float32)
+	}
+	if backend.NoOps || outBuf.RawShape.IsZeroSize() {
+		return outBuf, nil
 	}
 	outFlat := outBuf.Flat.([]float32)
 
@@ -441,6 +451,9 @@ func execConcatNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 	outBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, B, outCBlocks, H, W, cBlk))
 	if err != nil {
 		return nil, err
+	}
+	if backend.NoOps || outBuf.RawShape.IsZeroSize() {
+		return outBuf, nil
 	}
 	outFlat := outBuf.Flat.([]float32)
 	blockElems := hw * cBlk
@@ -580,6 +593,9 @@ func execReduceWindowNCHWc(backend *gobackend.Backend, node *gobackend.Node, inp
 	outBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, B, cBlocks, outH, outW, cBlk))
 	if err != nil {
 		return nil, err
+	}
+	if backend.NoOps || outBuf.RawShape.IsZeroSize() {
+		return outBuf, nil
 	}
 	inFlat := inputs[0].Flat.([]float32)
 	outFlat := outBuf.Flat.([]float32)

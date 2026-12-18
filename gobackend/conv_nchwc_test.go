@@ -615,3 +615,140 @@ func TestConvNCHWcParity(t *testing.T) {
 		assertParity(t, got, want, 1e-4)
 	})
 }
+
+func TestConvNCHWcDynamicZeroBatch(t *testing.T) {
+	restore := conv.SetNCHWcEnabledForTest(true)
+	defer restore()
+
+	axesNCHW := compute.ConvolveAxesConfig{
+		InputBatch: 0, InputChannels: 1, InputSpatial: []int{2, 3},
+		KernelOutputChannels: 0, KernelInputChannels: 1, KernelSpatial: []int{2, 3},
+		OutputBatch: 0, OutputChannels: 1, OutputSpatial: []int{2, 3},
+	}
+
+	b, err := New("")
+	if err != nil {
+		t.Fatalf("New backend failed: %+v", err)
+	}
+	defer b.Finalize()
+
+	const C, H, W = 16, 8, 8
+	dynXShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, C, H, W}, []string{"batch", "", "", ""})
+	w1 := make([]float32, C*C*3*3)
+	for i := range w1 {
+		w1[i] = 0.05
+	}
+	bias := make([]float32, C)
+	for i := range bias {
+		bias[i] = 0.1
+	}
+
+	builder := b.Builder("nchwc_dynamic_zero_batch")
+	fn := builder.Main()
+	x, err := fn.Parameter("x", dynXShape, nil)
+	if err != nil {
+		t.Fatalf("Parameter: %+v", err)
+	}
+	cw1, err := fn.Constant(w1, C, C, 3, 3)
+	if err != nil {
+		t.Fatalf("Constant w1: %+v", err)
+	}
+	cb, err := fn.Constant(bias, 1, C, 1, 1)
+	if err != nil {
+		t.Fatalf("Constant bias: %+v", err)
+	}
+	cMin, err := fn.Constant([]float32{-1.0})
+	if err != nil {
+		t.Fatalf("Constant cMin: %+v", err)
+	}
+	cMax, err := fn.Constant([]float32{1.0})
+	if err != nil {
+		t.Fatalf("Constant cMax: %+v", err)
+	}
+
+	// Build a graph whose NCHWc pass exercises Conv, Binary (same-shape & channel-broadcast),
+	// standalone Unary (both non-owned and owned activation + Clamp), Concat, ReduceWindow,
+	// and spatial ReduceSum, all with a dynamic batch dimension.
+	c1, err := fn.ConvGeneral(x, cw1, axesNCHW, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+	if err != nil {
+		t.Fatalf("ConvGeneral: %+v", err)
+	}
+	// Multi-use of c1 ensures non-owned inputs to standalone execUnaryNCHWc (hitting &outFlat[0] != &inFlat[0]).
+	actNonOwned, err := fn.FusedActivation(c1, compute.ActivationConfig{Type: compute.ActivationSilu})
+	if err != nil {
+		t.Fatalf("FusedActivation(silu): %+v", err)
+	}
+	clamped, err := fn.Clamp(cMin, c1, cMax)
+	if err != nil {
+		t.Fatalf("Clamp: %+v", err)
+	}
+	sumBin, err := fn.Add(actNonOwned, clamped)
+	if err != nil {
+		t.Fatalf("Add(same-shape): %+v", err)
+	}
+	sumBias, err := fn.Add(sumBin, cb)
+	if err != nil {
+		t.Fatalf("Add(channel-bias): %+v", err)
+	}
+	// Single-use owned input to standalone execUnaryNCHWc.
+	actOwned, err := fn.FusedActivation(sumBias, compute.ActivationConfig{Type: compute.ActivationRelu})
+	if err != nil {
+		t.Fatalf("FusedActivation(relu): %+v", err)
+	}
+	cat, err := fn.Concatenate(1, actOwned, c1)
+	if err != nil {
+		t.Fatalf("Concatenate: %+v", err)
+	}
+	pooled, err := fn.ReduceWindow(cat, compute.ReduceOpMax, []int{1, 1, 2, 2}, []int{1, 1, 2, 2}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("ReduceWindow: %+v", err)
+	}
+	reduced, err := fn.ReduceSum(pooled, 2, 3)
+	if err != nil {
+		t.Fatalf("ReduceSum: %+v", err)
+	}
+	if err := fn.Return([]compute.Value{pooled, reduced}, nil); err != nil {
+		t.Fatalf("Return: %+v", err)
+	}
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	defer exec.Finalize()
+
+	for _, batch := range []int{0, 2} {
+		inShape := shapes.Make(dtypes.Float32, batch, C, H, W)
+		inData := make([]float32, inShape.Size())
+		for i := range inData {
+			inData[i] = float32(i%7) * 0.1
+		}
+		inBuf, err := b.BufferFromFlatData(0, inData, inShape)
+		if err != nil {
+			t.Fatalf("B=%d BufferFromFlatData: %+v", batch, err)
+		}
+		outs, err := exec.Execute([]compute.Buffer{inBuf}, nil, 0)
+		_ = inBuf.Finalize()
+		if err != nil {
+			t.Fatalf("B=%d Execute failed: %+v", batch, err)
+		}
+		wantPooled := shapes.Make(dtypes.Float32, batch, 2*C, H/2, W/2)
+		wantReduced := shapes.Make(dtypes.Float32, batch, 2*C)
+		gotPooled, err := outs[0].Shape()
+		if err != nil {
+			t.Fatalf("B=%d outs[0].Shape: %+v", batch, err)
+		}
+		gotReduced, err := outs[1].Shape()
+		if err != nil {
+			t.Fatalf("B=%d outs[1].Shape: %+v", batch, err)
+		}
+		if !gotPooled.Equal(wantPooled) {
+			t.Errorf("B=%d pooled shape=%s, want %s", batch, gotPooled, wantPooled)
+		}
+		if !gotReduced.Equal(wantReduced) {
+			t.Errorf("B=%d reduced shape=%s, want %s", batch, gotReduced, wantReduced)
+		}
+		for _, ob := range outs {
+			_ = ob.Finalize()
+		}
+	}
+}

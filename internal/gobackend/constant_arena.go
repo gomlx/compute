@@ -3,6 +3,7 @@
 package gobackend
 
 import (
+	"math"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -181,6 +182,11 @@ func (b *Backend) AllocConstantBytes(constData *ConstantData, byteSize int) []by
 		return buf
 	}
 
+	if byteSize > math.MaxInt-constantArenaAllocAlign+1 {
+		buf := allocAlignedBytes(byteSize)
+		AdviseHugePages(buf)
+		return buf
+	}
 	alignedSize := (byteSize + constantArenaAllocAlign - 1) &^ (constantArenaAllocAlign - 1)
 	arena := b.constantArena
 
@@ -198,7 +204,10 @@ func (b *Backend) AllocConstantBytes(constData *ConstantData, byteSize int) []by
 			chunkSize = defaultConstantArenaChunkSize
 		}
 		raw, err := mmapConstantArenaChunk(chunkSize)
-		if err != nil {
+		if err != nil || len(raw) < alignedSize {
+			if len(raw) > 0 {
+				munmapConstantArenaChunk(raw)
+			}
 			arena.mu.Unlock()
 			klog.Warningf("go backend: constant_arena mmap(%d bytes) failed (%v), falling back to Go heap", chunkSize, err)
 			buf := allocAlignedBytes(byteSize)

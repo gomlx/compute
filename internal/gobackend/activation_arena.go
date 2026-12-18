@@ -3,6 +3,7 @@
 package gobackend
 
 import (
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -135,6 +136,9 @@ func nextPow2AtLeast(n int) int {
 	if n <= 1 {
 		return 1
 	}
+	if n > 1<<(bits.UintSize-2) {
+		return math.MaxInt
+	}
 	return 1 << bits.Len(uint(n-1))
 }
 
@@ -237,6 +241,9 @@ func (a *activationArena) allocFromChunkLocked(c *bfcChunk, alignedSize int) *bf
 // requestedSizeInBytes bytes. Returns (nil, nil) if the arena has been finalized
 // or if mmap fails (caller falls back to bufferPool).
 func (a *activationArena) allocBuffer(b *Backend, shape shapes.Shape, requestedSizeInBytes int) (*Buffer, error) {
+	if requestedSizeInBytes <= 0 || requestedSizeInBytes > math.MaxInt-2*activationArenaMinChunkBytes+1 {
+		return nil, nil
+	}
 	alignedSize := alignUpActivation(requestedSizeInBytes)
 
 	a.mu.Lock()
@@ -256,18 +263,30 @@ func (a *activationArena) allocBuffer(b *Backend, shape shapes.Shape, requestedS
 		// Compute next chunk size: geometric growth to absorb the steady-state peak in one
 		// contiguous slab, capped at activationArenaMaxGrowChunkBytes unless a single request
 		// exceeds it.
-		wanted := max(alignedSize*2, a.liveBytes+alignedSize)
-		chunkSize := nextPow2AtLeast(max(wanted, activationArenaMinChunkBytes))
-		if chunkSize > activationArenaMaxGrowChunkBytes {
-			chunkSize = max(activationArenaMaxGrowChunkBytes, roundUp2MiB(alignedSize))
+		var chunkSize int
+		if alignedSize >= activationArenaMaxGrowChunkBytes {
+			chunkSize = roundUp2MiB(alignedSize)
+		} else if alignedSize > activationArenaMaxGrowChunkBytes/2 ||
+			a.liveBytes >= activationArenaMaxGrowChunkBytes-alignedSize {
+			chunkSize = activationArenaMaxGrowChunkBytes
+		} else {
+			wanted := max(alignedSize*2, a.liveBytes+alignedSize)
+			chunkSize = nextPow2AtLeast(max(wanted, activationArenaMinChunkBytes))
+			if chunkSize > activationArenaMaxGrowChunkBytes {
+				chunkSize = activationArenaMaxGrowChunkBytes
+			}
+			chunkSize = roundUp2MiB(chunkSize)
 		}
-		chunkSize = roundUp2MiB(chunkSize)
 
 		// Release lock during mmap syscall so other goroutines aren't blocked.
 		a.mu.Unlock()
 		raw, err := mmapConstantArenaChunk(chunkSize)
 		if err != nil {
 			// Graceful fallback: caller will use standard bufferPool.
+			return nil, nil
+		}
+		if len(raw) < alignedSize {
+			munmapConstantArenaChunk(raw)
 			return nil, nil
 		}
 		a.mu.Lock()
@@ -300,6 +319,10 @@ func (a *activationArena) allocBuffer(b *Backend, shape shapes.Shape, requestedS
 		a.chunks = slices.Insert(a.chunks, insertPos, c)
 
 		blk = a.allocFromChunkLocked(c, alignedSize)
+		if blk == nil {
+			a.mu.Unlock()
+			return nil, nil
+		}
 	}
 
 	buf := a.getBufferStructLocked()
