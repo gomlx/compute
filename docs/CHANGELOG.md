@@ -6,8 +6,6 @@
 
 ## v0.1.45 - 2026-12-17
 
-## Next
-
 - 2026-12-17:
   - `internal/gobackend/fusedops`, `internal/gobackend/conv`:
     - Accelerated **pre-quantized `FusedQuantizedDense` (`XQuantization != nil`, ONNX `MatMulInteger`/`QLinearMatMul`)** (`fusedops/quantizeddense_prequant_panel.go`, `quantizeddense.go`, `quantizeddense_linear.go`):
@@ -88,8 +86,6 @@
       - On Ryzen 9 9950X3D (`-limit=512 -batch=16 -preload`) vs updated `onnx:cpu` (ORT v1.32.0): `MobileNetV3-Small` jumped `296 → 224ms` (`2,281 img/s`, **`1.24×` faster than ORT**), `MobileNetV4-Small` `454 → 307ms` (`1,667 img/s`, **1.48×**), `MobileNetV2` `1.137s → 769ms` (`666 img/s`, **1.48×**), `PP-OCRv6` `1.413s → 1.055s` (`485 img/s`, **`1.17×` faster than ORT**), `HGNetV2-B4` `5.277 → 4.739s` (`108 img/s`), and `ConvNeXt-Tiny` `3.127 → 2.963s` (`173 img/s`, **`1.49×` faster than ORT**). See `docs/Optimizations.md`.
 
 ## v0.1.44 - 2026-12-15
-
-## Next
 
 - 2026-12-15:
   - `internal/gobackend/ops`, `support/backendtest`:
