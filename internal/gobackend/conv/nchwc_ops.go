@@ -76,7 +76,7 @@ func execReduceSumSpatialNCHWc(backend *gobackend.Backend, node *gobackend.Node,
 		copy(outDst, acc[:validC])
 	}
 
-	if backend.Scheduler != nil && totalTasks > 1 && B*cBlocks*hw >= 8192 {
+	if backend.Scheduler != nil && totalTasks > 1 && B*cBlocks*hw*cBlk >= 32768 {
 		backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(start, end int) {
 			for t := start; t < end; t++ {
 				runBlock(t)
@@ -106,6 +106,89 @@ type nchwcBinaryData struct {
 	op           compute.OpType
 	mode         nchwcBinaryMode
 	logicalShape shapes.Shape
+}
+
+var (
+	nchwcBinarySameShapeFn = nchwcBinarySameShapeScalar
+	nchwcBinaryChanBlockFn = nchwcBinaryChanBlockScalar
+)
+
+func nchwcBinarySameShapeScalar(a, b, out []float32, op compute.OpType) {
+	switch op {
+	case compute.OpTypeAdd:
+		for i := range out {
+			out[i] = a[i] + b[i]
+		}
+	case compute.OpTypeSub:
+		for i := range out {
+			out[i] = a[i] - b[i]
+		}
+	case compute.OpTypeMul:
+		for i := range out {
+			out[i] = a[i] * b[i]
+		}
+	case compute.OpTypeDiv:
+		for i := range out {
+			out[i] = a[i] / b[i]
+		}
+	}
+}
+
+func nchwcBinaryChanBlockScalar(xBlk, oBlk, cVec []float32, hw, cBlk int, op compute.OpType, lhsBlocked bool) {
+	switch op {
+	case compute.OpTypeAdd:
+		for p := range hw {
+			xv := xBlk[p*cBlk : p*cBlk+cBlk]
+			ov := oBlk[p*cBlk : p*cBlk+cBlk]
+			for c := range cBlk {
+				ov[c] = xv[c] + cVec[c]
+			}
+		}
+	case compute.OpTypeMul:
+		for p := range hw {
+			xv := xBlk[p*cBlk : p*cBlk+cBlk]
+			ov := oBlk[p*cBlk : p*cBlk+cBlk]
+			for c := range cBlk {
+				ov[c] = xv[c] * cVec[c]
+			}
+		}
+	case compute.OpTypeSub:
+		if lhsBlocked {
+			for p := range hw {
+				xv := xBlk[p*cBlk : p*cBlk+cBlk]
+				ov := oBlk[p*cBlk : p*cBlk+cBlk]
+				for c := range cBlk {
+					ov[c] = xv[c] - cVec[c]
+				}
+			}
+		} else {
+			for p := range hw {
+				xv := xBlk[p*cBlk : p*cBlk+cBlk]
+				ov := oBlk[p*cBlk : p*cBlk+cBlk]
+				for c := range cBlk {
+					ov[c] = cVec[c] - xv[c]
+				}
+			}
+		}
+	case compute.OpTypeDiv:
+		if lhsBlocked {
+			for p := range hw {
+				xv := xBlk[p*cBlk : p*cBlk+cBlk]
+				ov := oBlk[p*cBlk : p*cBlk+cBlk]
+				for c := range cBlk {
+					ov[c] = xv[c] / cVec[c]
+				}
+			}
+		} else {
+			for p := range hw {
+				xv := xBlk[p*cBlk : p*cBlk+cBlk]
+				ov := oBlk[p*cBlk : p*cBlk+cBlk]
+				for c := range cBlk {
+					ov[c] = cVec[c] / xv[c]
+				}
+			}
+		}
+	}
 }
 
 func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
@@ -172,26 +255,15 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 		}
 		n := len(outFlat)
 		runChunk := func(start, end int) {
-			a, b, o := aFlat[start:end], bFlat[start:end], outFlat[start:end]
-			switch d.op {
-			case compute.OpTypeAdd:
-				for i := range o {
-					o[i] = a[i] + b[i]
-				}
-			case compute.OpTypeSub:
-				for i := range o {
-					o[i] = a[i] - b[i]
-				}
-			case compute.OpTypeMul:
-				for i := range o {
-					o[i] = a[i] * b[i]
-				}
-			}
+			nchwcBinarySameShapeFn(aFlat[start:end], bFlat[start:end], outFlat[start:end], d.op)
 		}
-		if backend.Scheduler != nil && n >= 65536 {
+		if backend.Scheduler != nil && n >= 32768 {
 			backend.Scheduler.ParallelizeChunks(n, 4096, runChunk)
 		} else {
 			runChunk(0, n)
+		}
+		if C%cBlk != 0 && d.op == compute.OpTypeDiv {
+			zeroTailLanesNCHWc(backend, outFlat, B, C, H, W, cBlk)
 		}
 		return outBuf, nil
 	}
@@ -228,10 +300,21 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 	isBatchedChan := cBuf.RawShape.Rank() >= 4 && cBuf.RawShape.Dimensions[0] > 1
 	cInIsBlocked := cBuf.RawShape.Rank() == 5
 
+	var paddedCStack [1024]float32
 	var paddedC []float32
 	if !isBatchedChan {
-		paddedC = make([]float32, cBlocks*cBlk)
+		paddedLen := cBlocks * cBlk
+		if paddedLen <= len(paddedCStack) {
+			paddedC = paddedCStack[:paddedLen]
+		} else {
+			paddedC = make([]float32, paddedLen)
+		}
 		buildPaddedBiasNCHWc(cFlat, C, paddedC)
+		if d.op == compute.OpTypeDiv && lhsBlocked && C < paddedLen {
+			for i := C; i < paddedLen; i++ {
+				paddedC[i] = 1
+			}
+		}
 	}
 	blockStride := hw * cBlk
 	batchStride := cBlocks * blockStride
@@ -254,34 +337,16 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 			cStart := cb * cBlk
 			validC := min(cBlk, C-cStart)
 			copy(cVecBuf[:validC], cFlat[b*C+cStart:b*C+cStart+validC])
-			cVec = cVecBuf[:cBlk]
-		}
-		for p := range hw {
-			xv := xBlk[p*cBlk : p*cBlk+cBlk]
-			ov := oBlk[p*cBlk : p*cBlk+cBlk]
-			switch d.op {
-			case compute.OpTypeAdd:
-				for c := range cBlk {
-					ov[c] = xv[c] + cVec[c]
-				}
-			case compute.OpTypeMul:
-				for c := range cBlk {
-					ov[c] = xv[c] * cVec[c]
-				}
-			case compute.OpTypeSub:
-				if lhsBlocked {
-					for c := range cBlk {
-						ov[c] = xv[c] - cVec[c]
-					}
-				} else {
-					for c := range cBlk {
-						ov[c] = cVec[c] - xv[c]
-					}
+			if d.op == compute.OpTypeDiv && lhsBlocked && validC < cBlk {
+				for i := validC; i < cBlk; i++ {
+					cVecBuf[i] = 1
 				}
 			}
+			cVec = cVecBuf[:cBlk]
 		}
+		nchwcBinaryChanBlockFn(xBlk, oBlk, cVec, hw, cBlk, d.op, lhsBlocked)
 	}
-	if backend.Scheduler != nil && totalTasks > 1 && B*cBlocks*hw >= 8192 {
+	if backend.Scheduler != nil && totalTasks > 1 && B*cBlocks*hw*cBlk >= 32768 {
 		backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(start, end int) {
 			for t := start; t < end; t++ {
 				runBlock(t)
@@ -292,7 +357,7 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 			runBlock(t)
 		}
 	}
-	if C%cBlk != 0 && d.op != compute.OpTypeMul {
+	if C%cBlk != 0 && d.op != compute.OpTypeMul && !(d.op == compute.OpTypeDiv && lhsBlocked && !cInIsBlocked) {
 		zeroTailLanesNCHWc(backend, outFlat, B, C, H, W, cBlk)
 	}
 	return outBuf, nil
@@ -614,9 +679,16 @@ func execReduceWindowNCHWc(backend *gobackend.Backend, node *gobackend.Node, inp
 	}
 
 	rwPlaneFn := d.ks.ReduceWinPlane
+	sumBlockFn := d.ks.ReduceSumBlock
+	isGlobalSum := outH == 1 && outW == 1 && d.winH == inH && d.winW == inW &&
+		d.padTop == 0 && d.padLeft == 0 && d.reductionType == compute.ReduceOpSum && sumBlockFn != nil
 	runPlane := func(planeIdx int) {
 		inP := inFlat[planeIdx*inPlaneStride : (planeIdx+1)*inPlaneStride]
 		outP := outFlat[planeIdx*outPlaneStride : (planeIdx+1)*outPlaneStride]
+		if isGlobalSum {
+			sumBlockFn(inP, outP, cBlk, inH*inW)
+			return
+		}
 		if rwPlaneFn != nil {
 			rwPlaneFn(inP, outP, inH, inW, outH, outW, d.winH, d.winW, d.strideH, d.strideW, d.padTop, d.padLeft, d.reductionType, initVal)
 			return
@@ -675,7 +747,8 @@ func execReduceWindowNCHWc(backend *gobackend.Backend, node *gobackend.Node, inp
 		}
 	}
 
-	if backend.Scheduler != nil && totalPlanes > 1 {
+	totalWork := B * cBlocks * outH * outW * d.winH * d.winW * cBlk
+	if backend.Scheduler != nil && totalPlanes > 1 && totalWork >= 16384 {
 		backend.Scheduler.ParallelizeChunks(totalPlanes, 1, func(start, end int) {
 			for p := start; p < end; p++ {
 				runPlane(p)

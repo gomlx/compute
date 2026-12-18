@@ -295,7 +295,11 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				node.Inputs[2].Shape.DType == node.Shape.DType && node.Inputs[2].Shape.IsScalar() {
 				isBlocked[idx] = true
 			}
-		case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul:
+		case compute.OpTypeIdentity:
+			if len(node.Inputs) == 1 && isBlocked[node.Inputs[0].Index] {
+				isBlocked[idx] = true
+			}
+		case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul, compute.OpTypeDiv:
 			if len(node.Inputs) == 2 {
 				in0, in1 := node.Inputs[0], node.Inputs[1]
 				if isBlocked[in0.Index] && isBlocked[in1.Index] && in0.Shape.Equal(in1.Shape) {
@@ -491,10 +495,14 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				}
 			}
 
-			// Pre-pad constant bias once at compile time (converting Half -> Float32 once).
+			// Pre-pad constant bias once at compile time (converting Half -> Float32 once),
+			// unwrapping trivial Reshape/Identity views around a constant buffer.
 			if c.postOp.biasInputIdx >= 0 {
 				bNode := node.Inputs[c.postOp.biasInputIdx]
-				if bNode.OpType == compute.OpTypeConstant {
+				for bNode != nil && (bNode.OpType == compute.OpTypeReshape || bNode.OpType == compute.OpTypeIdentity) && len(bNode.Inputs) == 1 {
+					bNode = bNode.Inputs[0]
+				}
+				if bNode != nil && bNode.OpType == compute.OpTypeConstant {
 					if cd, ok := bNode.Data.(*gobackend.ConstantData); ok && cd.Buffer() != nil {
 						data.cachedBias = make([]float32, nchwcBlocks(data.outC, cBlk)*cBlk)
 						buildPaddedBiasNCHWc(bufferToFloat32Copy(cd.Buffer()), data.outC, data.cachedBias)
@@ -549,7 +557,9 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 					logicalShape: node.Shape.Clone(),
 				}
 				node.CustomExecutor = execUnaryNCHWc
-			case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul:
+			case compute.OpTypeIdentity:
+				// execIdentity operates transparently on operand.RawShape (NCHWc).
+			case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul, compute.OpTypeDiv:
 				in0, in1 := node.Inputs[0], node.Inputs[1]
 				var mode nchwcBinaryMode
 				if isBlocked[in0.Index] && isBlocked[in1.Index] && in0.Shape.Equal(in1.Shape) {

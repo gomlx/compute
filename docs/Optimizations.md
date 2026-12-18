@@ -973,6 +973,45 @@ Profiling all `f16` and `q4f16` ONNX vision models revealed `4.4×–240×` slow
 
 - **Apple M6 (`pea`, SME, `batch=16`, `-limit=64 -warmup=3 -preload`)**: `ConvNeXt-Tiny:q8` `mean=473 ms` (`p50=401 ms`, **`1.13×–1.34×` faster than ORT `536 ms`**) and `MobileNetV2:q8` `p50=170 ms` (**`1.28×` faster than ORT `218 ms`**).
 
+### Phase 10: `Conv + BatchNorm`/Affine Folding, SIMD `NCHWc` Binary/`Div`/`Identity`/`GlobalPool`, Per-Tile Activations & `kW=5` Depthwise Assembly (`PP-LCNet_x1_0_textline_ori_onnx`)
+
+#### Bottlenecks Identified (`PaddlePaddle/PP-LCNet_x1_0_textline_ori_onnx`, `80×160×3`, `batch=1`, AMD Ryzen 9 9950X3D)
+Profiling `PP-LCNet_x1_0_textline_ori_onnx` (`batch=1`, `-limit=2048 -preload`), where `"go"` (`6.282s`, `326.0 img/s`, `3.068 ms/img`) trailed `onnx:cpu` (`5.649s`, `362.6 img/s`, `2.758 ms/img`), revealed five compounding bottlenecks — all 32 convolutions took only `1.04 ms/img`, while surrounding ops burned `2.43 ms/img`:
+1. **Scalar, single-threaded `execBinaryNCHWc` (`Sub` = 37.5% / `1.30 ms/img`)**: `execBinaryNCHWc` ran a pure scalar loop with a per-pixel `switch`, heap-allocated `paddedC` on every call, and checked `B*cBlocks*hw >= 8192` (missing `*cBlk`), keeping `[1, 512, 3, 80]` (`122,880` floats) single-threaded.
+2. **`OpTypeDiv` and `OpTypeIdentity` broke `NCHWc` layout propagation (`Transpose` = 16.9% / `0.59 ms/img`, 63 reorders/step)**: every decomposed `BatchNormalization` (`Sub → Div → Mul → Add → HardSwish`) ran `Sub` in `NCHWc`, exited to `NCHW` before `Div`, and re-entered `NCHWc` before the next `Conv`.
+3. **Unfolded `Conv → BatchNormalization → HardSwish` chains**: `fuseConvPostOps` only matched `Add(bias) → Add(residual) → Activation`, missing constant per-channel affine chains (`Sub(mean) → Div(Sqrt(Add(var, eps))) → Mul(scale) → Add(bias)`), preventing both zero-cost weight folding and subsequent `HardSwish` fusion.
+4. **Full-tensor second-pass `applyGenericActivationNCHWc` + unbalanced `1×1` `pixTile` (`~200 µs/img`)**: fused `HardSwish` ran a second `ParallelizeChunks` wave over the entire output tensor on all 27 convs; `execPointwise1x1` tiled `hw=400` (`5×80`) as `384 + 16` pixels (`24:1` load imbalance) and woke workers for tiny `hw=1` SE-block convs (`16K–65K` MACs).
+5. **Scalar `GlobalAveragePool` (`ReduceWindow` = `100 µs/img`) and Go-bounds-checked `5×5` depthwise (`convNCHW16cDepthwiseGenericPlaneAVX512` = `0.85s` CPU / `~193 µs/img`)**: `execReduceWindowNCHWc` didn't reuse `ks.ReduceSumBlock` for full-spatial `outH=1, outW=1` sum pooling, and `5×5` depthwise reloaded all 25 weights per 4 pixels.
+
+#### Changes Made
+- **Vectorized `NCHWc` binary ops, `Div`, `Identity` pass-through & `GlobalAveragePool`** (`conv/nchwc_ops_simd.go`, `conv/nchwc_ops.go`, `conv/nchwc_pass.go`):
+  - Added portable Go 1.27 `simd.Float32s` kernels (`nchwcBinarySameShapeSIMD`, `nchwcBinaryChanBlockSIMD`) covering `Add`/`Sub`/`Mul`/`Div` across AVX-512, AVX2, and ARM64 NEON/SME (with stack-allocated `paddedC` and proper `1.0` tail-lane padding / tail-lane zeroing for unaligned-`C` `Div`), fixed the `*cBlk` parallelization threshold (`>= 32768` elements), propagated `NCHWc` through `OpTypeDiv` and `OpTypeIdentity`, and fast-pathed full-spatial `ReduceWindow(Sum)` directly into `ks.ReduceSumBlock`.
+- **Compile-time `Conv + Constant Channel-Affine / BatchNorm` folding** (`internal/gobackend/conv_affine_fold.go`, `executable.go`, `conv/nchwc_pass.go`):
+  - Added Stage 0 inside `fuseConvPostOps` to evaluate small pure-constant channel expressions in `float64` (`Constant`, `Reshape`, `Identity`, `BroadcastInDim`, `ConvertDType`, `Sqrt`, `Rsqrt`, `Neg`, `Abs`, `Add`, `Sub`, `Mul`, `Div`) and fold arbitrary constant per-channel affine chains directly into new constant kernel `W_eff` and bias `b_eff` nodes (for `Float32`, `Float16`, `BFloat16`, 1D/2D standard/pointwise/grouped/depthwise convs, static & dynamic batch), immediately unlocking Stage 2/3 residual and `FusedActivation`/`Clamp` fusion. Also unwrapped `Reshape`/`Identity` views when caching constant biases in `nchwc_pass.go`.
+- **Per-tile L1-hot generic activations & balanced `1×1` pixel tiling** (`conv/nchwc.go`):
+  - Passed resolved `activations.InPlaceFn[float32]` directly into `execPointwise1x1`, `execDepthwise`, `execStandard`, `execConcat1x1`, and `execStem` so `HardSwish`/`SiLU`/`GELU` run in-place on each worker's L1D-hot tile (eliminating 27 extra `ParallelizeChunks` barriers on `PP-LCNet`).
+  - Balanced `execPointwise1x1` pixel tiling (`(hw + numPixTiles - 1) / numPixTiles` rounded to 8 pixels) to target `2 × MaxParallelism` tasks when `hw >= 128`, and added a `100K` MAC / `16K` work single-thread floor to skip worker wake-ups on tiny `hw=1` SE layers.
+- **Single-pass `kW=5` depthwise kernels across AVX-512, AVX2, and ARM64 NEON/SME** (`conv/avx512/nchwc_dw5x5_amd64.{go,s}`, `conv/avx2/nchwc_dw5x5_amd64.{go,s}`, `conv/neon/nchwc_dw5x5_arm64.go`):
+  - Added single-pass row-looping `kW=5` (`s=1,2`, arbitrary `kyCount >= 1` so top/bottom border rows and `H=3`/`H=5` planes hit the fast path) assembly kernels for AVX-512 (`8/4/1`-pixel unrolled in 18 ZMMs, zero spills) and AVX2 (`4/1`-pixel unrolled in 14 YMMs, zero spills), plus `unsafe.Pointer` NEON `NCHW8c`/`NCHW16c` kernels.
+- **Discarded experiments**:
+  - *`ky`-outer multi-pass Go `archsimd` `kW=5` kernel*: looping `ky` outside `outX` stored and reloaded `outRow` `kH` times (`470ms` of `760ms` CPU spent in `storeOut`), replaced by the single-pass assembly kernel above (`1,225 GFlops/s` on `DW5x5_S1_4x`).
+  - *Aggressive `ParallelizeChunksUpTo` worker capping (`totalMACs / 400K`)*: regressed `PP-LCNet` `batch=1` by `+88 µs/img` (`699 → 787 µs`) because partial waves disable worker-affine scheduling and under-utilized `DW5x5` / `Conv.31`; replaced with a simple single-thread floor (`< 100K` MACs).
+
+#### Results
+- **`PaddlePaddle/PP-LCNet_x1_0_textline_ori_onnx` (Ryzen 9 9950X3D, AVX-512, `GOEXPERIMENT=simd`, `-preload`, exact ArgMax parity vs `onnx:cpu` with `max |logit diff| = 2.38e-7`)**:
+  - **`batch=1` (`-limit=2048`)**: `6.282s` (`326.0 img/s`, `3.068 ms/img`) → `3.115s` (`657.6 img/s`, NCHWc binary/Div/Identity/GlobalPool) → `1.996s` (`1,026 img/s`, Conv+BN folding) → **`1.404s` (`1,459.0 img/s`, `685 µs/img`)** — **`4.47×` faster than baseline**, **`4.02×` faster than `onnx:cpu`** (`5.649s`, `362.6 img/s`, `2.758 ms/img`). Executed ops dropped `360 → 82`, `Transpose`s dropped `63 → 1`/step, and activation traffic dropped `7×` (`15.3 → 2.2 GiB` / 200 steps). (Pinning to 1 CCD via `taskset -c 0-7` reaches `1.276s` / `1,605 img/s` / `623 µs/img`.)
+  - **`batch=16` (`-limit=256`)**: `198ms` (`1,295 img/s`) → **`79ms` (`3,242.7 img/s`, `4.93 ms/batch`)** — **`2.51×` faster than baseline**, **`7.41×` faster than `onnx:cpu`** (`585ms`, `437.7 img/s`).
+- **Bonus wins across other ONNX vision models (`Ryzen 9 9950X3D`, `Float32`, `-limit=512 -batch=16 -warmup=5 -preload`, 16/16 ArgMax parity)**:
+  - `MobileNetV3-Small`: `122ms` (`4,203 img/s`) → **`97ms` (`5,278 img/s`, `+25.6%`, `2.23×` faster than ORT `216ms`)**
+  - `MobileNetV2`: `338ms` (`1,514 img/s`) → **`326ms` (`1,569 img/s`, `+3.6%`, `1.25×` faster than ORT `408ms`)**
+  - `PP-OCRv6_small_det_onnx`: `682ms` (`751 img/s`) → **`660ms` (`775 img/s`, `+3.3%`, `1.72×` faster than ORT `1.137s`)**
+  - `MobileNetV4-Small`: `127ms` (`4,046 img/s`) → **`125ms` (`4,085 img/s`, `+1.0%`, `1.36×` faster than ORT `170ms`)**
+- **Cross-architecture `DW5x5_S1_4x:16x192x18x18` microbenchmark**:
+  - **Ryzen 9 9950X3D (AVX-512)**: `542 µs` → **`162.6 µs` (`1,225 GFlops/s`, `3.33×` faster)**
+  - **Intel Core i9-12900K (`wallabi`, native AVX2)**: `679 µs` → **`314.1 µs` (`633.8 GFlops/s`, `2.16×` faster)**
+  - **Apple M6 (`pea`, ARM64 NEON+SME)**: `1.72 ms` → **`1.36 ms` (`146.0 GFlops/s`, `+26%`)**
+
+
 
 
 

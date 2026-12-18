@@ -48,6 +48,14 @@ func convNCHW8cDepthwisePlaneAVX2(
 		)
 		return
 	}
+	if kW == 5 && (strideW == 1 || strideW == 2) {
+		convNCHW8cDepthwiseKW5PlaneAVX2(
+			inPlane, wBlock, outPlane,
+			inH, inW, outH, outW, yStart, yEnd, kH, strideH, strideW, padTop, padLeft,
+			biasBlock, resPlane, flags, clampMin, clampMax,
+		)
+		return
+	}
 	convNCHW8cDepthwiseGenericPlaneAVX2(
 		inPlane, wBlock, outPlane,
 		inH, inW, outH, outW, yStart, yEnd, kH, kW, strideH, strideW, padTop, padLeft,

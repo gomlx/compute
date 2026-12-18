@@ -172,14 +172,37 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		}
 	}
 
-	// Fuse single-consumer NCHW/NCW Float32 ConvGeneral -> [Add(bias)] -> [Add(residual)] ->
+	// Fuse single-consumer NCHW/NCW Float32/Float16/BFloat16 ConvGeneral ->
+	// [constant channel-affine / BatchNorm chain] -> [Add(bias)] -> [Add(residual)] ->
 	// [FusedActivation | Clamp(scalarMin, ·, scalarMax)] chains into the ConvGeneral node so
-	// bias, residual, and activation execute inline via the shared matmul.Epilogue while tiles
-	// are hot in L1/L2 cache.
+	// BatchNorm folds into constant weights/bias at compile time and bias, residual, and
+	// activation execute inline while tiles are hot in L1/L2 cache.
 	if fe.fuseConvPostOps() {
-		clear(fe.NumUses)
-		for i := range fe.Dependents {
-			fe.Dependents[i] = fe.Dependents[i][:0]
+		if len(f.Nodes) > fe.NumNodesToProcess {
+			if err := f.DAGSort(); err != nil {
+				return nil, errors.WithMessage(err, "DAG sorting after Conv post-op fusion failed")
+			}
+			numNodesToProcess = 0
+			for _, output := range f.Outputs {
+				numNodesToProcess = max(numNodesToProcess, output.Index+1)
+			}
+			fe.NumNodesToProcess = numNodesToProcess
+			fe.NumUses = make([]int, numNodesToProcess)
+			fe.Dependents = make([][]int, numNodesToProcess)
+			fe.MaxInputs = 0
+			for nodeIdx := range numNodesToProcess {
+				node := f.Nodes[nodeIdx]
+				totalCaptured := 0
+				for _, closureCaptures := range node.CapturedInputs {
+					totalCaptured += len(closureCaptures)
+				}
+				fe.MaxInputs = max(fe.MaxInputs, len(node.Inputs)+totalCaptured)
+			}
+		} else {
+			clear(fe.NumUses)
+			for i := range fe.Dependents {
+				fe.Dependents[i] = fe.Dependents[i][:0]
+			}
 		}
 		for _, output := range f.Outputs {
 			fe.countNodeUsesAndDependents(output)
@@ -1115,6 +1138,7 @@ func (fe *FunctionExecutable) fuseConvPostOps() bool {
 		}
 
 		cur := convNode
+		kernelNode := convNode.Inputs[1]
 		var (
 			biasNode     *Node
 			residualNode *Node
@@ -1122,20 +1146,126 @@ func (fe *FunctionExecutable) fuseConvPostOps() bool {
 			clampMinNode *Node
 			clampMaxNode *Node
 			absorbed     []*Node
+			foldedAffine bool
 		)
 
-		// Stage 1: optional channel/scalar bias Add.
-		if next := soleConsumer(cur); next != nil && next.OpType == compute.OpTypeAdd && len(next.Inputs) == 2 {
-			var other *Node
-			if next.Inputs[0] == cur {
-				other = next.Inputs[1]
-			} else if next.Inputs[1] == cur {
-				other = next.Inputs[0]
+		// Stage 0: optional constant channel-affine chain (e.g. decomposed BatchNormalization:
+		// Sub(mean) -> Div(std) -> Mul(scale) -> Add(bias), or Add(bias) -> Mul(scale) -> Add(offset))
+		// folded directly into the constant convolution kernel W and bias b at compile time.
+		if kernelNode.OpType == compute.OpTypeConstant && convNode.Shape.Dimensions[1] > 0 {
+			outC := convNode.Shape.Dimensions[1]
+			var (
+				affA, affB         []float64
+				affCur             = cur
+				affAbsorbed        []*Node
+				hasNonTrivialScale bool
+			)
+			for {
+				next := soleConsumer(affCur)
+				if next == nil || len(next.Inputs) != 2 || !next.Shape.Equal(convNode.Shape) {
+					break
+				}
+				var other *Node
+				lhsIsCur := false
+				if next.Inputs[0] == affCur {
+					other = next.Inputs[1]
+					lhsIsCur = true
+				} else if next.Inputs[1] == affCur {
+					other = next.Inputs[0]
+				} else {
+					break
+				}
+				if other == affCur || !isNCHWChannelBiasShape(other.Shape, convNode.Shape) || !other.IsConstant() {
+					break
+				}
+				if next.OpType == compute.OpTypeDiv && !lhsIsCur {
+					break
+				}
+				if next.OpType != compute.OpTypeAdd && next.OpType != compute.OpTypeSub &&
+					next.OpType != compute.OpTypeMul && next.OpType != compute.OpTypeDiv {
+					break
+				}
+				cVals, ok := evalConstantChannelFloat64(other, outC)
+				if !ok {
+					break
+				}
+				if next.OpType == compute.OpTypeDiv {
+					hasZero := false
+					for _, cv := range cVals {
+						if cv == 0 {
+							hasZero = true
+							break
+						}
+					}
+					if hasZero {
+						break
+					}
+				}
+				if affA == nil {
+					affA = make([]float64, outC)
+					affB = make([]float64, outC)
+					for ch := range outC {
+						affA[ch] = 1
+					}
+				}
+				for ch := range outC {
+					cv := cVals[0]
+					if len(cVals) > 1 {
+						cv = cVals[ch]
+					}
+					switch next.OpType {
+					case compute.OpTypeAdd:
+						affB[ch] += cv
+					case compute.OpTypeSub:
+						if lhsIsCur {
+							affB[ch] -= cv
+						} else {
+							affA[ch] = -affA[ch]
+							affB[ch] = cv - affB[ch]
+						}
+					case compute.OpTypeMul:
+						affA[ch] *= cv
+						affB[ch] *= cv
+					case compute.OpTypeDiv:
+						affA[ch] /= cv
+						affB[ch] /= cv
+					}
+				}
+				if next.OpType == compute.OpTypeMul || next.OpType == compute.OpTypeDiv ||
+					(next.OpType == compute.OpTypeSub && !lhsIsCur) {
+					hasNonTrivialScale = true
+				}
+				affCur = next
+				affAbsorbed = append(affAbsorbed, next)
 			}
-			if other != nil && other != cur && next.Shape.Equal(convNode.Shape) && isNCHWChannelBiasShape(other.Shape, convNode.Shape) {
-				biasNode = other
-				cur = next
-				absorbed = append(absorbed, next)
+			// Only fold into new constant kernel/bias if we actually absorbed scaling,
+			// subtraction, or multiple affine ops; a single Add(bias) is handled by Stage 1
+			// without allocating a copy of W.
+			if len(affAbsorbed) > 0 && (hasNonTrivialScale || len(affAbsorbed) > 1 || affAbsorbed[0].OpType == compute.OpTypeSub) {
+				if fw, fb, ok := foldConstantConvAffine(f, kernelNode, convNode.Shape, affA, affB); ok {
+					kernelNode = fw
+					biasNode = fb
+					cur = affCur
+					absorbed = append(absorbed, affAbsorbed...)
+					foldedAffine = true
+				}
+			}
+		}
+
+		// Stage 1: optional channel/scalar bias Add (when not already folded by Stage 0).
+		if !foldedAffine {
+			if next := soleConsumer(cur); next != nil && next.OpType == compute.OpTypeAdd && len(next.Inputs) == 2 {
+				var other *Node
+				if next.Inputs[0] == cur {
+					other = next.Inputs[1]
+				} else if next.Inputs[1] == cur {
+					other = next.Inputs[0]
+				}
+				if other != nil && other != cur && next.Shape.Equal(convNode.Shape) && isNCHWChannelBiasShape(other.Shape, convNode.Shape) {
+					biasNode = other
+					cur = next
+					absorbed = append(absorbed, next)
+				}
 			}
 		}
 
@@ -1187,7 +1317,7 @@ func (fe *FunctionExecutable) fuseConvPostOps() bool {
 		// Forward-fold the entire chain into cur (preserving topological DAG order).
 		newInputs := make([]*Node, 2, 6)
 		newInputs[0] = convNode.Inputs[0]
-		newInputs[1] = convNode.Inputs[1]
+		newInputs[1] = kernelNode
 		biasIdx, residualIdx, clampMinIdx, clampMaxIdx := -1, -1, -1, -1
 		if biasNode != nil {
 			biasIdx = len(newInputs)

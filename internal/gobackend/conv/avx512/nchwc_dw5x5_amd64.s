@@ -1,0 +1,503 @@
+// Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+//go:build amd64 && goexperiment.simd && go1.27
+
+#include "textflag.h"
+
+// nchwcDWKW5RowArgs layout (80 bytes):
+//    0(DI): InPtr      (*float32) - input at (inY0+kyStart, xIntStart*strideW-padLeft)
+//    8(DI): WPtr       (*float32) - packed weights at kyStart*5*16
+//   16(DI): OutPtr     (*float32) - output at (outY, xIntStart)
+//   24(DI): BiasPtr    (*float32) - [16]float32 bias or nil
+//   32(DI): ResPtr     (*float32) - residual at (outY, xIntStart) or nil
+//   40(DI): Count      (int64)    - interior pixels (xIntEnd - xIntStart)
+//   48(DI): KyCount    (int64)    - active kernel rows (kyEnd - kyStart, >= 1)
+//   56(DI): InRowBytes (int64)    - inW * 64
+//   64(DI): Flags      (int64)    - bit1=Relu, bit2=Clamp
+//   72(DI): ClampMin   (float32)
+//   76(DI): ClampMax   (float32)
+//
+// Register budget (18 of 32 ZMMs, zero stack spills, single-pass output store):
+//   Z0..Z7:   8 output pixel accumulators (a0..a7)
+//   Z8:       vInit (bias or 0)
+//   Z9:       vLo (0 for ReLU, clampMin for Clamp)
+//   Z10:      vHi (clampMax for Clamp)
+//   Z11..Z15: 5 weights for current ky row (w0..w4)
+//   Z16..Z17: ping-pong input vector loads
+
+#define DW16_KW5_S1_ROW8(PTR) \
+	VMOVUPS 0(PTR), Z16; \
+	VMOVUPS 64(PTR), Z17; \
+	VFMADD231PS Z11, Z16, Z0; \
+	VMOVUPS 128(PTR), Z16; \
+	VFMADD231PS Z12, Z17, Z0; \
+	VFMADD231PS Z11, Z17, Z1; \
+	VMOVUPS 192(PTR), Z17; \
+	VFMADD231PS Z13, Z16, Z0; \
+	VFMADD231PS Z12, Z16, Z1; \
+	VFMADD231PS Z11, Z16, Z2; \
+	VMOVUPS 256(PTR), Z16; \
+	VFMADD231PS Z14, Z17, Z0; \
+	VFMADD231PS Z13, Z17, Z1; \
+	VFMADD231PS Z12, Z17, Z2; \
+	VFMADD231PS Z11, Z17, Z3; \
+	VMOVUPS 320(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z0; \
+	VFMADD231PS Z14, Z16, Z1; \
+	VFMADD231PS Z13, Z16, Z2; \
+	VFMADD231PS Z12, Z16, Z3; \
+	VFMADD231PS Z11, Z16, Z4; \
+	VMOVUPS 384(PTR), Z16; \
+	VFMADD231PS Z15, Z17, Z1; \
+	VFMADD231PS Z14, Z17, Z2; \
+	VFMADD231PS Z13, Z17, Z3; \
+	VFMADD231PS Z12, Z17, Z4; \
+	VFMADD231PS Z11, Z17, Z5; \
+	VMOVUPS 448(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z2; \
+	VFMADD231PS Z14, Z16, Z3; \
+	VFMADD231PS Z13, Z16, Z4; \
+	VFMADD231PS Z12, Z16, Z5; \
+	VFMADD231PS Z11, Z16, Z6; \
+	VMOVUPS 512(PTR), Z16; \
+	VFMADD231PS Z15, Z17, Z3; \
+	VFMADD231PS Z14, Z17, Z4; \
+	VFMADD231PS Z13, Z17, Z5; \
+	VFMADD231PS Z12, Z17, Z6; \
+	VFMADD231PS Z11, Z17, Z7; \
+	VMOVUPS 576(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z4; \
+	VFMADD231PS Z14, Z16, Z5; \
+	VFMADD231PS Z13, Z16, Z6; \
+	VFMADD231PS Z12, Z16, Z7; \
+	VMOVUPS 640(PTR), Z16; \
+	VFMADD231PS Z15, Z17, Z5; \
+	VFMADD231PS Z14, Z17, Z6; \
+	VFMADD231PS Z13, Z17, Z7; \
+	VMOVUPS 704(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z6; \
+	VFMADD231PS Z14, Z16, Z7; \
+	VFMADD231PS Z15, Z17, Z7
+
+#define DW16_KW5_S1_ROW4(PTR) \
+	VMOVUPS 0(PTR), Z16; \
+	VMOVUPS 64(PTR), Z17; \
+	VFMADD231PS Z11, Z16, Z0; \
+	VMOVUPS 128(PTR), Z16; \
+	VFMADD231PS Z12, Z17, Z0; \
+	VFMADD231PS Z11, Z17, Z1; \
+	VMOVUPS 192(PTR), Z17; \
+	VFMADD231PS Z13, Z16, Z0; \
+	VFMADD231PS Z12, Z16, Z1; \
+	VFMADD231PS Z11, Z16, Z2; \
+	VMOVUPS 256(PTR), Z16; \
+	VFMADD231PS Z14, Z17, Z0; \
+	VFMADD231PS Z13, Z17, Z1; \
+	VFMADD231PS Z12, Z17, Z2; \
+	VFMADD231PS Z11, Z17, Z3; \
+	VMOVUPS 320(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z0; \
+	VFMADD231PS Z14, Z16, Z1; \
+	VFMADD231PS Z13, Z16, Z2; \
+	VFMADD231PS Z12, Z16, Z3; \
+	VMOVUPS 384(PTR), Z16; \
+	VFMADD231PS Z15, Z17, Z1; \
+	VFMADD231PS Z14, Z17, Z2; \
+	VFMADD231PS Z13, Z17, Z3; \
+	VMOVUPS 448(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z2; \
+	VFMADD231PS Z14, Z16, Z3; \
+	VFMADD231PS Z15, Z17, Z3
+
+#define DW16_KW5_S2_ROW4(PTR) \
+	VMOVUPS 0(PTR), Z16; \
+	VMOVUPS 64(PTR), Z17; \
+	VFMADD231PS Z11, Z16, Z0; \
+	VMOVUPS 128(PTR), Z16; \
+	VFMADD231PS Z12, Z17, Z0; \
+	VMOVUPS 192(PTR), Z17; \
+	VFMADD231PS Z13, Z16, Z0; \
+	VFMADD231PS Z11, Z16, Z1; \
+	VMOVUPS 256(PTR), Z16; \
+	VFMADD231PS Z14, Z17, Z0; \
+	VFMADD231PS Z12, Z17, Z1; \
+	VMOVUPS 320(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z0; \
+	VFMADD231PS Z13, Z16, Z1; \
+	VFMADD231PS Z11, Z16, Z2; \
+	VMOVUPS 384(PTR), Z16; \
+	VFMADD231PS Z14, Z17, Z1; \
+	VFMADD231PS Z12, Z17, Z2; \
+	VMOVUPS 448(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z1; \
+	VFMADD231PS Z13, Z16, Z2; \
+	VFMADD231PS Z11, Z16, Z3; \
+	VMOVUPS 512(PTR), Z16; \
+	VFMADD231PS Z14, Z17, Z2; \
+	VFMADD231PS Z12, Z17, Z3; \
+	VMOVUPS 576(PTR), Z17; \
+	VFMADD231PS Z15, Z16, Z2; \
+	VFMADD231PS Z13, Z16, Z3; \
+	VMOVUPS 640(PTR), Z16; \
+	VFMADD231PS Z14, Z17, Z3; \
+	VFMADD231PS Z15, Z16, Z3
+
+// func convNCHW16cDWKW5RowS1AVX512Asm(args *nchwcDWKW5RowArgs)
+TEXT ·convNCHW16cDWKW5RowS1AVX512Asm(SB), NOSPLIT|NOFRAME, $0-8
+	MOVQ args+0(FP), DI
+
+	MOVQ 40(DI), CX        // Count
+	TESTQ CX, CX
+	JLE  dw5_s1_ret
+
+	MOVQ 48(DI), R12       // KyCount
+	TESTQ R12, R12
+	JLE  dw5_s1_ret
+
+	// Load bias (or 0) into Z8.
+	MOVQ 24(DI), AX
+	TESTQ AX, AX
+	JZ   dw5_s1_zero_bias
+	VMOVUPS 0(AX), Z8
+	JMP  dw5_s1_bias_done
+dw5_s1_zero_bias:
+	VXORPS Z8, Z8, Z8
+dw5_s1_bias_done:
+
+	// Prepare epilogue constants (Z9 = vLo, Z10 = vHi).
+	MOVQ 64(DI), R11       // Flags
+	VXORPS Z9, Z9, Z9
+	TESTQ $4, R11          // Clamp?
+	JZ   dw5_s1_ep_done
+	VBROADCASTSS 72(DI), Z9
+	VBROADCASTSS 76(DI), Z10
+dw5_s1_ep_done:
+
+	MOVQ 0(DI), R8         // InPtr
+	MOVQ 8(DI), R9         // WPtr
+	MOVQ 16(DI), R10       // OutPtr
+	MOVQ 32(DI), R13       // ResPtr
+	MOVQ 56(DI), R14       // InRowBytes
+
+dw5_s1_loop8:
+	CMPQ CX, $8
+	JL   dw5_s1_try4
+
+	VMOVAPS Z8, Z0
+	VMOVAPS Z8, Z1
+	VMOVAPS Z8, Z2
+	VMOVAPS Z8, Z3
+	VMOVAPS Z8, Z4
+	VMOVAPS Z8, Z5
+	VMOVAPS Z8, Z6
+	VMOVAPS Z8, Z7
+
+	MOVQ R8, SI            // curIn
+	MOVQ R9, DX            // curW
+	MOVQ R12, AX           // ky remaining
+dw5_s1_loop8_ky:
+	VMOVUPS 0(DX), Z11
+	VMOVUPS 64(DX), Z12
+	VMOVUPS 128(DX), Z13
+	VMOVUPS 192(DX), Z14
+	VMOVUPS 256(DX), Z15
+	DW16_KW5_S1_ROW8(SI)
+	ADDQ R14, SI
+	ADDQ $320, DX
+	DECQ AX
+	JNZ  dw5_s1_loop8_ky
+
+	TESTQ R13, R13
+	JZ   dw5_s1_loop8_no_res
+	VADDPS 0(R13), Z0, Z0
+	VADDPS 64(R13), Z1, Z1
+	VADDPS 128(R13), Z2, Z2
+	VADDPS 192(R13), Z3, Z3
+	VADDPS 256(R13), Z4, Z4
+	VADDPS 320(R13), Z5, Z5
+	VADDPS 384(R13), Z6, Z6
+	VADDPS 448(R13), Z7, Z7
+	ADDQ $512, R13
+dw5_s1_loop8_no_res:
+	TESTQ $6, R11
+	JZ   dw5_s1_loop8_store
+	VMAXPS Z9, Z0, Z0
+	VMAXPS Z9, Z1, Z1
+	VMAXPS Z9, Z2, Z2
+	VMAXPS Z9, Z3, Z3
+	VMAXPS Z9, Z4, Z4
+	VMAXPS Z9, Z5, Z5
+	VMAXPS Z9, Z6, Z6
+	VMAXPS Z9, Z7, Z7
+	TESTQ $4, R11
+	JZ   dw5_s1_loop8_store
+	VMINPS Z10, Z0, Z0
+	VMINPS Z10, Z1, Z1
+	VMINPS Z10, Z2, Z2
+	VMINPS Z10, Z3, Z3
+	VMINPS Z10, Z4, Z4
+	VMINPS Z10, Z5, Z5
+	VMINPS Z10, Z6, Z6
+	VMINPS Z10, Z7, Z7
+dw5_s1_loop8_store:
+	VMOVUPS Z0, 0(R10)
+	VMOVUPS Z1, 64(R10)
+	VMOVUPS Z2, 128(R10)
+	VMOVUPS Z3, 192(R10)
+	VMOVUPS Z4, 256(R10)
+	VMOVUPS Z5, 320(R10)
+	VMOVUPS Z6, 384(R10)
+	VMOVUPS Z7, 448(R10)
+
+	ADDQ $512, R8
+	ADDQ $512, R10
+	SUBQ $8, CX
+	JMP  dw5_s1_loop8
+
+dw5_s1_try4:
+	CMPQ CX, $4
+	JL   dw5_s1_loop1
+
+	VMOVAPS Z8, Z0
+	VMOVAPS Z8, Z1
+	VMOVAPS Z8, Z2
+	VMOVAPS Z8, Z3
+
+	MOVQ R8, SI
+	MOVQ R9, DX
+	MOVQ R12, AX
+dw5_s1_loop4_ky:
+	VMOVUPS 0(DX), Z11
+	VMOVUPS 64(DX), Z12
+	VMOVUPS 128(DX), Z13
+	VMOVUPS 192(DX), Z14
+	VMOVUPS 256(DX), Z15
+	DW16_KW5_S1_ROW4(SI)
+	ADDQ R14, SI
+	ADDQ $320, DX
+	DECQ AX
+	JNZ  dw5_s1_loop4_ky
+
+	TESTQ R13, R13
+	JZ   dw5_s1_loop4_no_res
+	VADDPS 0(R13), Z0, Z0
+	VADDPS 64(R13), Z1, Z1
+	VADDPS 128(R13), Z2, Z2
+	VADDPS 192(R13), Z3, Z3
+	ADDQ $256, R13
+dw5_s1_loop4_no_res:
+	TESTQ $6, R11
+	JZ   dw5_s1_loop4_store
+	VMAXPS Z9, Z0, Z0
+	VMAXPS Z9, Z1, Z1
+	VMAXPS Z9, Z2, Z2
+	VMAXPS Z9, Z3, Z3
+	TESTQ $4, R11
+	JZ   dw5_s1_loop4_store
+	VMINPS Z10, Z0, Z0
+	VMINPS Z10, Z1, Z1
+	VMINPS Z10, Z2, Z2
+	VMINPS Z10, Z3, Z3
+dw5_s1_loop4_store:
+	VMOVUPS Z0, 0(R10)
+	VMOVUPS Z1, 64(R10)
+	VMOVUPS Z2, 128(R10)
+	VMOVUPS Z3, 192(R10)
+
+	ADDQ $256, R8
+	ADDQ $256, R10
+	SUBQ $4, CX
+
+dw5_s1_loop1:
+	TESTQ CX, CX
+	JLE  dw5_s1_done
+
+	VMOVAPS Z8, Z0
+	MOVQ R8, SI
+	MOVQ R9, DX
+	MOVQ R12, AX
+dw5_s1_loop1_ky:
+	VMOVUPS 0(DX), Z11
+	VMOVUPS 64(DX), Z12
+	VMOVUPS 128(DX), Z13
+	VMOVUPS 192(DX), Z14
+	VMOVUPS 256(DX), Z15
+	VMOVUPS 0(SI), Z16
+	VMOVUPS 64(SI), Z17
+	VFMADD231PS Z11, Z16, Z0
+	VMOVUPS 128(SI), Z16
+	VFMADD231PS Z12, Z17, Z0
+	VMOVUPS 192(SI), Z17
+	VFMADD231PS Z13, Z16, Z0
+	VMOVUPS 256(SI), Z16
+	VFMADD231PS Z14, Z17, Z0
+	VFMADD231PS Z15, Z16, Z0
+	ADDQ R14, SI
+	ADDQ $320, DX
+	DECQ AX
+	JNZ  dw5_s1_loop1_ky
+
+	TESTQ R13, R13
+	JZ   dw5_s1_loop1_no_res
+	VADDPS 0(R13), Z0, Z0
+	ADDQ $64, R13
+dw5_s1_loop1_no_res:
+	TESTQ $6, R11
+	JZ   dw5_s1_loop1_store
+	VMAXPS Z9, Z0, Z0
+	TESTQ $4, R11
+	JZ   dw5_s1_loop1_store
+	VMINPS Z10, Z0, Z0
+dw5_s1_loop1_store:
+	VMOVUPS Z0, 0(R10)
+	ADDQ $64, R8
+	ADDQ $64, R10
+	DECQ CX
+	JMP  dw5_s1_loop1
+
+dw5_s1_done:
+	VZEROUPPER
+dw5_s1_ret:
+	RET
+
+// func convNCHW16cDWKW5RowS2AVX512Asm(args *nchwcDWKW5RowArgs)
+TEXT ·convNCHW16cDWKW5RowS2AVX512Asm(SB), NOSPLIT|NOFRAME, $0-8
+	MOVQ args+0(FP), DI
+
+	MOVQ 40(DI), CX        // Count
+	TESTQ CX, CX
+	JLE  dw5_s2_ret
+
+	MOVQ 48(DI), R12       // KyCount
+	TESTQ R12, R12
+	JLE  dw5_s2_ret
+
+	MOVQ 24(DI), AX
+	TESTQ AX, AX
+	JZ   dw5_s2_zero_bias
+	VMOVUPS 0(AX), Z8
+	JMP  dw5_s2_bias_done
+dw5_s2_zero_bias:
+	VXORPS Z8, Z8, Z8
+dw5_s2_bias_done:
+
+	MOVQ 64(DI), R11
+	VXORPS Z9, Z9, Z9
+	TESTQ $4, R11
+	JZ   dw5_s2_ep_done
+	VBROADCASTSS 72(DI), Z9
+	VBROADCASTSS 76(DI), Z10
+dw5_s2_ep_done:
+
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 32(DI), R13
+	MOVQ 56(DI), R14
+
+dw5_s2_loop4:
+	CMPQ CX, $4
+	JL   dw5_s2_loop1
+
+	VMOVAPS Z8, Z0
+	VMOVAPS Z8, Z1
+	VMOVAPS Z8, Z2
+	VMOVAPS Z8, Z3
+
+	MOVQ R8, SI
+	MOVQ R9, DX
+	MOVQ R12, AX
+dw5_s2_loop4_ky:
+	VMOVUPS 0(DX), Z11
+	VMOVUPS 64(DX), Z12
+	VMOVUPS 128(DX), Z13
+	VMOVUPS 192(DX), Z14
+	VMOVUPS 256(DX), Z15
+	DW16_KW5_S2_ROW4(SI)
+	ADDQ R14, SI
+	ADDQ $320, DX
+	DECQ AX
+	JNZ  dw5_s2_loop4_ky
+
+	TESTQ R13, R13
+	JZ   dw5_s2_loop4_no_res
+	VADDPS 0(R13), Z0, Z0
+	VADDPS 64(R13), Z1, Z1
+	VADDPS 128(R13), Z2, Z2
+	VADDPS 192(R13), Z3, Z3
+	ADDQ $256, R13
+dw5_s2_loop4_no_res:
+	TESTQ $6, R11
+	JZ   dw5_s2_loop4_store
+	VMAXPS Z9, Z0, Z0
+	VMAXPS Z9, Z1, Z1
+	VMAXPS Z9, Z2, Z2
+	VMAXPS Z9, Z3, Z3
+	TESTQ $4, R11
+	JZ   dw5_s2_loop4_store
+	VMINPS Z10, Z0, Z0
+	VMINPS Z10, Z1, Z1
+	VMINPS Z10, Z2, Z2
+	VMINPS Z10, Z3, Z3
+dw5_s2_loop4_store:
+	VMOVUPS Z0, 0(R10)
+	VMOVUPS Z1, 64(R10)
+	VMOVUPS Z2, 128(R10)
+	VMOVUPS Z3, 192(R10)
+
+	ADDQ $512, R8          // 4 pixels * strideW=2 * 64B = 512B
+	ADDQ $256, R10
+	SUBQ $4, CX
+	JMP  dw5_s2_loop4
+
+dw5_s2_loop1:
+	TESTQ CX, CX
+	JLE  dw5_s2_done
+
+	VMOVAPS Z8, Z0
+	MOVQ R8, SI
+	MOVQ R9, DX
+	MOVQ R12, AX
+dw5_s2_loop1_ky:
+	VMOVUPS 0(DX), Z11
+	VMOVUPS 64(DX), Z12
+	VMOVUPS 128(DX), Z13
+	VMOVUPS 192(DX), Z14
+	VMOVUPS 256(DX), Z15
+	VMOVUPS 0(SI), Z16
+	VMOVUPS 64(SI), Z17
+	VFMADD231PS Z11, Z16, Z0
+	VMOVUPS 128(SI), Z16
+	VFMADD231PS Z12, Z17, Z0
+	VMOVUPS 192(SI), Z17
+	VFMADD231PS Z13, Z16, Z0
+	VMOVUPS 256(SI), Z16
+	VFMADD231PS Z14, Z17, Z0
+	VFMADD231PS Z15, Z16, Z0
+	ADDQ R14, SI
+	ADDQ $320, DX
+	DECQ AX
+	JNZ  dw5_s2_loop1_ky
+
+	TESTQ R13, R13
+	JZ   dw5_s2_loop1_no_res
+	VADDPS 0(R13), Z0, Z0
+	ADDQ $64, R13
+dw5_s2_loop1_no_res:
+	TESTQ $6, R11
+	JZ   dw5_s2_loop1_store
+	VMAXPS Z9, Z0, Z0
+	TESTQ $4, R11
+	JZ   dw5_s2_loop1_store
+	VMINPS Z10, Z0, Z0
+dw5_s2_loop1_store:
+	VMOVUPS Z0, 0(R10)
+	ADDQ $128, R8          // strideW=2 * 64B
+	ADDQ $64, R10
+	DECQ CX
+	JMP  dw5_s2_loop1
+
+dw5_s2_done:
+	VZEROUPPER
+dw5_s2_ret:
+	RET
