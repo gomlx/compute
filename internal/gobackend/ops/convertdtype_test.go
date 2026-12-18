@@ -3,9 +3,13 @@
 package ops_test
 
 import (
+	"fmt"
+	"math"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/ops"
 	"github.com/gomlx/compute/shapes"
 )
@@ -171,5 +175,157 @@ func TestConvertPackedUint2ToUint8(t *testing.T) {
 	}
 	if result[3] != uint8(3) {
 		t.Errorf("Expected result[3] to be 3, got %d", result[3])
+	}
+}
+
+func runConvertDTypeExec(t *testing.T, name string, srcShape shapes.Shape, srcData any, dstDType dtypes.DType) any {
+	t.Helper()
+	builder := backend.Builder(name).(*gobackend.Builder)
+	main := builder.Main().(*gobackend.Function)
+	inNode, err := main.Parameter("x", srcShape, nil)
+	if err != nil {
+		t.Fatalf("Parameter failed: %+v", err)
+	}
+	outNode, err := ops.ConvertDType(main, inNode, dstDType)
+	if err != nil {
+		t.Fatalf("ConvertDType failed: %+v", err)
+	}
+	if err := main.Return([]compute.Value{outNode}, nil); err != nil {
+		t.Fatalf("Return failed: %+v", err)
+	}
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile failed: %+v", err)
+	}
+	defer exec.Finalize()
+
+	inBuf, err := backend.BufferFromFlatData(0, srcData, srcShape)
+	if err != nil {
+		t.Fatalf("BufferFromFlatData failed: %+v", err)
+	}
+	defer inBuf.Finalize()
+
+	outputs, err := exec.Execute([]compute.Buffer{inBuf}, nil, 0)
+	if err != nil {
+		t.Fatalf("Execute failed: %+v", err)
+	}
+	defer outputs[0].Finalize()
+
+	switch s := outputs[0].(*gobackend.Buffer).Flat.(type) {
+	case []float32:
+		return append([]float32(nil), s...)
+	case []int32:
+		return append([]int32(nil), s...)
+	case []uint8:
+		return append([]uint8(nil), s...)
+	case []int8:
+		return append([]int8(nil), s...)
+	default:
+		t.Fatalf("unexpected output slice type %T", outputs[0].(*gobackend.Buffer).Flat)
+		return nil
+	}
+}
+
+func TestConvertDTypeQuantizedPairs(t *testing.T) {
+	lengths := []int{0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130, 100000}
+
+	for _, n := range lengths {
+		t.Run(fmt.Sprintf("N%d", n), func(t *testing.T) {
+			u8 := make([]uint8, n)
+			i8 := make([]int8, n)
+			i32 := make([]int32, n)
+			f32ForInt32 := make([]float32, n)
+			f32ForUint8 := make([]float32, n)
+			f32ForInt8 := make([]float32, n)
+			for i := range n {
+				u8[i] = uint8((i*37 + 13) & 0xFF)
+				i8[i] = int8(int((i*41+7)&0xFF) - 128)
+				i32[i] = int32((i%1023)-511) * 17
+				f32ForInt32[i] = float32((i%1023)-511)*1.25 - 0.1
+				f32ForUint8[i] = float32(i%256) + 0.4
+				f32ForInt8[i] = float32((i%256)-128) + 0.3
+			}
+
+			// Uint8 -> Int32
+			gotI32 := runConvertDTypeExec(t, "u8_i32", shapes.Make(dtypes.Uint8, n), u8, dtypes.Int32).([]int32)
+			for i := range n {
+				if gotI32[i] != int32(u8[i]) {
+					t.Fatalf("Uint8->Int32 idx %d: got %d, want %d", i, gotI32[i], int32(u8[i]))
+				}
+			}
+
+			// Int8 -> Int32
+			gotI32 = runConvertDTypeExec(t, "i8_i32", shapes.Make(dtypes.Int8, n), i8, dtypes.Int32).([]int32)
+			for i := range n {
+				if gotI32[i] != int32(i8[i]) {
+					t.Fatalf("Int8->Int32 idx %d: got %d, want %d", i, gotI32[i], int32(i8[i]))
+				}
+			}
+
+			// Uint8 -> Float32
+			gotF32 := runConvertDTypeExec(t, "u8_f32", shapes.Make(dtypes.Uint8, n), u8, dtypes.Float32).([]float32)
+			for i := range n {
+				if gotF32[i] != float32(u8[i]) {
+					t.Fatalf("Uint8->Float32 idx %d: got %v, want %v", i, gotF32[i], float32(u8[i]))
+				}
+			}
+
+			// Int8 -> Float32
+			gotF32 = runConvertDTypeExec(t, "i8_f32", shapes.Make(dtypes.Int8, n), i8, dtypes.Float32).([]float32)
+			for i := range n {
+				if gotF32[i] != float32(i8[i]) {
+					t.Fatalf("Int8->Float32 idx %d: got %v, want %v", i, gotF32[i], float32(i8[i]))
+				}
+			}
+
+			// Int32 -> Float32
+			gotF32 = runConvertDTypeExec(t, "i32_f32", shapes.Make(dtypes.Int32, n), i32, dtypes.Float32).([]float32)
+			for i := range n {
+				if gotF32[i] != float32(i32[i]) {
+					t.Fatalf("Int32->Float32 idx %d: got %v, want %v", i, gotF32[i], float32(i32[i]))
+				}
+			}
+
+			// Float32 -> Int32
+			gotI32 = runConvertDTypeExec(t, "f32_i32", shapes.Make(dtypes.Float32, n), f32ForInt32, dtypes.Int32).([]int32)
+			for i := range n {
+				if gotI32[i] != int32(f32ForInt32[i]) {
+					t.Fatalf("Float32->Int32 idx %d: got %d, want %d", i, gotI32[i], int32(f32ForInt32[i]))
+				}
+			}
+
+			// Int32 -> Uint8 (including out-of-range modular truncation)
+			gotU8 := runConvertDTypeExec(t, "i32_u8", shapes.Make(dtypes.Int32, n), i32, dtypes.Uint8).([]uint8)
+			for i := range n {
+				if gotU8[i] != uint8(i32[i]) {
+					t.Fatalf("Int32->Uint8 idx %d (in=%d): got %d, want %d", i, i32[i], gotU8[i], uint8(i32[i]))
+				}
+			}
+
+			// Int32 -> Int8 (including out-of-range modular truncation)
+			gotI8 := runConvertDTypeExec(t, "i32_i8", shapes.Make(dtypes.Int32, n), i32, dtypes.Int8).([]int8)
+			for i := range n {
+				if gotI8[i] != int8(i32[i]) {
+					t.Fatalf("Int32->Int8 idx %d (in=%d): got %d, want %d", i, i32[i], gotI8[i], int8(i32[i]))
+				}
+			}
+
+			// Float32 -> Uint8
+			gotU8 = runConvertDTypeExec(t, "f32_u8", shapes.Make(dtypes.Float32, n), f32ForUint8, dtypes.Uint8).([]uint8)
+			for i := range n {
+				if gotU8[i] != uint8(f32ForUint8[i]) {
+					t.Fatalf("Float32->Uint8 idx %d (in=%v): got %d, want %d", i, f32ForUint8[i], gotU8[i], uint8(f32ForUint8[i]))
+				}
+			}
+
+			// Float32 -> Int8
+			gotI8 = runConvertDTypeExec(t, "f32_i8", shapes.Make(dtypes.Float32, n), f32ForInt8, dtypes.Int8).([]int8)
+			for i := range n {
+				want := int8(math.Trunc(float64(f32ForInt8[i])))
+				if gotI8[i] != want {
+					t.Fatalf("Float32->Int8 idx %d (in=%v): got %d, want %d", i, f32ForInt8[i], gotI8[i], want)
+				}
+			}
+		})
 	}
 }

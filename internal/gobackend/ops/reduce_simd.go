@@ -4073,6 +4073,59 @@ func simdReduceAllProductUint16(in []uint16, out []uint16, dtype dtypes.DType) {
 	}
 	out[0] = uint16(res)
 }
+func runReduceAllSIMD[T any](backend *gobackend.Backend, in, out []T, dtype dtypes.DType, reduceFn func(in, out []T, dtype dtypes.DType)) {
+	n := len(in)
+	const (
+		minParallelElems = 65536
+		chunkElems       = 32768
+	)
+	if backend == nil || backend.Scheduler == nil || !backend.Scheduler.IsEnabled() ||
+		n < minParallelElems || backend.Scheduler.IsBusy() || backend.Scheduler.EffectiveParallelism() <= 1 {
+		reduceFn(in, out, dtype)
+		return
+	}
+	numWorkers := backend.Scheduler.EffectiveParallelism()
+	numChunks := min(max(numWorkers*2, (n+chunkElems-1)/chunkElems), 256)
+	stride := (n + numChunks - 1) / numChunks
+	numChunks = (n + stride - 1) / stride
+	if numChunks <= 1 {
+		reduceFn(in, out, dtype)
+		return
+	}
+	var partialsStack [256]T
+	partials := partialsStack[:numChunks]
+	backend.Scheduler.ParallelizeChunks(numChunks, 1, func(cStart, cEnd int) {
+		for c := cStart; c < cEnd; c++ {
+			lo := c * stride
+			hi := min(lo+stride, n)
+			reduceFn(in[lo:hi], partials[c:c+1], dtype)
+		}
+	})
+	reduceFn(partials, out, dtype)
+}
+
+func resolveReduceSIMDConfig(node *gobackend.Node, operand *gobackend.Buffer) ReduceConfig {
+	var cfg ReduceConfig
+	if node != nil && node.Data != nil {
+		if c, ok := node.Data.(*ReduceConfig); ok {
+			cfg = *c
+		} else if c, ok := node.Data.(ReduceConfig); ok {
+			cfg = c
+		}
+	}
+	if (cfg.Pattern == 0 && cfg.A == 0 && cfg.B == 0 && len(cfg.Axes) == 0) ||
+		(node != nil && len(node.Inputs) > 0 && node.Inputs[0].Shape.IsDynamic()) {
+		reduceAxes := cfg.Axes
+		if len(reduceAxes) == 0 && node != nil && node.Data != nil {
+			if a, ok := node.Data.([]int); ok {
+				reduceAxes = a
+			}
+		}
+		cfg = DetermineReduceConfig(operand.RawShape, reduceAxes)
+	}
+	return cfg
+}
+
 func runReduceMiddleSIMD[T any](backend *gobackend.Backend, in, out []T, A, B, C int, leadingFn func(in, out []T, B, C int)) {
 	if A == 0 || B == 0 || C == 0 {
 		clear(out)
@@ -4209,7 +4262,7 @@ func dispatchReduceSumSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllSumFloat32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllSumFloat32)
 		case ReduceLeading:
 			simdReduceLeadingSumFloat32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4224,7 +4277,7 @@ func dispatchReduceSumSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float64)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllSumFloat64(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllSumFloat64)
 		case ReduceLeading:
 			simdReduceLeadingSumFloat64(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4239,7 +4292,7 @@ func dispatchReduceSumSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]int32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllSumInt32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllSumInt32)
 		case ReduceLeading:
 			simdReduceLeadingSumInt32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4299,7 +4352,7 @@ func dispatchReduceSumSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float16.Float16)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllSumFloat16(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllSumFloat16)
 		case ReduceLeading:
 			simdReduceLeadingSumFloat16(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4314,7 +4367,7 @@ func dispatchReduceSumSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]bfloat16.BFloat16)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllSumBFloat16(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllSumBFloat16)
 		case ReduceLeading:
 			simdReduceLeadingSumBFloat16(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4392,23 +4445,7 @@ func dispatchReduceSumSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 
 func execReduceSumSIMD(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
 	dtype := inputs[0].RawShape.DType
-	var cfg ReduceConfig
-	if node != nil && node.Data != nil {
-		if c, ok := node.Data.(*ReduceConfig); ok {
-			cfg = *c
-		} else if c, ok := node.Data.(ReduceConfig); ok {
-			cfg = c
-		}
-	}
-	if cfg.Pattern == 0 && cfg.A == 0 && cfg.B == 0 && len(cfg.Axes) == 0 {
-		var reduceAxes []int
-		if node != nil && node.Data != nil {
-			if a, ok := node.Data.([]int); ok {
-				reduceAxes = a
-			}
-		}
-		cfg = DetermineReduceConfig(inputs[0].RawShape, reduceAxes)
-	}
+	cfg := resolveReduceSIMDConfig(node, inputs[0])
 	if !canExecuteReduceSIMD(cfg, dtype, supportedReduceDTypes) {
 		return nil, gobackend.ErrFallback
 	}
@@ -4438,7 +4475,7 @@ func dispatchReduceMaxSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMaxFloat32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMaxFloat32)
 		case ReduceLeading:
 			simdReduceLeadingMaxFloat32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4453,7 +4490,7 @@ func dispatchReduceMaxSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float64)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMaxFloat64(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMaxFloat64)
 		case ReduceLeading:
 			simdReduceLeadingMaxFloat64(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4468,7 +4505,7 @@ func dispatchReduceMaxSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]int32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMaxInt32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMaxInt32)
 		case ReduceLeading:
 			simdReduceLeadingMaxInt32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4498,7 +4535,7 @@ func dispatchReduceMaxSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float16.Float16)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMaxFloat16(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMaxFloat16)
 		case ReduceLeading:
 			simdReduceLeadingMaxFloat16(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4513,7 +4550,7 @@ func dispatchReduceMaxSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]bfloat16.BFloat16)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMaxBFloat16(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMaxBFloat16)
 		case ReduceLeading:
 			simdReduceLeadingMaxBFloat16(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4591,23 +4628,7 @@ func dispatchReduceMaxSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 
 func execReduceMaxSIMD(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
 	dtype := inputs[0].RawShape.DType
-	var cfg ReduceConfig
-	if node != nil && node.Data != nil {
-		if c, ok := node.Data.(*ReduceConfig); ok {
-			cfg = *c
-		} else if c, ok := node.Data.(ReduceConfig); ok {
-			cfg = c
-		}
-	}
-	if cfg.Pattern == 0 && cfg.A == 0 && cfg.B == 0 && len(cfg.Axes) == 0 {
-		var reduceAxes []int
-		if node != nil && node.Data != nil {
-			if a, ok := node.Data.([]int); ok {
-				reduceAxes = a
-			}
-		}
-		cfg = DetermineReduceConfig(inputs[0].RawShape, reduceAxes)
-	}
+	cfg := resolveReduceSIMDConfig(node, inputs[0])
 	if !canExecuteReduceSIMD(cfg, dtype, supportedReduceDTypes) {
 		return nil, gobackend.ErrFallback
 	}
@@ -4637,7 +4658,7 @@ func dispatchReduceMinSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMinFloat32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMinFloat32)
 		case ReduceLeading:
 			simdReduceLeadingMinFloat32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4652,7 +4673,7 @@ func dispatchReduceMinSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float64)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMinFloat64(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMinFloat64)
 		case ReduceLeading:
 			simdReduceLeadingMinFloat64(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4667,7 +4688,7 @@ func dispatchReduceMinSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]int32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMinInt32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMinInt32)
 		case ReduceLeading:
 			simdReduceLeadingMinInt32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4697,7 +4718,7 @@ func dispatchReduceMinSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]float16.Float16)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMinFloat16(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMinFloat16)
 		case ReduceLeading:
 			simdReduceLeadingMinFloat16(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4712,7 +4733,7 @@ func dispatchReduceMinSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 		out := output.Flat.([]bfloat16.BFloat16)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllMinBFloat16(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllMinBFloat16)
 		case ReduceLeading:
 			simdReduceLeadingMinBFloat16(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4790,23 +4811,7 @@ func dispatchReduceMinSIMD(operand, output *gobackend.Buffer, cfg ReduceConfig, 
 
 func execReduceMinSIMD(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
 	dtype := inputs[0].RawShape.DType
-	var cfg ReduceConfig
-	if node != nil && node.Data != nil {
-		if c, ok := node.Data.(*ReduceConfig); ok {
-			cfg = *c
-		} else if c, ok := node.Data.(ReduceConfig); ok {
-			cfg = c
-		}
-	}
-	if cfg.Pattern == 0 && cfg.A == 0 && cfg.B == 0 && len(cfg.Axes) == 0 {
-		var reduceAxes []int
-		if node != nil && node.Data != nil {
-			if a, ok := node.Data.([]int); ok {
-				reduceAxes = a
-			}
-		}
-		cfg = DetermineReduceConfig(inputs[0].RawShape, reduceAxes)
-	}
+	cfg := resolveReduceSIMDConfig(node, inputs[0])
 	if !canExecuteReduceSIMD(cfg, dtype, supportedReduceDTypes) {
 		return nil, gobackend.ErrFallback
 	}
@@ -4836,7 +4841,7 @@ func dispatchReduceProductSIMD(operand, output *gobackend.Buffer, cfg ReduceConf
 		out := output.Flat.([]float32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllProductFloat32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllProductFloat32)
 		case ReduceLeading:
 			simdReduceLeadingProductFloat32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4851,7 +4856,7 @@ func dispatchReduceProductSIMD(operand, output *gobackend.Buffer, cfg ReduceConf
 		out := output.Flat.([]float64)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllProductFloat64(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllProductFloat64)
 		case ReduceLeading:
 			simdReduceLeadingProductFloat64(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4866,7 +4871,7 @@ func dispatchReduceProductSIMD(operand, output *gobackend.Buffer, cfg ReduceConf
 		out := output.Flat.([]int32)
 		switch cfg.Pattern {
 		case ReduceAll:
-			simdReduceAllProductInt32(in, out, dtype)
+			runReduceAllSIMD(backend, in, out, dtype, simdReduceAllProductInt32)
 		case ReduceLeading:
 			simdReduceLeadingProductInt32(in, out, cfg.A, cfg.B)
 		case ReduceMiddle:
@@ -4989,23 +4994,7 @@ func dispatchReduceProductSIMD(operand, output *gobackend.Buffer, cfg ReduceConf
 
 func execReduceProductSIMD(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
 	dtype := inputs[0].RawShape.DType
-	var cfg ReduceConfig
-	if node != nil && node.Data != nil {
-		if c, ok := node.Data.(*ReduceConfig); ok {
-			cfg = *c
-		} else if c, ok := node.Data.(ReduceConfig); ok {
-			cfg = c
-		}
-	}
-	if cfg.Pattern == 0 && cfg.A == 0 && cfg.B == 0 && len(cfg.Axes) == 0 {
-		var reduceAxes []int
-		if node != nil && node.Data != nil {
-			if a, ok := node.Data.([]int); ok {
-				reduceAxes = a
-			}
-		}
-		cfg = DetermineReduceConfig(inputs[0].RawShape, reduceAxes)
-	}
+	cfg := resolveReduceSIMDConfig(node, inputs[0])
 	if !canExecuteReduceSIMD(cfg, dtype, supportedReduceDTypes) {
 		return nil, gobackend.ErrFallback
 	}

@@ -3,16 +3,24 @@
 package conv
 
 import (
+	"sync"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapes"
 )
 
+var dwInt32ScratchPool = sync.Pool{
+	New: func() any {
+		return new([8192]int32)
+	},
+}
+
 // SIMD hooks overridden by int32_simd.go when built with Go 1.27 GOEXPERIMENT=simd.
 var (
 	gemmInt32SIMDFn func(a, b, c []int32, M, N, K, ldc int)
-	dwPlaneInt32Fn  func(inPlane, kerPlane, outPlane []int32, inH, inW, outH, outW, yStart, yEnd, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW int)
+	dwPlaneInt32Fn  func(inPlane, kerPlane, outPlane, scratch []int32, inH, inW, outH, outW, yStart, yEnd, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW int)
 )
 
 func init() {
@@ -202,37 +210,36 @@ func execConv2DDepthwiseNCHWInt32(
 	stripH := (outH + yStrips - 1) / yStrips
 	totalTasks := totalPlanes * yStrips
 
-	runTask := func(taskIdx int) {
-		planeIdx := taskIdx / yStrips
-		sy := taskIdx % yStrips
-		yStart := sy * stripH
-		if yStart >= outH {
-			return
+	runRange := func(start, end int) {
+		scratchArr := dwInt32ScratchPool.Get().(*[8192]int32)
+		defer dwInt32ScratchPool.Put(scratchArr)
+		scratch := scratchArr[:]
+		for taskIdx := start; taskIdx < end; taskIdx++ {
+			planeIdx := taskIdx / yStrips
+			sy := taskIdx % yStrips
+			yStart := sy * stripH
+			if yStart >= outH {
+				continue
+			}
+			yEnd := min(yStart+stripH, outH)
+			c := planeIdx % C
+			inPlane := inFlat[planeIdx*inPlaneStride : (planeIdx+1)*inPlaneStride]
+			kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
+			outPlane := outFlat[planeIdx*outPlaneStride : (planeIdx+1)*outPlaneStride]
+			planeFn(inPlane, kerPlane, outPlane, scratch, inH, inW, outH, outW, yStart, yEnd, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW)
 		}
-		yEnd := min(yStart+stripH, outH)
-		c := planeIdx % C
-		inPlane := inFlat[planeIdx*inPlaneStride : (planeIdx+1)*inPlaneStride]
-		kerPlane := kerFlat[c*kerPlaneStride : (c+1)*kerPlaneStride]
-		outPlane := outFlat[planeIdx*outPlaneStride : (planeIdx+1)*outPlaneStride]
-		planeFn(inPlane, kerPlane, outPlane, inH, inW, outH, outW, yStart, yEnd, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW)
 	}
 
 	totalMACs := totalPlanes * outH * outW * kH * kW
 	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && totalTasks > 1 && totalMACs >= 32768 {
-		backend.Scheduler.ParallelizeChunks(totalTasks, 1, func(start, end int) {
-			for t := start; t < end; t++ {
-				runTask(t)
-			}
-		})
+		backend.Scheduler.ParallelizeChunks(totalTasks, 1, runRange)
 		return
 	}
-	for t := range totalTasks {
-		runTask(t)
-	}
+	runRange(0, totalTasks)
 }
 
 func dwPlaneInt32Scalar(
-	inPlane, kerPlane, outPlane []int32,
+	inPlane, kerPlane, outPlane, _ []int32,
 	inH, inW, outH, outW, yStart, yEnd, kH, kW, strideH, strideW, padTop, padLeft, dilH, dilW int,
 ) {
 	for outY := yStart; outY < yEnd; outY++ {

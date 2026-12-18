@@ -3,6 +3,7 @@
 package ops_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/gomlx/compute"
@@ -393,4 +394,135 @@ func TestReduceThresholdFallback(t *testing.T) {
 		expected10_64[r] = sum
 	}
 	runReduceTest(t, "ReduceTrailing_AboveThreshold", ops.ReduceSum, s10x64, data10x64, []int{1}, expected10_64)
+}
+
+func TestReduceAllParallelAndDynamic(t *testing.T) {
+	// Exercise parallel ReduceAll (>= 65536 elements) with non-multiple-of-SIMD length.
+	const n = 100003
+	data := make([]float32, n)
+	var wantSum float64
+	wantMax := float32(math.Inf(-1))
+	wantMin := float32(math.Inf(1))
+	for i := range data {
+		v := float32((i%997)-498) * 0.25
+		if i == 77777 {
+			v = 999.5
+		}
+		if i == 33333 {
+			v = -888.25
+		}
+		data[i] = v
+		wantSum += float64(v)
+		if v > wantMax {
+			wantMax = v
+		}
+		if v < wantMin {
+			wantMin = v
+		}
+	}
+	s := shapes.Make(dtypes.Float32, n)
+
+	t.Run("Parallel_Max", func(t *testing.T) {
+		runReduceTest(t, "ReduceAll_Parallel_Max", ops.ReduceMax, s, data, []int{0}, []float32{wantMax})
+	})
+	t.Run("Parallel_Min", func(t *testing.T) {
+		runReduceTest(t, "ReduceAll_Parallel_Min", ops.ReduceMin, s, data, []int{0}, []float32{wantMin})
+	})
+	t.Run("Parallel_Sum", func(t *testing.T) {
+		builder := backend.Builder("ReduceAll_Parallel_Sum").(*gobackend.Builder)
+		main := builder.Main().(*gobackend.Function)
+		inNode, err := main.Parameter("x", s, nil)
+		if err != nil {
+			t.Fatalf("Parameter failed: %+v", err)
+		}
+		outNode, err := ops.ReduceSum(main, inNode, 0)
+		if err != nil {
+			t.Fatalf("ReduceSum failed: %+v", err)
+		}
+		if err := main.Return([]compute.Value{outNode}, nil); err != nil {
+			t.Fatalf("Return failed: %+v", err)
+		}
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile failed: %+v", err)
+		}
+		defer exec.Finalize()
+		inBuf, err := backend.BufferFromFlatData(0, data, s)
+		if err != nil {
+			t.Fatalf("BufferFromFlatData failed: %+v", err)
+		}
+		defer inBuf.Finalize()
+		outputs, err := exec.Execute([]compute.Buffer{inBuf}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute failed: %+v", err)
+		}
+		defer outputs[0].Finalize()
+		got := outputs[0].(*gobackend.Buffer).Flat.([]float32)[0]
+		if math.Abs(float64(got)-wantSum) > 1e-1 {
+			t.Fatalf("ReduceAll parallel sum: got %v, want ~%v", got, wantSum)
+		}
+	})
+	t.Run("Parallel_Product", func(t *testing.T) {
+		prodData := make([]float32, n)
+		for i := range prodData {
+			prodData[i] = 1.0
+		}
+		prodData[17] = 2.0
+		prodData[50001] = -3.5
+		prodData[n-1] = 4.0
+		runReduceTest(t, "ReduceAll_Parallel_Product", ops.ReduceProduct, s, prodData, []int{0}, []float32{-28.0})
+	})
+	t.Run("DynamicShape_ReduceAll_Max_Min", func(t *testing.T) {
+		dynShape := shapes.MakeDynamic(dtypes.Float32,
+			[]int{shapes.DynamicDim, 16, 28, 28},
+			[]string{"batch", "", "", ""})
+		builder := backend.Builder("Dynamic_ReduceAll_MaxMin").(*gobackend.Builder)
+		main := builder.Main().(*gobackend.Function)
+		inNode, err := main.Parameter("x", dynShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter failed: %+v", err)
+		}
+		maxNode, err := ops.ReduceMax(main, inNode, 0, 1, 2, 3)
+		if err != nil {
+			t.Fatalf("ReduceMax failed: %+v", err)
+		}
+		minNode, err := ops.ReduceMin(main, inNode, 0, 1, 2, 3)
+		if err != nil {
+			t.Fatalf("ReduceMin failed: %+v", err)
+		}
+		if err := main.Return([]compute.Value{maxNode, minNode}, nil); err != nil {
+			t.Fatalf("Return failed: %+v", err)
+		}
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile failed: %+v", err)
+		}
+		defer exec.Finalize()
+
+		for _, batch := range []int{1, 8} {
+			concShape := shapes.Make(dtypes.Float32, batch, 16, 28, 28)
+			vals := make([]float32, concShape.Size())
+			for i := range vals {
+				vals[i] = float32((i%251)-125) * 0.5
+			}
+			vals[len(vals)-7] = 1234.5
+			vals[5] = -567.25
+			inBuf, err := backend.BufferFromFlatData(0, vals, concShape)
+			if err != nil {
+				t.Fatalf("BufferFromFlatData failed: %+v", err)
+			}
+			outputs, err := exec.Execute([]compute.Buffer{inBuf}, nil, 0)
+			inBuf.Finalize()
+			if err != nil {
+				t.Fatalf("Execute batch=%d failed: %+v", batch, err)
+			}
+			gotMax := outputs[0].(*gobackend.Buffer).Flat.([]float32)[0]
+			gotMin := outputs[1].(*gobackend.Buffer).Flat.([]float32)[0]
+			outputs[0].Finalize()
+			outputs[1].Finalize()
+			if gotMax != 1234.5 || gotMin != -567.25 {
+				t.Fatalf("batch=%d: got max=%v min=%v, want max=1234.5 min=-567.25", batch, gotMax, gotMin)
+			}
+		}
+	})
 }

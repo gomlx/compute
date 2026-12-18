@@ -1011,6 +1011,49 @@ Profiling `PP-LCNet_x1_0_textline_ori_onnx` (`batch=1`, `-limit=2048 -preload`),
   - **Intel Core i9-12900K (`wallabi`, native AVX2)**: `679 µs` → **`314.1 µs` (`633.8 GFlops/s`, `2.16×` faster)**
   - **Apple M6 (`pea`, ARM64 NEON+SME)**: `1.72 ms` → **`1.36 ms` (`146.0 GFlops/s`, `+26%`)**
 
+### Phase 11: Quantized Vision (`q8`/`int8`/`uint8`) Pipeline Fusions, SIMD `ConvertDType`/`Round`, Parallel `ReduceAll`, and `Int32` Conv Optimizations
+
+#### Bottlenecks Identified (`onnx-community/mobilenetv3_small_100.lamb_in1k:q8`, `batch=16`, Ryzen 9 9950X3D)
+Profiling `MobileNetV3-Small:q8` (`29.82 ms/batch` profiled / `28.91 ms/batch` steady-state, `10.1 GiB` intermediate output across 10 steps) revealed four major hotspots around `DynamicQuantizeLinear` + `ConvInteger`:
+1. **Unfused `DynamicQuantizeLinear` / `QuantizeLinear` & `ConvInteger` prep/dequant chains (`~17.7 ms/batch`, >55% of total time)**:
+   - Every `DynamicQuantizeLinear` ran 5 separate full-tensor `Float32` passes (`Div → Round → Add → Clamp → ConvertDType(f32→u8)`) with scalar `ConvertDType` (`8.52 ms`, 27.9%) and scalar `math.RoundToEven` (`2.20 ms`, 7.2%), plus 5 DRAM round-trips and scheduler barriers.
+   - Every `ConvInteger` ran separate `ConvertDType(u8/i8→i32) → Sub(zp)` on inputs and `ConvertDType(i32→f32) → Mul(scale) → Add(bias)` on outputs.
+2. **Single-threaded `ReduceAll` on dynamic-shape tensors (`ReduceMax + ReduceMin = 3.54 ms/batch`, 11.6%)**:
+   - `ReduceAll` ran single-threaded regardless of size, and `canExecuteReduceSIMD` didn't recompute `ReduceConfig` from concrete `operand.RawShape` when the graph node had a dynamic batch dimension.
+3. **`Int32` Depthwise & `1×1` Pointwise `ConvGeneral` (`9.15 ms/batch`, 29.9%)**:
+   - `dwPlaneInt32SIMD` fell back to 100% scalar whenever `outW < vLen` (`7×7`, `14×14` on AVX-512) and for all `strideW == 2` depthwise layers; `gemmInt32SIMD` fell back to 100% scalar for `N == 1` (`conv_head` `[16, 1024, 1, 1]` and Squeeze-and-Excite `1×1` convs) and used only 8 accumulators (`4×2`).
+
+#### Changes Made
+- **Bit-exact `QuantizeFusion` graph transformation** (`internal/gobackend/ops/fuse_quantize{,_simd,_amd64,_arm64}.go`, priority 80):
+  - **Fused `QuantizeLinear`**: fuses `ConvertDType(Clamp(lo, [Add(] Round(Div|Mul(x, scale)) [, zp)], hi), Uint8|Int8)` into a single parallel SIMD pass across AVX-512 (64 elems/iter via `VRNDSCALEPS` + `VPMOVDB`), AVX2 (16 elems/iter via `VROUNDPS` + `VPACKSSDW`/`VPSHUFB`/`VPERMD`), and ARM64 NEON (16 elems/iter via `VFRINTN` + `VXTN`/`VZIP1`/`VTBL`).
+  - **Fused `ConvertSubScalarInt32`**: fuses `Sub(ConvertDType(x_u8_or_i8, Int32), scalar_zp)` into a single parallel AVX-512/AVX2/NEON pass.
+  - **Fused `DequantizeInt32Affine`**: fuses `[Add(] Mul(ConvertDType(x_i32, Float32), scale) [, bias)]` (scalar or single-axis per-channel, supporting NCHW planes, NHWC/`inner==1`, and dynamic batch) into a single parallel portable `simd.Int32s`/`simd.Float32s` pass (with explicit `float32(...)` conversion in scalar tails to prevent ARM64 FMA contraction).
+- **SIMD `ConvertDType` for quantized int/float pairs** (`ops/convertdtype_simd{,_amd64,_arm64}.go`, `ops/convertdtype.go`):
+  - Vectorized `Int32↔Float32` (portable `simd`, 4× unrolled) and `{Uint8,Int8}↔{Int32,Float32}` across AVX-512, pure AVX2, and ARM64 NEON, and lowered `convertDTypeMinParallelElems` (`262144 → 65536`).
+- **SIMD `Round`, `Floor`, `Ceil`** (`ops/unaryops_round_{amd64,arm64}.go`):
+  - Vectorized `Float32`/`Float64` (4× unrolled) and `Float16`/`BFloat16` (1024-elem L1-tiled) across AVX-512 (`*Scaled(0)`), AVX2 (`Round`/`Floor`/`Ceil`), and ARM64 NEON (`VFRINT*`).
+- **Parallel `ReduceAll` & dynamic-shape `ReduceConfig` resolution** (`ops/reduce_simd.go`):
+  - Added `runReduceAllSIMD` (zero-alloc `[256]T` stack partials, parallelized for `n >= 65536`) and `resolveReduceSIMDConfig` across `ReduceSum`, `ReduceMax`, `ReduceMin`, and `ReduceProduct`.
+- **`Int32` `ConvGeneral` depthwise & GEMM optimizations** (`conv/int32.go`, `conv/int32_simd.go`):
+  - Added worker-pooled (`sync.Pool` of `*[8192]int32`) zero-padded L1 scratch buffer for `strideW == 1` depthwise with a 4-row-unrolled narrow-plane fast path (`outW <= vLen`, covering `7×7` and `14×14` with zero border branches), plus even/odd half-row deinterleaving (`dwPlaneInt32Stride2SIMD`) for `strideW == 2`.
+  - Widened `gemmInt32SIMD` to `6×(2*vLen)` (12 accumulators) and added a 4-row vectorized `K`-dot-product fast path for `N == 1`.
+- **Discarded / caught issues during profiling**:
+  - *Per-worker stack `var scratchBuf [8192]int32` passed to `planeFn` closure*: escaped to heap as a 32 KiB large object (`runtime.mallocgcLarge` + `mheap` lock contention), regressing `7×7` depthwise `0.29 → 1.27 ms/b`; replacing with a `sync.Pool` of `*[8192]int32` eliminated all allocations and dropped `7×7` depthwise to `0.18 ms/b`.
+
+#### Results (`Ryzen 9 9950X3D`, AVX-512, `GOEXPERIMENT=simd`, `-limit=128 -warmup=3 -preload`)
+- Intermediate activation traffic on `MobileNetV3-Small:q8` dropped **`61%`** (`10.1 GiB → 3.9 GiB` / 10 steps) with `16/16` ArgMax parity (`max |logit diff| = 4.41e-5` vs `onnx:cpu`).
+
+| Model | Batch | `go` Before (Phase 10) | **`go` After (Phase 11)** | Speedup | `onnx:cpu` (ORT) | **`go` vs `onnx:cpu`** |
+| :--- | ---: | ---: | ---: | :---: | ---: | :---: |
+| `MobileNetV3-Small:q8` | 16 | `28.91 ms` (`554 img/s`) | **`12.87 ms` (`1,243 img/s`)** | **`2.25×`** | `47.07 ms` (`340 img/s`) | **`3.66×` faster** |
+| `MobileNetV3-Small:q8` | 1 | — | **`1.86 ms` (`538 img/s`)** | — | `5.34 ms` (`187 img/s`) | **`2.87×` faster** |
+| `MobileNetV4-Small:q8` | 16 | `40.67 ms` (`393 img/s`) | **`19.68 ms` (`813 img/s`)** | **`2.07×`** | `54.27 ms` (`295 img/s`) | **`2.76×` faster** |
+| `MobileNetV2:q8` | 16 | `97.71 ms` (`164 img/s`) | **`44.67 ms` (`358 img/s`)** | **`2.19×`** | `184.94 ms` (`87 img/s`) | **`4.14×` faster** |
+| `ConvNeXt-Tiny-224:q8` | 16 | `169.7 ms` (`94 img/s`) | **`81.30 ms` (`197 img/s`)** | **`2.09×`** | `341.89 ms` (`47 img/s`) | **`4.21×` faster** |
+
+- **Apple M6 (`pea`, ARM64 NEON+SME, `batch=16`, `-limit=64 -warmup=3 -preload`)**: `MobileNetV2:q8` `p50` dropped **`170 ms → 108.0 ms/batch`** (**`1.57×` faster**, **`2.02×` faster than ORT `218 ms`**), and `MobileNetV3-Small:q8` runs at **`23.5 ms/batch`** (`677 img/s`).
+
+
 
 
 
