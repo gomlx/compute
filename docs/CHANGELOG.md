@@ -1,6 +1,8 @@
 ## Next
 
 - 2026-12-20:
+  - `compute`, `shapeinference`, `internal/gobackend`, `support/backendtest`:
+    - Extended `compute.Function.While` contract on `DynamicShapesNative` backends to allow loop-carried state tensors whose dynamic axes vary in size across iterations (e.g. growing autoregressive KV caches, token histories, and scan accumulators). Added shared `shapeinference.While` (`shapeinference/while.go`, `while_test.go`), updated `gobackend/ops/while.go` and `passes/while_licm.go` (guarding pass-through elimination on exact shape match), and added `Functions/DynamicCapturedTensors/WhileVaryingShape` compliance tests (`Growing1DHistory`, `GrowingKVCacheFromZeroWithDynamicBatch`) in `support/backendtest/function.go`.
   - `internal/gobackend/dot/matmul/{avx512,avx2}`, `internal/gobackend/fusedops`, `internal/gobackend/passes`, `internal/gobackend`:
     - Fixed AVX-512 and AVX2 small non-transposed matmul remainder rows (`small_nontransposed.go` and generated `bf16`/`f16`/`f64` variants): partial row blocks (`M % 4 != 0`, including all `M ∈ {1, 2, 3}`) now execute on the 4-row SIMD ASM microkernels with clamped input pointers and a stack `dummyOut` buffer instead of falling back to a scalar strided loop (`4.75×–6.85×` faster `DotGeneral` on `slanet-plus` `batch=1,2`).
     - Implemented native `FusedTopK` in `gobackend` (`internal/gobackend/fusedops/topk.go`, enabled `compute.OpTypeFusedTopK` in `capabilities.go`), passing all `backendtest` `DataDependentOps/FusedTopK` compliance tests across all sortable dtypes (`ints`, `uints`, `floats`, `Float16`, `BFloat16`) and dynamic shapes.

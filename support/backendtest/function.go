@@ -1941,6 +1941,314 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 			}
 		})
 
+		t.Run("WhileVaryingShape", func(t *testing.T) {
+			testutil.SkipIfMissing(t, b, compute.OpTypeWhile)
+			testutil.SkipIfMissing(t, b, compute.OpTypeConcatenate)
+			testutil.SkipIfMissing(t, b, compute.OpTypeAdd)
+			testutil.SkipIfMissing(t, b, compute.OpTypeLessThan)
+			testutil.SkipIfMissing(t, b, compute.OpTypeReshape)
+			testutil.SkipIfMissing(t, b, compute.OpTypeReduceSum)
+
+			t.Run("Growing1DHistory", func(t *testing.T) {
+				builder := b.Builder("test_while_varying_1d")
+				mainFn := builder.Main()
+
+				steps, err := mainFn.Parameter("steps", shapes.Make(dtypes.Int64), nil)
+				if err != nil {
+					t.Fatalf("Parameter(steps) failed: %+v", err)
+				}
+				initIter, err := mainFn.Constant([]int64{0})
+				if err != nil {
+					t.Fatalf("Constant(initIter) failed: %+v", err)
+				}
+				initHist, err := mainFn.Constant([]int64{10}, 1)
+				if err != nil {
+					t.Fatalf("Constant(initHist) failed: %+v", err)
+				}
+
+				histParamShape := shapes.MakeDynamic(dtypes.Int64, []int{shapes.DynamicDim}, []string{"hist_len"})
+
+				cond, err := mainFn.Closure()
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Closure not implemented: %v", err)
+					}
+					t.Fatalf("Closure(cond) failed: %+v", err)
+				}
+				cIter, err := cond.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+				if err != nil {
+					t.Fatalf("cond.Parameter(iter) failed: %+v", err)
+				}
+				if _, err := cond.Parameter("hist", histParamShape, nil); err != nil {
+					t.Fatalf("cond.Parameter(hist) failed: %+v", err)
+				}
+				keepGoing, err := cond.LessThan(cIter, steps)
+				if err != nil {
+					t.Fatalf("cond.LessThan failed: %+v", err)
+				}
+				if err := cond.Return([]compute.Value{keepGoing}, nil); err != nil {
+					t.Fatalf("cond.Return failed: %+v", err)
+				}
+
+				body, err := mainFn.Closure()
+				if err != nil {
+					t.Fatalf("Closure(body) failed: %+v", err)
+				}
+				bIter, err := body.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+				if err != nil {
+					t.Fatalf("body.Parameter(iter) failed: %+v", err)
+				}
+				bHist, err := body.Parameter("hist", histParamShape, nil)
+				if err != nil {
+					t.Fatalf("body.Parameter(hist) failed: %+v", err)
+				}
+				one, err := body.Constant([]int64{1})
+				if err != nil {
+					t.Fatalf("body.Constant(1) failed: %+v", err)
+				}
+				nextIter, err := body.Add(bIter, one)
+				if err != nil {
+					t.Fatalf("body.Add(iter) failed: %+v", err)
+				}
+				elem, err := body.Reshape(nextIter, 1)
+				if err != nil {
+					t.Fatalf("body.Reshape(nextIter) failed: %+v", err)
+				}
+				nextHist, err := body.Concatenate(0, bHist, elem)
+				if err != nil {
+					t.Fatalf("body.Concatenate failed: %+v", err)
+				}
+				if err := body.Return([]compute.Value{nextIter, nextHist}, nil); err != nil {
+					t.Fatalf("body.Return failed: %+v", err)
+				}
+
+				whileOuts, err := mainFn.While(cond, body, initIter, initHist)
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("While with varying state shape not implemented: %v", err)
+					}
+					t.Fatalf("mainFn.While failed: %+v", err)
+				}
+				// Also verify downstream op on varying-shape output.
+				histSum, err := mainFn.ReduceSum(whileOuts[1], 0)
+				if err != nil {
+					t.Fatalf("mainFn.ReduceSum failed: %+v", err)
+				}
+				if err := mainFn.Return([]compute.Value{whileOuts[1], histSum}, nil); err != nil {
+					t.Fatalf("mainFn.Return failed: %+v", err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Compile While with varying state shape not implemented: %v", err)
+					}
+					t.Fatalf("Compile failed: %+v", err)
+				}
+				defer exec.Finalize()
+
+				for _, tc := range []struct {
+					steps    int64
+					wantHist []int64
+					wantSum  int64
+				}{
+					{steps: 0, wantHist: []int64{10}, wantSum: 10},
+					{steps: 1, wantHist: []int64{10, 1}, wantSum: 11},
+					{steps: 4, wantHist: []int64{10, 1, 2, 3, 4}, wantSum: 20},
+				} {
+					bSteps, err := testutil.ToBuffer(b, tc.steps)
+					if err != nil {
+						t.Fatalf("ToBuffer(steps) failed: %+v", err)
+					}
+					outs, err := exec.Execute([]compute.Buffer{bSteps}, nil, 0)
+					_ = bSteps.Finalize()
+					if err != nil {
+						t.Fatalf("Execute(steps=%d) failed: %+v", tc.steps, err)
+					}
+					gotHist, err := testutil.FromBuffer(b, outs[0])
+					_ = outs[0].Finalize()
+					if err != nil {
+						_ = outs[1].Finalize()
+						t.Fatalf("FromBuffer(hist) failed: %+v", err)
+					}
+					gotSum, err := testutil.FromBuffer(b, outs[1])
+					_ = outs[1].Finalize()
+					if err != nil {
+						t.Fatalf("FromBuffer(sum) failed: %+v", err)
+					}
+					if ok, diff := testutil.IsEqual(tc.wantHist, gotHist); !ok {
+						t.Errorf("WhileVaryingShape(steps=%d) hist mismatch:\n%s", tc.steps, diff)
+					}
+					if ok, diff := testutil.IsEqual(tc.wantSum, gotSum); !ok {
+						t.Errorf("WhileVaryingShape(steps=%d) sum mismatch:\n%s", tc.steps, diff)
+					}
+				}
+			})
+
+			t.Run("GrowingKVCacheFromZeroWithDynamicBatch", func(t *testing.T) {
+				// Simulates autoregressive KV cache growing from [batch=?, 2, 0, 3] by +1 each step.
+				builder := b.Builder("test_while_varying_kv")
+				mainFn := builder.Main()
+
+				stepTokenShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2, 1, 3}, []string{"batch", "", "", ""})
+				initKVShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2, 0, 3}, []string{"batch", "", "", ""})
+				paramKVShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2, shapes.DynamicDim, 3}, []string{"batch", "", "past", ""})
+
+				steps, err := mainFn.Parameter("steps", shapes.Make(dtypes.Int64), nil)
+				if err != nil {
+					t.Fatalf("Parameter(steps) failed: %+v", err)
+				}
+				stepTok, err := mainFn.Parameter("step_tok", stepTokenShape, nil)
+				if err != nil {
+					t.Fatalf("Parameter(step_tok) failed: %+v", err)
+				}
+				initKV, err := mainFn.Parameter("init_kv", initKVShape, nil)
+				if err != nil {
+					t.Fatalf("Parameter(init_kv) failed: %+v", err)
+				}
+				initIter, err := mainFn.Constant([]int64{0})
+				if err != nil {
+					t.Fatalf("Constant(initIter) failed: %+v", err)
+				}
+
+				cond, err := mainFn.Closure()
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Closure not implemented: %v", err)
+					}
+					t.Fatalf("Closure(cond) failed: %+v", err)
+				}
+				cIter, err := cond.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+				if err != nil {
+					t.Fatalf("cond.Parameter(iter) failed: %+v", err)
+				}
+				if _, err := cond.Parameter("kv", paramKVShape, nil); err != nil {
+					t.Fatalf("cond.Parameter(kv) failed: %+v", err)
+				}
+				keepGoing, err := cond.LessThan(cIter, steps)
+				if err != nil {
+					t.Fatalf("cond.LessThan failed: %+v", err)
+				}
+				if err := cond.Return([]compute.Value{keepGoing}, nil); err != nil {
+					t.Fatalf("cond.Return failed: %+v", err)
+				}
+
+				body, err := mainFn.Closure()
+				if err != nil {
+					t.Fatalf("Closure(body) failed: %+v", err)
+				}
+				bIter, err := body.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+				if err != nil {
+					t.Fatalf("body.Parameter(iter) failed: %+v", err)
+				}
+				bKV, err := body.Parameter("kv", paramKVShape, nil)
+				if err != nil {
+					t.Fatalf("body.Parameter(kv) failed: %+v", err)
+				}
+				one, err := body.Constant([]int64{1})
+				if err != nil {
+					t.Fatalf("body.Constant(1) failed: %+v", err)
+				}
+				nextIter, err := body.Add(bIter, one)
+				if err != nil {
+					t.Fatalf("body.Add(iter) failed: %+v", err)
+				}
+				nextKV, err := body.Concatenate(2, bKV, stepTok)
+				if err != nil {
+					t.Fatalf("body.Concatenate failed: %+v", err)
+				}
+				if err := body.Return([]compute.Value{nextIter, nextKV}, nil); err != nil {
+					t.Fatalf("body.Return failed: %+v", err)
+				}
+
+				whileOuts, err := mainFn.While(cond, body, initIter, initKV)
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("While with varying KV cache not implemented: %v", err)
+					}
+					t.Fatalf("mainFn.While failed: %+v", err)
+				}
+				if err := mainFn.Return([]compute.Value{whileOuts[1]}, nil); err != nil {
+					t.Fatalf("mainFn.Return failed: %+v", err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					if compute.IsNotImplemented(err) {
+						t.Skipf("Compile While with varying KV cache not implemented: %v", err)
+					}
+					t.Fatalf("Compile failed: %+v", err)
+				}
+				defer exec.Finalize()
+
+				for _, tc := range []struct {
+					batch int
+					steps int64
+				}{
+					{batch: 1, steps: 0},
+					{batch: 1, steps: 3},
+					{batch: 2, steps: 2},
+				} {
+					tokData := make([]float32, tc.batch*2*1*3)
+					for i := range tokData {
+						tokData[i] = float32(i + 1)
+					}
+					bSteps, err := testutil.ToBuffer(b, tc.steps)
+					if err != nil {
+						t.Fatalf("ToBuffer(steps) failed: %+v", err)
+					}
+					bTok, err := b.BufferFromFlatData(0, tokData, shapes.Make(dtypes.Float32, tc.batch, 2, 1, 3))
+					if err != nil {
+						_ = bSteps.Finalize()
+						t.Fatalf("BufferFromFlatData(tok) failed: %+v", err)
+					}
+					bInitKV, err := b.BufferFromFlatData(0, []float32{}, shapes.Make(dtypes.Float32, tc.batch, 2, 0, 3))
+					if err != nil {
+						_ = bSteps.Finalize()
+						_ = bTok.Finalize()
+						t.Fatalf("BufferFromFlatData(initKV) failed: %+v", err)
+					}
+					outs, err := exec.Execute([]compute.Buffer{bSteps, bTok, bInitKV}, nil, 0)
+					_ = bSteps.Finalize()
+					_ = bTok.Finalize()
+					_ = bInitKV.Finalize()
+					if err != nil {
+						t.Fatalf("Execute(batch=%d, steps=%d) failed: %+v", tc.batch, tc.steps, err)
+					}
+					gotShape, err := outs[0].Shape()
+					if err != nil {
+						_ = outs[0].Finalize()
+						t.Fatalf("Shape failed: %+v", err)
+					}
+					wantShape := shapes.Make(dtypes.Float32, tc.batch, 2, int(tc.steps), 3)
+					if !gotShape.Equal(wantShape) {
+						_ = outs[0].Finalize()
+						t.Fatalf("WhileVaryingKV(batch=%d, steps=%d): got shape %s, want %s", tc.batch, tc.steps, gotShape, wantShape)
+					}
+					if tc.steps > 0 {
+						gotFlat := make([]float32, wantShape.Size())
+						if err := outs[0].ToFlatData(gotFlat); err != nil {
+							_ = outs[0].Finalize()
+							t.Fatalf("ToFlatData failed: %+v", err)
+						}
+						// Each head [b, h, t, d] should equal tokData[b, h, 0, d].
+						for bi := range tc.batch {
+							for hi := range 2 {
+								for ti := range int(tc.steps) {
+									for di := range 3 {
+										gotV := gotFlat[((bi*2+hi)*int(tc.steps)+ti)*3+di]
+										wantV := tokData[(bi*2+hi)*3+di]
+										if gotV != wantV {
+											t.Errorf("WhileVaryingKV(b=%d,h=%d,t=%d,d=%d)=%v, want %v", bi, hi, ti, di, gotV, wantV)
+										}
+									}
+								}
+							}
+						}
+					}
+					_ = outs[0].Finalize()
+				}
+			})
+		})
+
 		t.Run("Sort", func(t *testing.T) {
 			testutil.SkipIfMissing(t, b, compute.OpTypeSort)
 			testutil.SkipIfMissing(t, b, compute.OpTypeGather)

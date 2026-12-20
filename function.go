@@ -132,7 +132,21 @@ type Function interface {
 	// boolean scalar indicating whether to continue looping.
 	//
 	// The body closure takes N values (the current state) and returns N values (the new state).
-	// The shapes of the outputs must match the shapes of the inputs.
+	//
+	// At graph-building time:
+	//   - On static-shape backends, initialState[i], cond.Parameter[i], body.Parameter[i], and
+	//     body.Output[i] must all have the exact same compile-time shape (shapes.Shape.Equal).
+	//   - On backends with DynamicShapesNative, cond.Parameter[i] and body.Parameter[i] must
+	//     still have the exact same compile-time symbolic shape (same dtype, rank, static dims,
+	//     and dynamic axis names), and any dynamic axis declared on those parameters may change
+	//     its concrete runtime dimension from one iteration to the next (e.g. growing
+	//     autoregressive KV caches or scan accumulators). Accordingly, initialState[i] and
+	//     body.Output[i] only need to match the parameter's dtype, rank, and static axes: on
+	//     any axis where the parameter is dynamic, initialState[i] and body.Output[i] may have
+	//     either a concrete static dimension (>= 0) or a dynamic axis with a different name.
+	//     Dynamic axes that remain unchanged across initialState[i], body.Parameter[i], and
+	//     body.Output[i] keep their axis name on While's output shape; varying dynamic axes
+	//     receive fresh unique dynamic axis names on the output.
 	//
 	// The initialState values are passed to both cond and body on the first iteration.
 	// On subsequent iterations, the outputs of body become the new state.

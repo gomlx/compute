@@ -4,6 +4,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
+	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
@@ -33,53 +34,40 @@ func While(f *gobackend.Function, cond, body compute.Function, initialState ...c
 		return nil, err
 	}
 
-	// Validate closures and their parameters
+	// Validate closures
 	condFn, err := f.ValidateClosure("While", "cond", cond)
 	if err != nil {
 		return nil, err
 	}
-	if err = gobackend.CheckClosureParams("While", "cond", condFn, stateNodes); err != nil {
-		return nil, err
-	}
-
 	bodyFn, err := f.ValidateClosure("While", "body", body)
 	if err != nil {
 		return nil, err
 	}
-	if err := gobackend.CheckClosureParams("While", "body", bodyFn, stateNodes); err != nil {
+
+	nodesToShapes := func(nodes []*gobackend.Node) []shapes.Shape {
+		out := make([]shapes.Shape, len(nodes))
+		for i, n := range nodes {
+			out[i] = n.Shape
+		}
+		return out
+	}
+	outputShapes, hasVaryingShape, err := shapeinference.While(
+		nodesToShapes(stateNodes),
+		nodesToShapes(condFn.Parameters),
+		nodesToShapes(condFn.Outputs),
+		nodesToShapes(bodyFn.Parameters),
+		nodesToShapes(bodyFn.Outputs),
+		true,
+	)
+	if err != nil {
 		return nil, err
 	}
 
-	// Verify cond returns a scalar boolean
-	if len(condFn.Outputs) != 1 {
-		return nil, errors.Errorf("While: cond must return exactly one value, got %d", len(condFn.Outputs))
-	}
-	if condFn.Outputs[0].Shape.Rank() != 0 || condFn.Outputs[0].Shape.DType != dtypes.Bool {
-		return nil, errors.Errorf("While: cond must return a scalar boolean, got %s", condFn.Outputs[0].Shape)
-	}
-
-	// Verify body returns same shapes as initialState
-	if len(bodyFn.Outputs) != len(stateNodes) {
-		return nil, errors.Errorf("While: body must return %d values matching initialState, got %d",
-			len(stateNodes), len(bodyFn.Outputs))
-	}
-	for i, out := range bodyFn.Outputs {
-		if !out.Shape.Equal(stateNodes[i].Shape) {
-			return nil, errors.Errorf("While: body output %d shape %s must match initialState shape %s",
-				i, out.Shape, stateNodes[i].Shape)
-		}
-	}
-
-	// Create output shapes (same as initial state)
-	outputShapes := make([]shapes.Shape, len(stateNodes))
-	for i, node := range stateNodes {
-		outputShapes[i] = node.Shape.Clone()
-	}
-
 	data := &WhileNode{
-		Cond:       condFn,
-		Body:       bodyFn,
-		StateCount: len(stateNodes),
+		Cond:            condFn,
+		Body:            bodyFn,
+		StateCount:      len(stateNodes),
+		HasVaryingShape: hasVaryingShape,
 	}
 
 	// Create multi-output node for While with only state values as regular inputs.
@@ -97,9 +85,10 @@ func While(f *gobackend.Function, cond, body compute.Function, initialState ...c
 
 // WhileNode holds the compiled data for a While operation.
 type WhileNode struct {
-	Cond       *gobackend.Function
-	Body       *gobackend.Function
-	StateCount int // Number of state values
+	Cond            *gobackend.Function
+	Body            *gobackend.Function
+	StateCount      int  // Number of state values
+	HasVaryingShape bool // True if any loop-carried state may change shape across iterations
 
 	// FastCond is optionally populated at compile time by the WhileCondOptimization pass
 	// for counted-loop condition patterns (`state[c] <cmp> limit` or `LogicalAnd` thereof).
