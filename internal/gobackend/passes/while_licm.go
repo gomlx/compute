@@ -152,7 +152,8 @@ func eliminateWhilePassThroughState(
 	isPassThrough := make([]bool, stateCount)
 	passThroughCount := 0
 	for i := range stateCount {
-		if bodyFn.Outputs[i] == bodyFn.Parameters[i] {
+		if bodyFn.Outputs[i] == bodyFn.Parameters[i] &&
+			bodyFn.Parameters[i].Shape.Equal(whileNode.Inputs[i].Shape) {
 			isPassThrough[i] = true
 			passThroughCount++
 		}
