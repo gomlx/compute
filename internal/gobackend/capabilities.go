@@ -160,6 +160,7 @@ var Capabilities = compute.Capabilities{
 		compute.OpTypeFusedLinearAttention:           true,
 		compute.OpTypeFusedAttentionQKVProjection:    true,
 		compute.OpTypeFusedRoPE:                      true,
+		compute.OpTypeFusedTopK:                      true,
 		compute.OpTypeFusedQuantizedDense:            true,
 		compute.OpTypeFusedQuantizedDenseVJP:         true,
 		compute.OpTypeQuantizedGather:                true,

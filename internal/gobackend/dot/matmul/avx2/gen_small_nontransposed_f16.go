@@ -149,27 +149,45 @@ func avx2SmallFloat16NonTransposedAsm( //alt:f16
 
 	rowStrideBytes := rhsCrossSize * elemSize
 
+	var dummyOut [16]float32 //alt:f32|bf16|f16
+	//alt:f64  var dummyOut [8]float64
+	dummyPtr := unsafe.Pointer(&dummyOut[0])
+
 	for b := range batchCount {
 		bIdx := uintptr(batchStart + b)
 		lhsBase := unsafe.Add(lhsPtr, bIdx*lhsByteStride)
 		rhsBase := unsafe.Add(rhsPtr, bIdx*rhsByteStride)
 		outputBase := unsafe.Add(outputPtr, bIdx*outputByteStride)
 
-		row := 0
-		for ; row+3 < lhsCrossSize; row += 4 {
-			lRow0 := unsafe.Add(lhsBase, uintptr((row+0)*contractingSize)*elemSize)
-			lRow1 := unsafe.Add(lhsBase, uintptr((row+1)*contractingSize)*elemSize)
-			lRow2 := unsafe.Add(lhsBase, uintptr((row+2)*contractingSize)*elemSize)
-			lRow3 := unsafe.Add(lhsBase, uintptr((row+3)*contractingSize)*elemSize)
+		for row := 0; row < lhsCrossSize; row += 4 {
+			remRows := lhsCrossSize - row
+			r0Idx := row
+			r1Idx := min(row+1, lhsCrossSize-1)
+			r2Idx := min(row+2, lhsCrossSize-1)
+			r3Idx := min(row+3, lhsCrossSize-1)
+
+			lRow0 := unsafe.Add(lhsBase, uintptr(r0Idx*contractingSize)*elemSize)
+			lRow1 := unsafe.Add(lhsBase, uintptr(r1Idx*contractingSize)*elemSize)
+			lRow2 := unsafe.Add(lhsBase, uintptr(r2Idx*contractingSize)*elemSize)
+			lRow3 := unsafe.Add(lhsBase, uintptr(r3Idx*contractingSize)*elemSize)
 
 			col := 0
 			// 4 rows x 16 cols tile //alt:f32|bf16|f16
 			for ; col+15 < rhsCrossSize; col += 16 { //alt:f32|bf16|f16
 				rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)                                //alt:f32|bf16|f16
 				outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
-				outRow1 := unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
-				outRow2 := unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
-				outRow3 := unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				outRow1 := dummyPtr                                                                 //alt:f32|bf16|f16
+				outRow2 := dummyPtr                                                                 //alt:f32|bf16|f16
+				outRow3 := dummyPtr                                                                 //alt:f32|bf16|f16
+				if remRows > 1 {                                                                    //alt:f32|bf16|f16
+					outRow1 = unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				} //alt:f32|bf16|f16
+				if remRows > 2 { //alt:f32|bf16|f16
+					outRow2 = unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				} //alt:f32|bf16|f16
+				if remRows > 3 { //alt:f32|bf16|f16
+					outRow3 = unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				} //alt:f32|bf16|f16
 
 				//alt:f32 avx2SmallNonTransposedTile4x16Float32Asm(
 				//alt:bf16  avx2SmallNonTransposedTile4x16BFloat16Asm(
@@ -185,9 +203,18 @@ func avx2SmallFloat16NonTransposedAsm( //alt:f16
 			for ; col+7 < rhsCrossSize; col += 8 { //alt:f32|bf16|f16
 				rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)                                //alt:f32|bf16|f16
 				outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
-				outRow1 := unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
-				outRow2 := unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
-				outRow3 := unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				outRow1 := dummyPtr                                                                 //alt:f32|bf16|f16
+				outRow2 := dummyPtr                                                                 //alt:f32|bf16|f16
+				outRow3 := dummyPtr                                                                 //alt:f32|bf16|f16
+				if remRows > 1 {                                                                    //alt:f32|bf16|f16
+					outRow1 = unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				} //alt:f32|bf16|f16
+				if remRows > 2 { //alt:f32|bf16|f16
+					outRow2 = unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				} //alt:f32|bf16|f16
+				if remRows > 3 { //alt:f32|bf16|f16
+					outRow3 = unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
+				} //alt:f32|bf16|f16
 
 				//alt:f32 avx2SmallNonTransposedTile4x8Float32Asm(
 				//alt:bf16  avx2SmallNonTransposedTile4x8BFloat16Asm(
@@ -203,9 +230,18 @@ func avx2SmallFloat16NonTransposedAsm( //alt:f16
 			//alt:f64  for ; col+7 < rhsCrossSize; col += 8 {
 			//alt:f64  rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:f64  outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
-			//alt:f64  outRow1 := unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)
-			//alt:f64  outRow2 := unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)
-			//alt:f64  outRow3 := unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  outRow1 := dummyPtr
+			//alt:f64  outRow2 := dummyPtr
+			//alt:f64  outRow3 := dummyPtr
+			//alt:f64  if remRows > 1 {
+			//alt:f64  outRow1 = unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  }
+			//alt:f64  if remRows > 2 {
+			//alt:f64  outRow2 = unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  }
+			//alt:f64  if remRows > 3 {
+			//alt:f64  outRow3 = unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  }
 			//alt:f64
 			//alt:f64  avx2SmallNonTransposedTile4x8Float64Asm(
 			//alt:f64  lRow0, lRow1, lRow2, lRow3,
@@ -219,9 +255,18 @@ func avx2SmallFloat16NonTransposedAsm( //alt:f16
 			//alt:f64  for ; col+3 < rhsCrossSize; col += 4 {
 			//alt:f64  rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:f64  outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
-			//alt:f64  outRow1 := unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)
-			//alt:f64  outRow2 := unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)
-			//alt:f64  outRow3 := unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  outRow1 := dummyPtr
+			//alt:f64  outRow2 := dummyPtr
+			//alt:f64  outRow3 := dummyPtr
+			//alt:f64  if remRows > 1 {
+			//alt:f64  outRow1 = unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  }
+			//alt:f64  if remRows > 2 {
+			//alt:f64  outRow2 = unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  }
+			//alt:f64  if remRows > 3 {
+			//alt:f64  outRow3 = unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)
+			//alt:f64  }
 			//alt:f64
 			//alt:f64  avx2SmallNonTransposedTile4x4Float64Asm(
 			//alt:f64  lRow0, lRow1, lRow2, lRow3,
@@ -231,7 +276,7 @@ func avx2SmallFloat16NonTransposedAsm( //alt:f16
 			//alt:f64  outRow0, outRow1, outRow2, outRow3)
 			//alt:f64  }
 
-			// Remainder columns for these 4 rows
+			// Remainder columns for these up to 4 rows
 			for ; col < rhsCrossSize; col++ {
 				var s0, s1, s2, s3 float32 //alt:f32|bf16|f16
 				//alt:f64  var s0, s1, s2, s3 float64
@@ -269,37 +314,18 @@ func avx2SmallFloat16NonTransposedAsm( //alt:f16
 				}
 				*(*float32)(unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)) = s0 //alt:f32|bf16|f16
 				//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)) = s0
-				*(*float32)(unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)) = s1 //alt:f32|bf16|f16
-				//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)) = s1
-				*(*float32)(unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)) = s2 //alt:f32|bf16|f16
-				//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)) = s2
-				*(*float32)(unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)) = s3 //alt:f32|bf16|f16
-				//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)) = s3
-			}
-		}
-
-		// Remainder rows
-		for ; row < lhsCrossSize; row++ {
-			lRow := unsafe.Add(lhsBase, uintptr(row*contractingSize)*elemSize)
-			for col := range rhsCrossSize {
-				var s float32 //alt:f32|bf16|f16
-				//alt:f64  var s float64
-				for k := range contractingSize {
-					kOffset := uintptr(k) * elemSize
-					//alt:f32 lVal := *(*float32)(unsafe.Add(lRow, kOffset))
-					//alt:bf16  lVal := (*(*bfloat16.BFloat16)(unsafe.Add(lRow, kOffset))).Float32()
-					lVal := (*(*float16.Float16)(unsafe.Add(lRow, kOffset))).Float32() //alt:f16
-					//alt:f64  lVal := *(*float64)(unsafe.Add(lRow, kOffset))
-
-					//alt:f32 rVal := *(*float32)(unsafe.Add(rhsBase, uintptr(k*rhsCrossSize+col)*elemSize))
-					//alt:bf16  rVal := (*(*bfloat16.BFloat16)(unsafe.Add(rhsBase, uintptr(k*rhsCrossSize+col)*elemSize))).Float32()
-					rVal := (*(*float16.Float16)(unsafe.Add(rhsBase, uintptr(k*rhsCrossSize+col)*elemSize))).Float32() //alt:f16
-					//alt:f64  rVal := *(*float64)(unsafe.Add(rhsBase, uintptr(k*rhsCrossSize+col)*elemSize))
-
-					s += lVal * rVal
+				if remRows > 1 {
+					*(*float32)(unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)) = s1 //alt:f32|bf16|f16
+					//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr((row+1)*rhsCrossSize+col)*outputElemSize)) = s1
 				}
-				*(*float32)(unsafe.Add(outputBase, uintptr(row*rhsCrossSize+col)*outputElemSize)) = s //alt:f32|bf16|f16
-				//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr(row*rhsCrossSize+col)*outputElemSize)) = s
+				if remRows > 2 {
+					*(*float32)(unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)) = s2 //alt:f32|bf16|f16
+					//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr((row+2)*rhsCrossSize+col)*outputElemSize)) = s2
+				}
+				if remRows > 3 {
+					*(*float32)(unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)) = s3 //alt:f32|bf16|f16
+					//alt:f64  *(*float64)(unsafe.Add(outputBase, uintptr((row+3)*rhsCrossSize+col)*outputElemSize)) = s3
+				}
 			}
 		}
 	}
