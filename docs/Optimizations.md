@@ -1080,6 +1080,58 @@ Benchmarking a 200-iteration counted `While` loop (`for i := 0; i < 200; i += 1 
 | `1024` | `1,441.2 ns/iter` | **`255.6 ns/iter`** | **`5.64×`** | `29.2 → 3.1` | `1,220 → 57 B` | `124.9 ns/iter` |
 | `65536` | `3,397.7 ns/iter` | **`2,101.1 ns/iter`** | **`1.62×`** | `29.2 → 3.1` | `2,521 → 1,352 B` | `1,960.1 ns/iter` |
 
+---
+
+## SLANet-plus (`While` Loop, Small Non-Transposed MatMul `M < 4`, `ArgMax`/`FusedTopK`, and Loop-Invariant Code Motion) (2026-12-20)
+
+### Benchmark Setup (Fair Warmed-Up Measurement)
+Benchmarking `ms://RapidAI/RapidTable` (`slanet-plus.onnx`, PaddleOCR table-structure recognition: CNN backbone + opset-14 `Loop` GRU/attention decoder) on **AMD Ryzen 9 9950X3D (16 cores, AVX-512 / AVX2)** comparing pure warmed-up `exec.Call` (`go` backend) vs pure warmed-up `session.Run` (ORT 1.32.0 CPU), with 3 warmup runs and 20 timed iterations (`batch=1`, `batch=2`) / 10 timed iterations (`batch=16`):
+- `batch1_488`: `[1, 3, 488, 488]` → `[1, 10, 8]` + `[1, 10, 50]` (9 decoder loop iterations)
+- `batch2_488`: `[2, 3, 488, 488]` → `[2, 18, 8]` + `[2, 18, 50]` (17 decoder loop iterations)
+- `batch16_488`: `[16, 3, 488, 488]` → `[16, 103, 8]` + `[16, 103, 50]` (102 decoder loop iterations)
+
+*(Note: `onnx-gomlx/modeltests` previously made `slanet-plus` look much slower on `go` (`83.5 ms`) because its `Infer` column measures cold execution including double static graph compilation `~49 ms` + input RNG generation `~6.9 ms` + file I/O, whereas ORT benchmarks measure warmed-up `session.Run`.)*
+
+### Step-by-Step Bottlenecks & Changes
+
+#### Step A: AVX-512 & AVX2 Small Non-Transposed MatMul Remainder Rows (`M % 4 != 0`)
+- **Bottleneck**: `avx512SmallFloat32NonTransposedAsm` (`internal/gobackend/dot/matmul/avx512/small_nontransposed.go`) and `avx2SmallFloat32NonTransposedAsm` (`.../avx2/small_nontransposed.go`) — and their generated `bf16`/`f16`/`f64` variants — only executed the 4-row SIMD ASM microkernels for `row+3 < lhsCrossSize`. Any remainder rows (`M % 4 != 0`, i.e. 100% of `M ∈ {1, 2, 3}`) fell into a scalar, single-threaded, cache-hostile `for col { for k { rhs[k*N+col] } }` loop (~3.5 GFLOP/s; `[2,256]×[256,768]` took `223 µs`).
+- **Change**: Routed partial row blocks (`remRows ∈ {1, 2, 3}`) through the existing 4-row SIMD ASM tiles (`4×64`/`4×16` AVX-512, `4×16`/`4×8` AVX2, `4×32`/`4×8` and `4×8`/`4×4` for `f64`) by clamping input row pointers (`min(row+r, M-1)`) and writing unused output rows to a stack `dummyOut` buffer (matching `neon/small_nontransposed.go` and `avx512/small_transposed.go`). Regenerated `gen_small_nontransposed_{bf16,f16,f64}.go`.
+- **Gain (isolated `DotGeneral`, `go:ops_sequential`)**: `batch1_488` `3.09 ms → 0.65 ms` (**`4.75×`**), `batch2_488` `10.96 ms → 1.60 ms` (**`6.85×`**). End-to-end `batch2_488` dropped `22.08 ms → 16.33–16.71 ms` on AVX-512 (`24.36 ms → 18.93 ms` on AVX2).
+
+#### Step B: Direct `ArgMinMax` in `onnx-gomlx` + Native `FusedTopK` in `gobackend`
+- **Bottleneck**: `onnx-gomlx`'s `convertArgMinMax` (`onnx-gomlx/internal/onnxgomlx/ops/ranking.go`) lowered ONNX `ArgMax`/`ArgMin` via `graph.TopK(operand, 1, axis)`, and `gobackend` lacked `FusedTopK`, causing `TopK` to fall back to closure-based `SortFunc`. On `batch16_488` (102 loop steps), this executed **521,659 scalar `GreaterThan` closure calls per inference** (`157.9 ms`, >60% of total runtime; `3.36 ms` on `batch2_488`).
+- **Change**:
+  - Updated `onnx-gomlx` `convertArgMinMax` to lower directly to `graph.ArgMax`/`graph.ArgMin` (`compute.OpTypeArgMinMax`, natively supported across `go`, `xla`, `onnx`, and `cuda` with matching first-index tie-breaking) plus `InsertAxes` when `keepdims=1`.
+  - Implemented native `FusedTopK` in `gobackend` (`internal/gobackend/fusedops/topk.go`, enabled `compute.OpTypeFusedTopK` in `capabilities.go`), supporting all sortable dtypes (`ints`, `uints`, `floats`, `Float16`, `BFloat16`), dynamic shapes, NaN-last / lower-index tie-breaking, O(N) `k=1` scan, insertion-sorted stack buffer for `k <= 16`, bounded heap for `k*4 < N`, and parallelization over slices.
+- **Gain**: `batch16_488` dropped **`252.22 ms → 157.20 ms`** (**`-95.0 ms` / `1.60×`**, AVX2 `287.62 ms → 193.19 ms`), `batch2_488` dropped **`16.71 ms → 14.04 ms`** (beating ORT CPU `15.45 ms`), `batch1_488` dropped to **`7.49 ms`** (min `5.80 ms`).
+
+#### Step C: `While` Pass-Through State Elimination & Loop-Invariant Code Motion (`WhileLoopInvariantMotion`)
+- **Bottleneck**: `paddle2onnx` passes 18 constant weights and the CNN feature map (`transpose_0.tmp_0`) through the `Loop` as unchanged pass-through state variables (`body.Outputs[i] == body.Parameters[i]`). Inside the loop body, three expensive loop-invariant ops (`MatMul.0 [B,256,96]×[96,256]`, `Transpose(gru_cell_0.w_1 [768,256])`, `Transpose(gru_cell_0.w_0 [768,146])`) were recomputed on every iteration (9× / 17× / 102×; totaling `~21 ms/iter` in `batch16_488`).
+- **Change**: Added `passes.WhileLoopInvariantMotion` (`internal/gobackend/passes/while_licm.go`, priority 110 — before fusion passes and `WhileCondOptimization`) and `Function.CompactUnusedCaptures()` (`internal/gobackend/closure.go`):
+  1. **Pass-through state elimination**: detects `body.Outputs[i] == body.Parameters[i]` (keeping `>= 1` state slot), rewires outer uses of `While` output `i` directly to `initialState[i]`, rewires inner `cond`/`body` (and nested closure) uses to `CapturedValue(initialState[i])`, and compacts the `While` state tuple (`32 → 14` states on `slanet-plus`).
+  2. **Loop-invariant code motion (LICM)**: after sorting `body`, marks pure non-trapping loop-invariant subgraphs in `body` (whose inputs are constants, captures, or other invariant ops), hoists the transitive closure feeding invariant frontier nodes into `parentFn` before `While` (processing innermost closures first so nested loops propagate outward), rewires `body` to capture the hoisted results, and compacts unused captures.
+- **Gain**: All 3 invariant ops (`MatMul.0`, `Transpose.2`, `Transpose.4`) now execute **once** instead of 9×/17×/102× (`~21 ms → <0.2 ms` in `batch16_488`). End-to-end `batch16_488` dropped **`157.20 ms → 141.25 ms`** (AVX2 `193.19 ms → 174.32 ms`), `batch2_488` dropped **`14.04 ms → 13.46 ms`**, `batch1_488` dropped **`7.49 ms → 6.51 ms`** (min `4.34 ms`).
+
+### Cumulative Results (`slanet-plus.onnx`, Ryzen 9 9950X3D, warmed-up median latency)
+
+#### AVX-512 (`go` default, `parallelism=16`) vs ORT 1.32.0 CPU
+
+| Case | Baseline (`go`) | After A (Small MatMul) | After A+B (`ArgMax`/`TopK`) | **After A+B+C (`WhileLICM`)** | Total Speedup | ORT 1.32.0 CPU | **`go` vs ORT** |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | :---: |
+| `batch1_488` (9 steps) | `6.95–9.18 ms` *(seq `11.79 ms`)* | `7.93 ms` *(seq `9.07 ms`)* | `7.49 ms` *(min `5.80 ms`)* | **`6.51 ms`** *(min `4.34 ms`)* | **`1.4–1.8×`** | `8.59 ms` | **`1.32×` faster** |
+| `batch2_488` (17 steps) | `22.08 ms` *(seq `27.73 ms`)* | `16.71 ms` *(seq `18.35 ms`)* | `14.04 ms` | **`13.46 ms`** *(min `12.91 ms`)* | **`1.64×`** | `15.45 ms` | **`1.15×` faster** |
+| `batch16_488` (102 steps) | `252.43 ms` | `252.22 ms` | `157.20 ms` | **`141.25 ms`** *(min `135.95 ms`)* | **`1.79×`** | `200.11 ms` | **`1.42×` faster** |
+
+#### AVX2 (`GOMLX_GO_SIMD_AVX512=0`) vs ORT 1.32.0 CPU
+
+| Case | Baseline (AVX2) | After A | After A+B | **After A+B+C** | Total Speedup | ORT 1.32.0 CPU | **`go` (AVX2) vs ORT** |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | :---: |
+| `batch1_488` (9 steps) | `10.67 ms` | `9.48 ms` | `8.92 ms` | **`8.39 ms`** | **`1.27×`** | `8.59 ms` | **`1.02×` faster** |
+| `batch2_488` (17 steps) | `24.36 ms` | `18.93 ms` | `16.92 ms` | **`15.47 ms`** | **`1.57×`** | `15.45 ms` | **`1.00×` (parity)** |
+| `batch16_488` (102 steps) | `288.44 ms` | `287.62 ms` | `193.19 ms` | **`174.32 ms`** | **`1.65×`** | `200.11 ms` | **`1.15×` faster** |
+
+
 
 
 

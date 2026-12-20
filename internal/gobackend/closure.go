@@ -88,6 +88,56 @@ func (n *Node) CaptureIndex() (int, bool) {
 	return int(idx), ok
 }
 
+// CompactUnusedCaptures drops captured values that are not reachable from f.Outputs
+// (walking Inputs and CapturedInputs) and renumbers the remaining OpTypeCapturedValue
+// nodes in place. Returns true if any captures were removed.
+func (f *Function) CompactUnusedCaptures() bool {
+	if len(f.CapturedLocalNodes) == 0 {
+		return false
+	}
+	visited := make([]bool, len(f.Nodes))
+	usedCap := make([]bool, len(f.CapturedLocalNodes))
+	var visit func(n *Node)
+	visit = func(n *Node) {
+		if n == nil || n.Function != f || n.Index < 0 || n.Index >= len(f.Nodes) || visited[n.Index] {
+			return
+		}
+		visited[n.Index] = true
+		if idx, ok := n.CaptureIndex(); ok && idx >= 0 && idx < len(usedCap) {
+			usedCap[idx] = true
+		}
+		for _, in := range n.Inputs {
+			visit(in)
+		}
+		for _, capGroup := range n.CapturedInputs {
+			for _, in := range capGroup {
+				visit(in)
+			}
+		}
+	}
+	for _, out := range f.Outputs {
+		visit(out)
+	}
+
+	newParent := make([]*Node, 0, len(f.CapturedParentNodes))
+	newLocal := make([]*Node, 0, len(f.CapturedLocalNodes))
+	for i, local := range f.CapturedLocalNodes {
+		if !usedCap[i] {
+			continue
+		}
+		newIdx := len(newLocal)
+		local.Data = capturedNodeData(newIdx)
+		newParent = append(newParent, f.CapturedParentNodes[i])
+		newLocal = append(newLocal, local)
+	}
+	if len(newLocal) == len(f.CapturedLocalNodes) {
+		return false
+	}
+	f.CapturedParentNodes = newParent
+	f.CapturedLocalNodes = newLocal
+	return true
+}
+
 // ValidateClosure validates that a compute.Function is a compiled closure of the current function.
 func (f *Function) ValidateClosure(opName, closureName string, closure compute.Function) (*Function, error) {
 	fn, ok := closure.(*Function)
