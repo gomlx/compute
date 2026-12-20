@@ -251,6 +251,96 @@ func execFusedAttentionQKVProjection(backend *gobackend.Backend, node *gobackend
 	return []*gobackend.Buffer{qBuf, kBuf, vBuf}, nil
 }
 
+func qkvSplitOutputWithBias[T float32 | float64](
+	backend *gobackend.Backend,
+	tmp, qFlat, kFlat, vFlat, biasQ, biasK, biasV []T,
+	lhsCrossSize, qDim, kvDim int,
+) {
+	totalOut := qDim + 2*kvDim
+	copyAdd := func(dst, src, bias []T) {
+		if bias == nil {
+			copy(dst, src)
+			return
+		}
+		for i, v := range src {
+			dst[i] = v + bias[i]
+		}
+	}
+	processRows := func(rowStart, rowEnd int) {
+		for r := rowStart; r < rowEnd; r++ {
+			src := tmp[r*totalOut : (r+1)*totalOut]
+			copyAdd(qFlat[r*qDim:(r+1)*qDim], src[:qDim], biasQ)
+			copyAdd(kFlat[r*kvDim:(r+1)*kvDim], src[qDim:qDim+kvDim], biasK)
+			copyAdd(vFlat[r*kvDim:(r+1)*kvDim], src[qDim+kvDim:], biasV)
+		}
+	}
+	const minElemsPerWorker = 32 * 1024
+	totalElems := lhsCrossSize * totalOut
+	if lhsCrossSize > 1 && totalElems >= 2*minElemsPerWorker && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+		rowsPerWorker := max(1, (minElemsPerWorker+totalOut-1)/totalOut)
+		if lhsCrossSize > rowsPerWorker {
+			backend.Scheduler.ParallelizeChunks(lhsCrossSize, rowsPerWorker, processRows)
+			return
+		}
+	}
+	processRows(0, lhsCrossSize)
+}
+
+func qkvSplitOutputWithBiasHalf[T float16.Float16 | bfloat16.BFloat16](
+	backend *gobackend.Backend,
+	tmpF32 []float32,
+	qFlat, kFlat, vFlat []T,
+	biasQ, biasK, biasV []float32,
+	lhsCrossSize, qDim, kvDim int,
+	fromF32 func([]T, []float32),
+) {
+	totalOut := qDim + 2*kvDim
+	addBiasInPlace := func(vals, bias []float32) {
+		if bias == nil {
+			return
+		}
+		for i, b := range bias {
+			vals[i] += b
+		}
+	}
+	if lhsCrossSize == 1 {
+		qSrc := tmpF32[:qDim]
+		kSrc := tmpF32[qDim : qDim+kvDim]
+		vSrc := tmpF32[qDim+kvDim : totalOut]
+		addBiasInPlace(qSrc, biasQ)
+		addBiasInPlace(kSrc, biasK)
+		addBiasInPlace(vSrc, biasV)
+		gobackend.ParallelConvertSlice(backend, qFlat, qSrc, fromF32)
+		gobackend.ParallelConvertSlice(backend, kFlat, kSrc, fromF32)
+		gobackend.ParallelConvertSlice(backend, vFlat, vSrc, fromF32)
+		return
+	}
+	processRows := func(rowStart, rowEnd int) {
+		for r := rowStart; r < rowEnd; r++ {
+			src := tmpF32[r*totalOut : (r+1)*totalOut]
+			qSrc := src[:qDim]
+			kSrc := src[qDim : qDim+kvDim]
+			vSrc := src[qDim+kvDim:]
+			addBiasInPlace(qSrc, biasQ)
+			addBiasInPlace(kSrc, biasK)
+			addBiasInPlace(vSrc, biasV)
+			fromF32(qFlat[r*qDim:(r+1)*qDim], qSrc)
+			fromF32(kFlat[r*kvDim:(r+1)*kvDim], kSrc)
+			fromF32(vFlat[r*kvDim:(r+1)*kvDim], vSrc)
+		}
+	}
+	const minElemsPerWorker = 16 * 1024
+	totalElems := lhsCrossSize * totalOut
+	if totalElems >= 2*minElemsPerWorker && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+		rowsPerWorker := max(1, (minElemsPerWorker+totalOut-1)/totalOut)
+		if lhsCrossSize > rowsPerWorker {
+			backend.Scheduler.ParallelizeChunks(lhsCrossSize, rowsPerWorker, processRows)
+			return
+		}
+	}
+	processRows(0, lhsCrossSize)
+}
+
 func qkvSplitWeights[T any](wFlat, splitFlat []T, inFeatures, qDim, kvDim int) (wQ, wK, wV []T) {
 	wQ = splitFlat[:inFeatures*qDim]
 	wK = splitFlat[inFeatures*qDim : inFeatures*(qDim+kvDim)]
@@ -376,6 +466,37 @@ func qkvExecMatmul[T float32 | float64](
 			&dot.NodeData{RHSConstantData: cc.kConstData},
 			&dot.NodeData{RHSConstantData: cc.vConstData},
 		)
+	}
+
+	// When wQKV is a runtime parameter/captured weight (not a pre-packable constant) and
+	// M < K, run a single combined matmul x @ wQKV [M, K] x [K, qDim+2*kvDim] and split the
+	// smaller [M, qDim+2*kvDim] output with bias inline, avoiding copying the full [K, totalOut]
+	// weight matrix on every call and enabling a single parallel wave across all QKV columns.
+	if lhsCrossSize < inFeatures {
+		totalOut := qDim + 2*kvDim
+		totalElems := lhsCrossSize * totalOut
+		var stackTmp [4096]T
+		var tmp []T
+		if totalElems <= len(stackTmp) {
+			tmp = stackTmp[:totalElems]
+		} else {
+			tmpBuf, err := backend.GetBuffer(shapes.Make(xBuf.RawShape.DType, totalElems))
+			if err != nil {
+				return err
+			}
+			defer backend.PutBuffer(tmpBuf)
+			tmp = tmpBuf.Flat.([]T)
+		}
+		if err := matmul.ExecuteWithEpilogue(
+			backend, dot.LayoutNonTransposed,
+			xFlat, wQKVBuf.Flat.([]T),
+			1, lhsCrossSize, totalOut, inFeatures,
+			tmp, matmul.Epilogue[T]{},
+		); err != nil {
+			return err
+		}
+		qkvSplitOutputWithBias(backend, tmp, qFlat, kFlat, vFlat, biasQ, biasK, biasV, lhsCrossSize, qDim, kvDim)
+		return nil
 	}
 
 	splitBuf, err := backend.GetBuffer(wQKVBuf.RawShape)
@@ -557,6 +678,19 @@ func qkvExecMatmulHalf[T float16.Float16 | bfloat16.BFloat16](
 			&dot.NodeData{RHSConstantData: cc.kConstData},
 			&dot.NodeData{RHSConstantData: cc.vConstData},
 		)
+	}
+
+	if lhsCrossSize < inFeatures {
+		if err := matmul.ExecuteWithEpilogue(
+			backend, dot.LayoutNonTransposed,
+			xFlat, wQKVBuf.Flat.([]T),
+			1, lhsCrossSize, totalOutDim, inFeatures,
+			tmpF32, matmul.Epilogue[float32]{},
+		); err != nil {
+			return err
+		}
+		qkvSplitOutputWithBiasHalf(backend, tmpF32, qFlat, kFlat, vFlat, biasQ, biasK, biasV, lhsCrossSize, qDim, kvDim, fromF32)
+		return nil
 	}
 
 	splitBuf, err := backend.GetBuffer(wQKVBuf.RawShape)

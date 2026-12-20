@@ -1169,6 +1169,28 @@ Benchmarking `opendatalab/MinerU-4_models_onnx` (`MFR/pp_formulanet_plus_m/PP-Fo
   - End-to-end `static`: `batch1_384` **`156.01 ms → 150.82 ms`** (`min 145.43 ms`, `-5.2 ms`), `batch2_384` **`199.77 ms → 194.44 ms`** (`min 184.24 ms`, `-5.3 ms`), total **`355.78 ms → 345.26 ms`** (`1.31×` vs ORT).
   - End-to-end `dynamic`: `batch1_384` **`164.16 ms → 162.85 ms`**, `batch2_384` **`210.08 ms → 209.62 ms`**, total **`374.23 ms → 372.47 ms`** (`1.41×` vs ORT).
 
+### Step 3: ONNX Subgraph Fusion (`ConvertSubGraph`) + `FusedAttentionQKVProjection` Runtime-Weight Fast Path & Tile-Aligned Small MatMul Chunking
+- **Bottleneck**:
+  1. `onnx-gomlx`'s fusion pass (`detectFusionPatterns`) only ran on the root `GraphProto`, skipping all `Loop` and `If` subgraph bodies (including the entire 6-layer MBart autoregressive decoder loop in `PP-FormulaNet_plus-M`, leaving `q/k/v_proj`, `MatMul+Add` dense layers, and 6-op decomposed `GELU` unfused).
+  2. Enabling subgraph fusion immediately exposed three `gobackend` bottlenecks affecting all runtime `Parameter`/`CapturedValue` models:
+     - **`FusedAttentionQKVProjection` (`fusedops/attentionqkv.go`)**: when `wQKV` is a runtime parameter/captured variable (`wConstantData == nil`), `qkvExecMatmul` / `qkvExecMatmulHalf` copied the entire `[K, qDim+2*kvDim]` weight matrix (`3 MiB × 690 calls = 2.07 GB` over 5 runs) single-threaded via `qkvSplitWeights` on every call before running 3 separate matmuls — causing an initial **+22 ms regression** (`batch1_384` `150.8 → 173.0 ms`, `FusedAttentionQKVProjection` `132.9 ms` wall / `164.5 ms` CPU).
+     - **`*LargeMulti*` (`dot/matmul/{avx512,avx2,neon}/large.go`)**: `ExecuteWithEpilogue` bypassed `router.go` for fused dense layers with bias/activation and lacked Step 1's `narrowMNoPack` bypass, causing unpacked narrow-`M` (`M <= 4`) `FusedDense`/`FusedMultiDense` layers above `SmallMatMulSizeThreshold` to re-pack RHS weights on every call.
+     - **Unaligned column chunking (`dot/matmul/{avx512,avx2,neon}/small.go`)**: `ParallelizeChunks(rhsCrossSize, colsPerWorker, ...)` split `N` at arbitrary non-tile boundaries (e.g., `1536 / 16 = 96` on `wQKV`, forcing `64 + 16 + 16` = 3 K-passes per worker instead of 1–2; and `50000 / 16 = 3125` on `lm_head`, shifting 15/16 workers off 64B cache-line alignment).
+- **Change**:
+  - **`onnx-gomlx`** (`internal/onnxgomlx/{onnxgomlx,fusion,graph,variables}.go`, `fusion/subgraph_test.go`):
+    - Added recursive subgraph fusion detection (`Model.SubGraphFusions`) across `Loop`/`If` subgraphs, honoring input/initializer shadowing, marking subgraph outputs as externally consumed, promoting synthesized `__fused_wQKV_*` initializers used by selected candidates to `rootGraph.Initializer` (and retaining them in `FreeUnusedVariables`), capturing fusion external inputs in `PrepareSubGraphCaptures`, and dispatching subgraph fusions in `ConvertSubGraph`.
+  - **`compute`** (`internal/gobackend/fusedops/attentionqkv.go`, `fusedops/fusedops_test.go`, `dot/matmul/{avx512,avx2,neon}/{large,small}.go` + generated `bf16`/`f16`/`f64` variants):
+    - In `qkvExecMatmul` / `qkvExecMatmulHalf`, when `wConstantData == nil && lhsCrossSize < inFeatures`, execute ONE combined `x @ wQKV` (`[M, K] × [K, qDim+2*kvDim]`) matmul (reusing a stack buffer for small `M*totalOut <= 4096`, or `tmpF32` for half-precision) and split the smaller `[M, totalOut]` output with fused bias addition (`qkvSplitOutputWithBias` / `qkvSplitOutputWithBiasHalf`), eliminating `qkvSplitWeights` completely.
+    - Added `narrowMNoPack` to `{avx512,avx2,neon}/large.go` (`*LargeMulti*`) matching `router.go`.
+    - Aligned column-parallel small matmul chunking in `{avx512,avx2,neon}/small.go` over `numTiles = ceil(rhsCrossSize / colAlign)` so every worker starts on an exact tile boundary (`64`/`32` AVX-512, `32`/`16` AVX2, `16`/`8` NEON).
+    - Verified with `-race` on AVX-512 (`galactica`), native AVX2 (`wallabi`), and Apple M6 ARM64 NEON+SME (`pea`).
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)**:
+  - `FusedAttentionQKVProjection` dropped **`132.9 ms → 44.9 ms`** (**`2.96×` faster**); total executed ops over 5 runs dropped **`126,515 → 116,430`** (`-10,085` dispatches) and sum-of-ops dropped **`854.7 ms → 786.0 ms`** (`-8.0%`).
+  - End-to-end `go` `static`: `batch1_384` **`150.82 ms → 149.76 ms`** (`min 145.12 ms`), `batch2_384` **`194.44 ms → 191.72 ms`** (`min 182.90 ms`), total **`345.26 ms → 341.48 ms`** (`1.30×` vs ORT).
+  - End-to-end `go` `dynamic`: `batch1_384` **`162.85 ms → 162.18 ms`** (`min 156.46 ms`), `batch2_384` **`209.62 ms → 208.57 ms`**, total **`372.47 ms → 370.74 ms`** (`1.41×` vs ORT).
+  - End-to-end `cuda` `static` (RTX 5090): `batch1_384` **`56.51 ms → 55.65 ms`**, `batch2_384` **`60.49 ms → 59.03 ms`**, total **`117.00 ms → 114.68 ms`**.
+
+
 
 
 

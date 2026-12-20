@@ -1,6 +1,9 @@
 ## Next
 
 - 2026-12-20:
+  - `internal/gobackend/fusedops`, `internal/gobackend/dot/matmul/{avx512,avx2,neon}`:
+    - Optimized `FusedAttentionQKVProjection` (`fusedops/attentionqkv.go`, `fusedops/fusedops_test.go`) for runtime parameter/captured weights (`wConstantData == nil`): when `M < K`, runs a single combined `x @ wQKV` matmul and splits the smaller `[M, qDim+2*kvDim]` output with inline bias addition across `Float32`, `Float64`, `Float16`, and `BFloat16`, eliminating per-call single-threaded `qkvSplitWeights` weight copies (`2.96×` faster `FusedAttentionQKVProjection` on `PP-FormulaNet_plus-M`).
+    - Propagated narrow-`M` zero-pack routing (`narrowMNoPack`) to `{avx512,avx2,neon}/large.go` (`*LargeMulti*`) so unpacked narrow-`M` `FusedDense`/`FusedMultiDense` layers avoid per-call RHS packing, and aligned column-parallel small matmul chunking in `{avx512,avx2,neon}/small.go` to exact `colAlign` tile boundaries (`PP-FormulaNet_plus-M` static total median `345.3 → 341.5 ms`; see `docs/Optimizations.md`).
   - `internal/gobackend`, `internal/gobackend/conv`, `gobackend`:
     - Added 64-byte-aligned per-node NCHWc packed-kernel caching for `OpTypeParameter` / `OpTypeCapturedValue` weights (`internal/gobackend/conv/nchwc.go`, `nchwc_pass.go`) backed by `Buffer.Version()` / `Buffer.IsShared()` tracking (`buffers.go`, `activation_arena.go`): non-shared buffers validate in `O(1)`, while `NewSharedBuffer` weights verify a parallelized `hash/maphash` digest so external in-place mutations always invalidate cleanly (`TestConvNCHWcParamKernelCacheInvalidation` in `gobackend/conv_nchwc_test.go`; eliminates per-inference NCHWc kernel re-packing on `PP-FormulaNet_plus-M`, cutting static total median `355.8 → 345.3 ms`).
   - `internal/gobackend/dot/matmul/{avx512,avx2,neon}`:

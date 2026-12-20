@@ -1,11 +1,14 @@
 package fusedops
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/testutil"
@@ -238,5 +241,210 @@ func TestConcurrentLayerNormFallbackAndConstantCaching(t *testing.T) {
 				t.Fatalf("iter %d worker %d output mismatch:\n%s", iter, w, diff)
 			}
 		}
+	}
+}
+
+func TestQKVProjectionParameterWeights(t *testing.T) {
+	b, err := NewBackend()
+	if err != nil {
+		t.Fatalf("NewBackend: %+v", err)
+	}
+	defer b.Finalize()
+
+	type testCase struct {
+		name      string
+		m, k      int
+		qDim      int
+		kvDim     int
+		withBias  bool
+		dtype     dtypes.DType
+		tolerance float64
+	}
+	cases := []testCase{
+		// M < K fast path (combined x @ wQKV + output split/bias).
+		{name: "f32_m1_bias", m: 1, k: 64, qDim: 64, kvDim: 32, withBias: true, dtype: dtypes.Float32, tolerance: 1e-4},
+		{name: "f32_m2_nobias", m: 2, k: 64, qDim: 64, kvDim: 64, withBias: false, dtype: dtypes.Float32, tolerance: 1e-4},
+		{name: "f32_m8_bias", m: 8, k: 64, qDim: 96, kvDim: 48, withBias: true, dtype: dtypes.Float32, tolerance: 1e-4},
+		{name: "f64_m2_bias", m: 2, k: 32, qDim: 32, kvDim: 16, withBias: true, dtype: dtypes.Float64, tolerance: 1e-10},
+		{name: "f16_m1_bias", m: 1, k: 64, qDim: 64, kvDim: 32, withBias: true, dtype: dtypes.Float16, tolerance: 5e-2},
+		{name: "f16_m4_bias", m: 4, k: 64, qDim: 48, kvDim: 24, withBias: true, dtype: dtypes.Float16, tolerance: 5e-2},
+		{name: "bf16_m1_bias", m: 1, k: 64, qDim: 64, kvDim: 32, withBias: true, dtype: dtypes.BFloat16, tolerance: 2e-1},
+		{name: "bf16_m4_nobias", m: 4, k: 64, qDim: 64, kvDim: 32, withBias: false, dtype: dtypes.BFloat16, tolerance: 2e-1},
+		// M >= K fallback path (weight split + Multi-RHS).
+		{name: "f32_m32_ge_k16_bias", m: 32, k: 16, qDim: 32, kvDim: 16, withBias: true, dtype: dtypes.Float32, tolerance: 1e-4},
+		{name: "bf16_m24_ge_k16_bias", m: 24, k: 16, qDim: 32, kvDim: 16, withBias: true, dtype: dtypes.BFloat16, tolerance: 2e-1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			totalOut := tc.qDim + 2*tc.kvDim
+			xF32 := make([]float32, tc.m*tc.k)
+			for i := range xF32 {
+				xF32[i] = float32((i%9)-4) * 0.25
+			}
+			wF32 := make([]float32, tc.k*totalOut)
+			for i := range wF32 {
+				wF32[i] = float32((i%7)-3) * 0.125
+			}
+			bqF32 := make([]float32, tc.qDim)
+			bkF32 := make([]float32, tc.kvDim)
+			bvF32 := make([]float32, tc.kvDim)
+			if tc.withBias {
+				for i := range bqF32 {
+					bqF32[i] = float32(i%5-2) * 0.1
+				}
+				for i := range bkF32 {
+					bkF32[i] = float32(i%5-1) * -0.1
+					bvF32[i] = float32(i%7-3) * 0.05
+				}
+			}
+
+			// Compute reference in float64.
+			refQ := make([]float64, tc.m*tc.qDim)
+			refK := make([]float64, tc.m*tc.kvDim)
+			refV := make([]float64, tc.m*tc.kvDim)
+			for r := range tc.m {
+				for c := range tc.qDim {
+					var sum float64
+					for kk := range tc.k {
+						sum += float64(xF32[r*tc.k+kk]) * float64(wF32[kk*totalOut+c])
+					}
+					if tc.withBias {
+						sum += float64(bqF32[c])
+					}
+					refQ[r*tc.qDim+c] = sum
+				}
+				for c := range tc.kvDim {
+					var sumK, sumV float64
+					for kk := range tc.k {
+						sumK += float64(xF32[r*tc.k+kk]) * float64(wF32[kk*totalOut+tc.qDim+c])
+						sumV += float64(xF32[r*tc.k+kk]) * float64(wF32[kk*totalOut+tc.qDim+tc.kvDim+c])
+					}
+					if tc.withBias {
+						sumK += float64(bkF32[c])
+						sumV += float64(bvF32[c])
+					}
+					refK[r*tc.kvDim+c] = sumK
+					refV[r*tc.kvDim+c] = sumV
+				}
+			}
+
+			makeBuf := func(vals []float32, dims ...int) compute.Buffer {
+				s := shapes.Make(tc.dtype, dims...)
+				var flat any
+				switch tc.dtype {
+				case dtypes.Float32:
+					flat = vals
+				case dtypes.Float64:
+					out := make([]float64, len(vals))
+					for i, v := range vals {
+						out[i] = float64(v)
+					}
+					flat = out
+				case dtypes.Float16:
+					out := make([]float16.Float16, len(vals))
+					for i, v := range vals {
+						out[i] = float16.FromFloat32(v)
+					}
+					flat = out
+				case dtypes.BFloat16:
+					out := make([]bfloat16.BFloat16, len(vals))
+					for i, v := range vals {
+						out[i] = bfloat16.FromFloat32(v)
+					}
+					flat = out
+				default:
+					t.Fatalf("unexpected dtype %s", tc.dtype)
+				}
+				buf, err := b.BufferFromFlatData(0, flat, s)
+				if err != nil {
+					t.Fatalf("BufferFromFlatData: %+v", err)
+				}
+				t.Cleanup(func() { _ = buf.Finalize() })
+				return buf
+			}
+
+			readF64 := func(buf compute.Buffer, n int) []float64 {
+				out := make([]float64, n)
+				switch tc.dtype {
+				case dtypes.Float32:
+					tmp := make([]float32, n)
+					_ = buf.ToFlatData(tmp)
+					for i, v := range tmp {
+						out[i] = float64(v)
+					}
+				case dtypes.Float64:
+					_ = buf.ToFlatData(out)
+				case dtypes.Float16:
+					tmp := make([]float16.Float16, n)
+					_ = buf.ToFlatData(tmp)
+					for i, v := range tmp {
+						out[i] = float64(v.Float32())
+					}
+				case dtypes.BFloat16:
+					tmp := make([]bfloat16.BFloat16, n)
+					_ = buf.ToFlatData(tmp)
+					for i, v := range tmp {
+						out[i] = float64(v.Float32())
+					}
+				}
+				return out
+			}
+
+			builder := b.Builder(fmt.Sprintf("qkv_param_%s", tc.name))
+			fn := builder.Main()
+			xP, err := fn.Parameter("x", shapes.Make(tc.dtype, tc.m, tc.k), nil)
+			if err != nil {
+				t.Fatalf("Parameter x: %+v", err)
+			}
+			wP, err := fn.Parameter("w", shapes.Make(tc.dtype, tc.k, totalOut), nil)
+			if err != nil {
+				t.Fatalf("Parameter w: %+v", err)
+			}
+			params := []compute.Buffer{
+				makeBuf(xF32, tc.m, tc.k),
+				makeBuf(wF32, tc.k, totalOut),
+			}
+			var bqP, bkP, bvP compute.Value
+			if tc.withBias {
+				bqP, _ = fn.Parameter("bq", shapes.Make(tc.dtype, tc.qDim), nil)
+				bkP, _ = fn.Parameter("bk", shapes.Make(tc.dtype, tc.kvDim), nil)
+				bvP, _ = fn.Parameter("bv", shapes.Make(tc.dtype, tc.kvDim), nil)
+				params = append(params, makeBuf(bqF32, tc.qDim), makeBuf(bkF32, tc.kvDim), makeBuf(bvF32, tc.kvDim))
+			}
+			qOut, kOut, vOut, err := fn.FusedAttentionQKVProjection(xP, wP, bqP, bkP, bvP, tc.qDim, tc.kvDim)
+			if err != nil {
+				t.Fatalf("FusedAttentionQKVProjection: %+v", err)
+			}
+			if err := fn.Return([]compute.Value{qOut, kOut, vOut}, nil); err != nil {
+				t.Fatalf("Return: %+v", err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer exec.Finalize()
+
+			donate := make([]bool, len(params))
+			outs, err := exec.Execute(params, donate, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			for _, o := range outs {
+				defer func(buf compute.Buffer) { _ = buf.Finalize() }(o)
+			}
+			gotQ := readF64(outs[0], tc.m*tc.qDim)
+			gotK := readF64(outs[1], tc.m*tc.kvDim)
+			gotV := readF64(outs[2], tc.m*tc.kvDim)
+			if ok, diff := testutil.IsInDelta(refQ, gotQ, tc.tolerance); !ok {
+				t.Errorf("Q mismatch:\n%s", diff)
+			}
+			if ok, diff := testutil.IsInDelta(refK, gotK, tc.tolerance); !ok {
+				t.Errorf("K mismatch:\n%s", diff)
+			}
+			if ok, diff := testutil.IsInDelta(refV, gotV, tc.tolerance); !ok {
+				t.Errorf("V mismatch:\n%s", diff)
+			}
+		})
 	}
 }

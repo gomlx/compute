@@ -1182,7 +1182,10 @@ func neonLargeMultiWithParamsBFloat16( //alt:bf16
 		}
 	}
 	flops := batchSize * lhsCrossSize * totalRHSCrossSize * contractingSize
-	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold)) {
+	const narrowMMinCols = 16 //alt:f32|bf16|f16
+	//alt:f64  const narrowMMinCols = 8
+	narrowMNoPack := NEONUseAsm && batchSize == 1 && lhsCrossSize <= 4 && minRHSCrossSize >= narrowMMinCols
+	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && (flops < matmul.SmallMatMulSizeThreshold || narrowMNoPack))) {
 		if batchSize == 1 && len(targets) > 1 && lhs != nil && backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
 			canParallelSmall := true
 			for i := range targets {
