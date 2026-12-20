@@ -1693,4 +1693,374 @@ func TestFunctions(t *testing.T, b compute.Backend) {
 			})
 		}
 	})
+
+	t.Run("DynamicCapturedTensors", func(t *testing.T) {
+		testutil.SkipIfMissingDynamicShapes(t, b)
+
+		t.Run("If", func(t *testing.T) {
+			testutil.SkipIfMissing(t, b, compute.OpTypeIf)
+			testutil.SkipIfMissing(t, b, compute.OpTypeAdd)
+			testutil.SkipIfMissing(t, b, compute.OpTypeMul)
+
+			dynShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"batch", ""})
+			builder := b.Builder("test_if_dynamic_capture")
+			mainFn := builder.Main()
+
+			pred, err := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+			if err != nil {
+				t.Fatalf("Parameter(pred) failed: %+v", err)
+			}
+			x, err := mainFn.Parameter("x", dynShape, nil)
+			if err != nil {
+				t.Fatalf("Parameter(x) failed: %+v", err)
+			}
+
+			trueBranch, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure(true) failed: %+v", err)
+			}
+			tOut, err := trueBranch.Add(x, x)
+			if err != nil {
+				t.Fatalf("trueBranch.Add failed: %+v", err)
+			}
+			if err := trueBranch.Return([]compute.Value{tOut}, nil); err != nil {
+				t.Fatalf("trueBranch.Return failed: %+v", err)
+			}
+
+			falseBranch, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure(false) failed: %+v", err)
+			}
+			three, err := falseBranch.Constant([]float32{3})
+			if err != nil {
+				t.Fatalf("falseBranch.Constant failed: %+v", err)
+			}
+			fOut, err := falseBranch.Mul(x, three)
+			if err != nil {
+				t.Fatalf("falseBranch.Mul failed: %+v", err)
+			}
+			if err := falseBranch.Return([]compute.Value{fOut}, nil); err != nil {
+				t.Fatalf("falseBranch.Return failed: %+v", err)
+			}
+
+			ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("If with dynamic capture not implemented: %v", err)
+				}
+				t.Fatalf("If failed: %+v", err)
+			}
+			if err := mainFn.Return(ifOuts, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile If with dynamic capture not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			for _, tc := range []struct {
+				pred bool
+				x    [][]float32
+				want [][]float32
+			}{
+				{pred: true, x: [][]float32{{1, 2}, {3, 4}}, want: [][]float32{{2, 4}, {6, 8}}},
+				{pred: false, x: [][]float32{{1, 2}, {3, 4}}, want: [][]float32{{3, 6}, {9, 12}}},
+				{pred: true, x: [][]float32{{1, 2}, {3, 4}, {5, 6}}, want: [][]float32{{2, 4}, {6, 8}, {10, 12}}},
+				{pred: false, x: [][]float32{{1, 2}, {3, 4}, {5, 6}}, want: [][]float32{{3, 6}, {9, 12}, {15, 18}}},
+			} {
+				bp, err := testutil.ToBuffer(b, tc.pred)
+				if err != nil {
+					t.Fatalf("ToBuffer(pred) failed: %+v", err)
+				}
+				bx, err := testutil.ToBuffer(b, tc.x)
+				if err != nil {
+					_ = bp.Finalize()
+					t.Fatalf("ToBuffer(x) failed: %+v", err)
+				}
+				outs, err := exec.Execute([]compute.Buffer{bp, bx}, nil, 0)
+				_ = bp.Finalize()
+				_ = bx.Finalize()
+				if err != nil {
+					t.Fatalf("Execute(pred=%v, batch=%d) failed: %+v", tc.pred, len(tc.x), err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer failed: %+v", err)
+				}
+				if ok, diff := testutil.IsEqual(tc.want, got); !ok {
+					t.Errorf("If(pred=%v, batch=%d) mismatch:\n%s", tc.pred, len(tc.x), diff)
+				}
+			}
+		})
+
+		t.Run("While", func(t *testing.T) {
+			testutil.SkipIfMissing(t, b, compute.OpTypeWhile)
+			testutil.SkipIfMissing(t, b, compute.OpTypeDynamicDimensionSize)
+			testutil.SkipIfMissing(t, b, compute.OpTypeReduceSum)
+			testutil.SkipIfMissing(t, b, compute.OpTypeLessThan)
+			testutil.SkipIfMissing(t, b, compute.OpTypeAdd)
+
+			dynShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"batch", ""})
+			builder := b.Builder("test_while_dynamic_capture")
+			mainFn := builder.Main()
+
+			x, err := mainFn.Parameter("x", dynShape, nil)
+			if err != nil {
+				t.Fatalf("Parameter(x) failed: %+v", err)
+			}
+			initIter, err := mainFn.Constant([]int64{0})
+			if err != nil {
+				t.Fatalf("Constant(0) failed: %+v", err)
+			}
+			initAcc, err := mainFn.Constant([]float32{0})
+			if err != nil {
+				t.Fatalf("Constant(0.0) failed: %+v", err)
+			}
+
+			// Loop state is purely static (iter, acc); dynamic x enters only as a captured value.
+			cond, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure(cond) failed: %+v", err)
+			}
+			cIter, err := cond.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+			if err != nil {
+				t.Fatalf("cond.Parameter(iter) failed: %+v", err)
+			}
+			if _, err := cond.Parameter("acc", shapes.Make(dtypes.Float32), nil); err != nil {
+				t.Fatalf("cond.Parameter(acc) failed: %+v", err)
+			}
+			batchSize, err := cond.DynamicDimensionSize(x, 0)
+			if err != nil {
+				t.Fatalf("cond.DynamicDimensionSize failed: %+v", err)
+			}
+			cRes, err := cond.LessThan(cIter, batchSize)
+			if err != nil {
+				t.Fatalf("cond.LessThan failed: %+v", err)
+			}
+			if err := cond.Return([]compute.Value{cRes}, nil); err != nil {
+				t.Fatalf("cond.Return failed: %+v", err)
+			}
+
+			body, err := mainFn.Closure()
+			if err != nil {
+				t.Fatalf("Closure(body) failed: %+v", err)
+			}
+			bIter, err := body.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+			if err != nil {
+				t.Fatalf("body.Parameter(iter) failed: %+v", err)
+			}
+			bAcc, err := body.Parameter("acc", shapes.Make(dtypes.Float32), nil)
+			if err != nil {
+				t.Fatalf("body.Parameter(acc) failed: %+v", err)
+			}
+			sumX, err := body.ReduceSum(x, 0, 1)
+			if err != nil {
+				t.Fatalf("body.ReduceSum failed: %+v", err)
+			}
+			newAcc, err := body.Add(bAcc, sumX)
+			if err != nil {
+				t.Fatalf("body.Add(acc) failed: %+v", err)
+			}
+			one, err := body.Constant([]int64{1})
+			if err != nil {
+				t.Fatalf("body.Constant(1) failed: %+v", err)
+			}
+			newIter, err := body.Add(bIter, one)
+			if err != nil {
+				t.Fatalf("body.Add(iter) failed: %+v", err)
+			}
+			if err := body.Return([]compute.Value{newIter, newAcc}, nil); err != nil {
+				t.Fatalf("body.Return failed: %+v", err)
+			}
+
+			whileOuts, err := mainFn.While(cond, body, initIter, initAcc)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("While with dynamic capture not implemented: %v", err)
+				}
+				t.Fatalf("While failed: %+v", err)
+			}
+			if err := mainFn.Return(whileOuts, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile While with dynamic capture not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			for _, tc := range []struct {
+				x        [][]float32
+				wantIter int64
+				wantAcc  float32
+			}{
+				// batch=2: sum(x)=10, 2 iterations -> acc=20
+				{x: [][]float32{{1, 2}, {3, 4}}, wantIter: 2, wantAcc: 20},
+				// batch=3: sum(x)=21, 3 iterations -> acc=63
+				{x: [][]float32{{1, 2}, {3, 4}, {5, 6}}, wantIter: 3, wantAcc: 63},
+			} {
+				bx, err := testutil.ToBuffer(b, tc.x)
+				if err != nil {
+					t.Fatalf("ToBuffer(x) failed: %+v", err)
+				}
+				outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+				_ = bx.Finalize()
+				if err != nil {
+					t.Fatalf("Execute(batch=%d) failed: %+v", len(tc.x), err)
+				}
+				gotIter, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer(iter) failed: %+v", err)
+				}
+				gotAcc, err := testutil.FromBuffer(b, outs[1])
+				_ = outs[1].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer(acc) failed: %+v", err)
+				}
+				if ok, diff := testutil.IsEqual(tc.wantIter, gotIter); !ok {
+					t.Errorf("While(batch=%d) iter mismatch:\n%s", len(tc.x), diff)
+				}
+				if ok, diff := testutil.IsEqual(tc.wantAcc, gotAcc); !ok {
+					t.Errorf("While(batch=%d) acc mismatch:\n%s", len(tc.x), diff)
+				}
+			}
+		})
+
+		t.Run("Sort", func(t *testing.T) {
+			testutil.SkipIfMissing(t, b, compute.OpTypeSort)
+			testutil.SkipIfMissing(t, b, compute.OpTypeGather)
+			testutil.SkipIfMissing(t, b, compute.OpTypeReshape)
+			testutil.SkipIfMissing(t, b, compute.OpTypeAdd)
+			testutil.SkipIfMissing(t, b, compute.OpTypeLessThan)
+
+			nShape := shapes.MakeDynamic(dtypes.Int32, []int{shapes.DynamicDim}, []string{"n"})
+			mShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim}, []string{"m"})
+			builder := b.Builder("test_sort_dynamic_capture")
+			mainFn := builder.Main()
+
+			keys, err := mainFn.Parameter("keys", nShape, nil)
+			if err != nil {
+				t.Fatalf("Parameter(keys) failed: %+v", err)
+			}
+			scores, err := mainFn.Parameter("scores", mShape, nil)
+			if err != nil {
+				t.Fatalf("Parameter(scores) failed: %+v", err)
+			}
+
+			// Comparator has purely static scalar parameters and captures dynamic scores.
+			comp, err := mainFn.Closure()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Closure not implemented: %v", err)
+				}
+				t.Fatalf("Closure(comp) failed: %+v", err)
+			}
+			lhs, err := comp.Parameter("lhs", shapes.Make(dtypes.Int32), nil)
+			if err != nil {
+				t.Fatalf("comp.Parameter(lhs) failed: %+v", err)
+			}
+			rhs, err := comp.Parameter("rhs", shapes.Make(dtypes.Int32), nil)
+			if err != nil {
+				t.Fatalf("comp.Parameter(rhs) failed: %+v", err)
+			}
+			doubledScores, err := comp.Add(scores, scores)
+			if err != nil {
+				t.Fatalf("comp.Add(scores, scores) failed: %+v", err)
+			}
+			lhsIdx, err := comp.Reshape(lhs, 1)
+			if err != nil {
+				t.Fatalf("comp.Reshape(lhs) failed: %+v", err)
+			}
+			rhsIdx, err := comp.Reshape(rhs, 1)
+			if err != nil {
+				t.Fatalf("comp.Reshape(rhs) failed: %+v", err)
+			}
+			lhsVal, err := comp.Gather(doubledScores, lhsIdx, 0, nil, []int{0}, []int{0}, []int{1}, false)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Gather with dynamic operand in Sort comparator not implemented: %v", err)
+				}
+				t.Fatalf("comp.Gather(lhs) failed: %+v", err)
+			}
+			rhsVal, err := comp.Gather(doubledScores, rhsIdx, 0, nil, []int{0}, []int{0}, []int{1}, false)
+			if err != nil {
+				t.Fatalf("comp.Gather(rhs) failed: %+v", err)
+			}
+			lt, err := comp.LessThan(lhsVal, rhsVal)
+			if err != nil {
+				t.Fatalf("comp.LessThan failed: %+v", err)
+			}
+			if err := comp.Return([]compute.Value{lt}, nil); err != nil {
+				t.Fatalf("comp.Return failed: %+v", err)
+			}
+
+			sorted, err := mainFn.Sort(comp, 0, true, keys)
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Sort with dynamic capture not implemented: %v", err)
+				}
+				t.Fatalf("Sort failed: %+v", err)
+			}
+			if err := mainFn.Return(sorted, nil); err != nil {
+				t.Fatalf("mainFn.Return failed: %+v", err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				if compute.IsNotImplemented(err) {
+					t.Skipf("Compile Sort with dynamic capture not implemented: %v", err)
+				}
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			for _, tc := range []struct {
+				keys   []int32
+				scores []float32
+				want   []int32
+			}{
+				{keys: []int32{0, 1, 2, 3}, scores: []float32{10, 5, 1, 2}, want: []int32{2, 3, 1, 0}},
+				{keys: []int32{0, 1, 2, 3, 4}, scores: []float32{3, 9, 2, 7, 4, 1}, want: []int32{2, 0, 4, 3, 1}},
+				{keys: []int32{2, 0, 1}, scores: []float32{5, 1, 3}, want: []int32{1, 2, 0}},
+			} {
+				bk, err := testutil.ToBuffer(b, tc.keys)
+				if err != nil {
+					t.Fatalf("ToBuffer(keys) failed: %+v", err)
+				}
+				bs, err := testutil.ToBuffer(b, tc.scores)
+				if err != nil {
+					_ = bk.Finalize()
+					t.Fatalf("ToBuffer(scores) failed: %+v", err)
+				}
+				outs, err := exec.Execute([]compute.Buffer{bk, bs}, nil, 0)
+				_ = bk.Finalize()
+				_ = bs.Finalize()
+				if err != nil {
+					t.Fatalf("Execute(n=%d, m=%d) failed: %+v", len(tc.keys), len(tc.scores), err)
+				}
+				got, err := testutil.FromBuffer(b, outs[0])
+				_ = outs[0].Finalize()
+				if err != nil {
+					t.Fatalf("FromBuffer failed: %+v", err)
+				}
+				if ok, diff := testutil.IsEqual(tc.want, got); !ok {
+					t.Errorf("Sort(n=%d, m=%d) mismatch:\n%s", len(tc.keys), len(tc.scores), diff)
+				}
+			}
+		})
+	})
 }

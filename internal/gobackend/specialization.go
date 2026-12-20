@@ -44,34 +44,112 @@ func hasDynamicParameters(params []*Node) bool {
 	return false
 }
 
-// extractBindingsFromInputs extracts axis bindings by matching symbolic parameter
-// shapes against concrete input buffer shapes. Returns merged bindings across all
-// parameters, or an error if shapes are incompatible or bindings conflict.
-func extractBindingsFromInputs(params []*Node, inputs []*Buffer) (shapes.AxisBindings, error) {
-	bindings := make(shapes.AxisBindings)
-	for i, param := range params {
-		if !param.Shape.IsDynamic() {
+// extractBindingsFromNodes extracts axis bindings by matching symbolic node
+// shapes against concrete buffer shapes, merging into bindings (allocating it
+// lazily if nil). kind is used in error messages (e.g. "parameter" or "captured value").
+func extractBindingsFromNodes(bindings shapes.AxisBindings, nodes []*Node, buffers []*Buffer, kind string) (shapes.AxisBindings, error) {
+	for i, node := range nodes {
+		if !node.Shape.IsDynamic() {
 			continue
 		}
-		err := bindings.Extract(param.Shape, inputs[i].RawShape)
+		if buffers[i] == nil {
+			return nil, errors.Errorf("%s %d buffer is nil", kind, i)
+		}
+		if bindings == nil {
+			bindings = make(shapes.AxisBindings)
+		}
+		err := bindings.Extract(node.Shape, buffers[i].RawShape)
 		if err != nil {
-			paramName := ""
-			if pd, ok := param.Data.(*NodeParameter); ok {
-				paramName = pd.Name
+			if pd, ok := node.Data.(*NodeParameter); ok {
+				return nil, errors.WithMessagef(err, "%s %d %q", kind, i, pd.Name)
 			}
-			return nil, errors.WithMessagef(err, "parameter %d %q", i, paramName)
+			return nil, errors.WithMessagef(err, "%s %d", kind, i)
 		}
 	}
 	return bindings, nil
 }
 
-// createSpecialization builds a ShapeSpecialization for the given bindings.
-// It creates shallow copies of all nodes with shapes resolved, rewires
-// multiOutputsNodes pointers to the resolved copies, and recomputes
-// shape-dependent node.Data for operations that implement RecomputableNodeData.
-func (e *Executable) createSpecialization(bindings shapes.AxisBindings) (spec *ShapeSpecialization, err error) {
+// extractBindingsFromInputs extracts axis bindings by matching symbolic parameter
+// and captured-node shapes against concrete input buffer shapes. Returns merged
+// bindings across all parameters and captured values (or nil if none are dynamic),
+// or an error if shapes are incompatible or bindings conflict.
+func extractBindingsFromInputs(params []*Node, inputs []*Buffer, captured []*Node, capturedInputs []*Buffer) (shapes.AxisBindings, error) {
+	bindings, err := extractBindingsFromNodes(nil, params, inputs, "parameter")
+	if err != nil {
+		return nil, err
+	}
+	return extractBindingsFromNodes(bindings, captured, capturedInputs, "captured value")
+}
 
-	return specializeFunction(e.backend, e.builder.MainFn.Nodes, bindings)
+// initDynamicShapeInfo records whether fe has any dynamic parameters/captured inputs
+// and collects any dynamic axis variable names referenced by live nodes in fe that
+// are not directly defined by fe's parameters or captured nodes.
+func (fe *FunctionExecutable) initDynamicShapeInfo() {
+	boundAxes := make(map[string]struct{})
+	recordInputNode := func(node *Node) {
+		if node == nil || !node.Shape.IsDynamic() {
+			return
+		}
+		fe.hasDynamicInputs = true
+		for axis, dim := range node.Shape.Dimensions {
+			if dim == shapes.DynamicDim {
+				if name := node.Shape.AxisName(axis); name != "" {
+					boundAxes[name] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, p := range fe.Function.Parameters {
+		recordInputNode(p)
+	}
+	for _, c := range fe.Function.CapturedLocalNodes {
+		recordInputNode(c)
+	}
+
+	var unboundSet map[string]struct{}
+	recordUnboundFromShape := func(s shapes.Shape) {
+		if !s.IsDynamic() {
+			return
+		}
+		for axis, dim := range s.Dimensions {
+			if dim != shapes.DynamicDim {
+				continue
+			}
+			axisName := s.AxisName(axis)
+			if axisName == "" {
+				continue
+			}
+			if _, ok := boundAxes[axisName]; ok {
+				continue
+			}
+			for _, varName := range extractDynamicAxisVarNames(axisName) {
+				if _, ok := boundAxes[varName]; ok {
+					continue
+				}
+				if unboundSet == nil {
+					unboundSet = make(map[string]struct{})
+				}
+				if _, seen := unboundSet[varName]; !seen {
+					unboundSet[varName] = struct{}{}
+					fe.unboundDynamicAxes = append(fe.unboundDynamicAxes, varName)
+				}
+			}
+		}
+	}
+
+	for nodeIdx := range fe.NumNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		node := fe.Function.Nodes[nodeIdx]
+		if node == nil {
+			continue
+		}
+		recordUnboundFromShape(node.Shape)
+		for _, outShape := range node.MultiOutputsShapes {
+			recordUnboundFromShape(outShape)
+		}
+	}
 }
 
 func specializeFunction(backend *Backend, origNodes []*Node, bindings shapes.AxisBindings) (spec *ShapeSpecialization, err error) {
@@ -188,16 +266,16 @@ func anyInputHasDynamicDims(n *Node, resolvedNodes []*Node) bool {
 
 // getOrCreateSpecialization returns a cached specialization for the given bindings,
 // creating one if it doesn't exist. Thread-safe via sync.Map.
-func (e *Executable) getOrCreateSpecialization(bindings shapes.AxisBindings) (*ShapeSpecialization, error) {
+func (fe *FunctionExecutable) getOrCreateSpecialization(backend *Backend, bindings shapes.AxisBindings) (*ShapeSpecialization, error) {
 	key := bindings.Key()
-	if spec, ok := e.specializations.Load(key); ok {
+	if spec, ok := fe.specializations.Load(key); ok {
 		return spec.(*ShapeSpecialization), nil
 	}
-	newSpec, err := e.createSpecialization(bindings)
+	newSpec, err := specializeFunction(backend, fe.Function.Nodes, bindings)
 	if err != nil {
 		return nil, err
 	}
-	actual, _ := e.specializations.LoadOrStore(key, newSpec)
+	actual, _ := fe.specializations.LoadOrStore(key, newSpec)
 	return actual.(*ShapeSpecialization), nil
 }
 

@@ -2092,3 +2092,725 @@ func TestFunctionRecompileAfterOptimize(t *testing.T) {
 		t.Fatalf("mismatch:\n%s", diff)
 	}
 }
+
+// TestClosureDynamicCapturedBindings verifies that closures (If, While, Sort, and nested
+// closures) bind dynamic dimensions from CapturedLocalNodes as well as Parameters (and
+// inherit parent specialization bindings for unbound dynamic axes).
+func TestClosureDynamicCapturedBindings(t *testing.T) {
+	t.Run("If_CapturedDynamicTensorWithIota", func(t *testing.T) {
+		dynShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"batch", ""})
+		builder := backend.Builder("test_if_captured_dynamic_iota")
+		mainFn := builder.Main()
+
+		pred, err := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+		if err != nil {
+			t.Fatalf("Parameter(pred): %+v", err)
+		}
+		x, err := mainFn.Parameter("x", dynShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(x): %+v", err)
+		}
+
+		// trueBranch captures x and uses Iota with dynamic axis "batch" (no direct dynamic input on Iota).
+		trueBranch, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(true): %+v", err)
+		}
+		tIota, err := trueBranch.Iota(dynShape, 0)
+		if err != nil {
+			t.Fatalf("trueBranch.Iota: %+v", err)
+		}
+		tOut, err := trueBranch.Add(x, tIota)
+		if err != nil {
+			t.Fatalf("trueBranch.Add: %+v", err)
+		}
+		if err := trueBranch.Return([]compute.Value{tOut}, nil); err != nil {
+			t.Fatalf("trueBranch.Return: %+v", err)
+		}
+
+		// falseBranch does NOT capture x, testing parent-binding inheritance for unbound "batch".
+		falseBranch, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(false): %+v", err)
+		}
+		fIota, err := falseBranch.Iota(dynShape, 0)
+		if err != nil {
+			t.Fatalf("falseBranch.Iota: %+v", err)
+		}
+		ten, err := falseBranch.Constant([]float32{10})
+		if err != nil {
+			t.Fatalf("falseBranch.Constant: %+v", err)
+		}
+		fOut, err := falseBranch.Mul(fIota, ten)
+		if err != nil {
+			t.Fatalf("falseBranch.Mul: %+v", err)
+		}
+		if err := falseBranch.Return([]compute.Value{fOut}, nil); err != nil {
+			t.Fatalf("falseBranch.Return: %+v", err)
+		}
+
+		ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+		if err != nil {
+			t.Fatalf("If: %+v", err)
+		}
+		if err := mainFn.Return(ifOuts, nil); err != nil {
+			t.Fatalf("mainFn.Return: %+v", err)
+		}
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		cases := []struct {
+			pred  bool
+			batch int
+			xData []float32
+			want  []float32
+		}{
+			{pred: true, batch: 2, xData: []float32{1, 2, 3, 4}, want: []float32{1, 2, 4, 5}},
+			{pred: false, batch: 2, xData: []float32{1, 2, 3, 4}, want: []float32{0, 0, 10, 10}},
+			{pred: true, batch: 3, xData: []float32{10, 20, 30, 40, 50, 60}, want: []float32{10, 20, 31, 41, 52, 62}},
+			{pred: false, batch: 3, xData: []float32{10, 20, 30, 40, 50, 60}, want: []float32{0, 0, 10, 10, 20, 20}},
+			{pred: true, batch: 0, xData: []float32{}, want: []float32{}},
+			{pred: false, batch: 0, xData: []float32{}, want: []float32{}},
+		}
+		for _, tc := range cases {
+			pBuf := makeBuffer(t, shapes.Make(dtypes.Bool), []bool{tc.pred})
+			xBuf := makeBuffer(t, shapes.Make(dtypes.Float32, tc.batch, 2), tc.xData)
+			outs, err := exec.Execute([]compute.Buffer{pBuf, xBuf}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute(pred=%v, batch=%d): %+v", tc.pred, tc.batch, err)
+			}
+			gotBuf := outs[0].(*gobackend.Buffer)
+			wantShape := shapes.Make(dtypes.Float32, tc.batch, 2)
+			if !gotBuf.RawShape.EqualDimensions(wantShape) {
+				t.Fatalf("pred=%v batch=%d shape: got %s, want %s", tc.pred, tc.batch, gotBuf.RawShape, wantShape)
+			}
+			if ok, diff := testutil.IsEqual(tc.want, gotBuf.Flat.([]float32)); !ok {
+				t.Errorf("pred=%v batch=%d mismatch:\n%s", tc.pred, tc.batch, diff)
+			}
+			_ = outs[0].Finalize()
+			_ = pBuf.Finalize()
+			_ = xBuf.Finalize()
+		}
+	})
+
+	t.Run("If_CapturedDataDependentNonZero", func(t *testing.T) {
+		builder := backend.Builder("test_if_captured_nonzero")
+		mainFn := builder.Main()
+
+		pred, err := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+		if err != nil {
+			t.Fatalf("Parameter(pred): %+v", err)
+		}
+		mask, err := mainFn.Parameter("mask", shapes.Make(dtypes.Float32, 5), nil)
+		if err != nil {
+			t.Fatalf("Parameter(mask): %+v", err)
+		}
+		nz, err := mainFn.NonZero(mask, compute.NonZeroConfig{})
+		if err != nil {
+			t.Fatalf("NonZero: %+v", err)
+		}
+		nzShape, err := mainFn.Shape(nz)
+		if err != nil {
+			t.Fatalf("Shape(nz): %+v", err)
+		}
+
+		// mainFn has NO dynamic parameters (spec == nil in mainFn), so trueBranch must bind
+		// NonZero's generated axis solely from CapturedLocalNodes.
+		trueBranch, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(true): %+v", err)
+		}
+		tIota, err := trueBranch.Iota(nzShape, 0)
+		if err != nil {
+			t.Fatalf("trueBranch.Iota: %+v", err)
+		}
+		tOut, err := trueBranch.Add(nz, tIota)
+		if err != nil {
+			t.Fatalf("trueBranch.Add: %+v", err)
+		}
+		if err := trueBranch.Return([]compute.Value{tOut}, nil); err != nil {
+			t.Fatalf("trueBranch.Return: %+v", err)
+		}
+
+		falseBranch, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(false): %+v", err)
+		}
+		two, err := falseBranch.Constant([]int64{2})
+		if err != nil {
+			t.Fatalf("falseBranch.Constant: %+v", err)
+		}
+		fOut, err := falseBranch.Mul(nz, two)
+		if err != nil {
+			t.Fatalf("falseBranch.Mul: %+v", err)
+		}
+		if err := falseBranch.Return([]compute.Value{fOut}, nil); err != nil {
+			t.Fatalf("falseBranch.Return: %+v", err)
+		}
+
+		ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+		if err != nil {
+			t.Fatalf("If: %+v", err)
+		}
+		if err := mainFn.Return(ifOuts, nil); err != nil {
+			t.Fatalf("mainFn.Return: %+v", err)
+		}
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		cases := []struct {
+			pred bool
+			mask []float32
+			want []int64
+		}{
+			{pred: true, mask: []float32{0, 1, 0, 5, 0}, want: []int64{1 + 0, 3 + 1}},
+			{pred: false, mask: []float32{0, 1, 0, 5, 0}, want: []int64{2, 6}},
+			{pred: true, mask: []float32{1, 2, 0, 4, 5}, want: []int64{0 + 0, 1 + 1, 3 + 2, 4 + 3}},
+			{pred: true, mask: []float32{0, 0, 0, 0, 0}, want: []int64{}},
+		}
+		for _, tc := range cases {
+			pBuf := makeBuffer(t, shapes.Make(dtypes.Bool), []bool{tc.pred})
+			mBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 5), tc.mask)
+			outs, err := exec.Execute([]compute.Buffer{pBuf, mBuf}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute(pred=%v, mask=%v): %+v", tc.pred, tc.mask, err)
+			}
+			gotBuf := outs[0].(*gobackend.Buffer)
+			if ok, diff := testutil.IsEqual(tc.want, gotBuf.Flat.([]int64)); !ok {
+				t.Errorf("pred=%v mask=%v mismatch:\n%s", tc.pred, tc.mask, diff)
+			}
+			_ = outs[0].Finalize()
+			_ = pBuf.Finalize()
+			_ = mBuf.Finalize()
+		}
+	})
+
+	t.Run("While_StaticStateWithCapturedDynamicTensor", func(t *testing.T) {
+		dynShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"batch", ""})
+		builder := backend.Builder("test_while_static_state_dynamic_capture")
+		mainFn := builder.Main()
+
+		x, err := mainFn.Parameter("x", dynShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(x): %+v", err)
+		}
+		initIter, err := mainFn.Constant([]int64{0})
+		if err != nil {
+			t.Fatalf("Constant(0): %+v", err)
+		}
+		initAcc, err := mainFn.Constant([]float32{0})
+		if err != nil {
+			t.Fatalf("Constant(0.0): %+v", err)
+		}
+
+		// cond: loop while iter < batch (state params are purely static scalars; x is captured).
+		cond, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(cond): %+v", err)
+		}
+		cIter, err := cond.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+		if err != nil {
+			t.Fatalf("cond.Parameter(iter): %+v", err)
+		}
+		if _, err := cond.Parameter("acc", shapes.Make(dtypes.Float32), nil); err != nil {
+			t.Fatalf("cond.Parameter(acc): %+v", err)
+		}
+		batchSize, err := cond.DynamicDimensionSize(x, 0)
+		if err != nil {
+			t.Fatalf("cond.DynamicDimensionSize: %+v", err)
+		}
+		cRes, err := cond.LessThan(cIter, batchSize)
+		if err != nil {
+			t.Fatalf("cond.LessThan: %+v", err)
+		}
+		if err := cond.Return([]compute.Value{cRes}, nil); err != nil {
+			t.Fatalf("cond.Return: %+v", err)
+		}
+
+		// body: state params are purely static scalars; uses Iota(dynShape, 0) + captured x.
+		body, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(body): %+v", err)
+		}
+		bIter, err := body.Parameter("iter", shapes.Make(dtypes.Int64), nil)
+		if err != nil {
+			t.Fatalf("body.Parameter(iter): %+v", err)
+		}
+		bAcc, err := body.Parameter("acc", shapes.Make(dtypes.Float32), nil)
+		if err != nil {
+			t.Fatalf("body.Parameter(acc): %+v", err)
+		}
+		bIota, err := body.Iota(dynShape, 0)
+		if err != nil {
+			t.Fatalf("body.Iota: %+v", err)
+		}
+		summed, err := body.Add(x, bIota)
+		if err != nil {
+			t.Fatalf("body.Add(x, iota): %+v", err)
+		}
+		total, err := body.ReduceSum(summed, 0, 1)
+		if err != nil {
+			t.Fatalf("body.ReduceSum: %+v", err)
+		}
+		newAcc, err := body.Add(bAcc, total)
+		if err != nil {
+			t.Fatalf("body.Add(acc, total): %+v", err)
+		}
+		one, err := body.Constant([]int64{1})
+		if err != nil {
+			t.Fatalf("body.Constant(1): %+v", err)
+		}
+		newIter, err := body.Add(bIter, one)
+		if err != nil {
+			t.Fatalf("body.Add(iter, 1): %+v", err)
+		}
+		if err := body.Return([]compute.Value{newIter, newAcc}, nil); err != nil {
+			t.Fatalf("body.Return: %+v", err)
+		}
+
+		whileOuts, err := mainFn.While(cond, body, initIter, initAcc)
+		if err != nil {
+			t.Fatalf("While: %+v", err)
+		}
+		if err := mainFn.Return(whileOuts, nil); err != nil {
+			t.Fatalf("mainFn.Return: %+v", err)
+		}
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		// For batch=2, x=[[1,2],[3,4]], iota=[[0,0],[1,1]] -> sum(x+iota)=12, 2 iterations -> acc=24.
+		// For batch=3, x=[[1,1],[1,1],[1,1]], iota=[[0,0],[1,1],[2,2]] -> sum(x+iota)=12, 3 iterations -> acc=36.
+		// For batch=0 -> 0 iterations -> acc=0.
+		cases := []struct {
+			batch    int
+			xData    []float32
+			wantIter int64
+			wantAcc  float32
+		}{
+			{batch: 2, xData: []float32{1, 2, 3, 4}, wantIter: 2, wantAcc: 24},
+			{batch: 3, xData: []float32{1, 1, 1, 1, 1, 1}, wantIter: 3, wantAcc: 36},
+			{batch: 0, xData: []float32{}, wantIter: 0, wantAcc: 0},
+		}
+		for _, tc := range cases {
+			xBuf := makeBuffer(t, shapes.Make(dtypes.Float32, tc.batch, 2), tc.xData)
+			outs, err := exec.Execute([]compute.Buffer{xBuf}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute(batch=%d): %+v", tc.batch, err)
+			}
+			gotIter := outs[0].(*gobackend.Buffer).Flat.([]int64)[0]
+			gotAcc := outs[1].(*gobackend.Buffer).Flat.([]float32)[0]
+			if gotIter != tc.wantIter || gotAcc != tc.wantAcc {
+				t.Errorf("batch=%d: got (iter=%d, acc=%v), want (iter=%d, acc=%v)",
+					tc.batch, gotIter, gotAcc, tc.wantIter, tc.wantAcc)
+			}
+			_ = outs[0].Finalize()
+			_ = outs[1].Finalize()
+			_ = xBuf.Finalize()
+		}
+	})
+
+	t.Run("While_DynamicStateAndDifferentCapturedDynamicAxis", func(t *testing.T) {
+		batchShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"batch", ""})
+		kShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"k", ""})
+
+		builder := backend.Builder("test_while_two_dynamic_axes")
+		mainFn := builder.Main()
+
+		initState, err := mainFn.Parameter("state", batchShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(state): %+v", err)
+		}
+		extra, err := mainFn.Parameter("extra", kShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(extra): %+v", err)
+		}
+		initIter, err := mainFn.Constant([]int32{0})
+		if err != nil {
+			t.Fatalf("Constant(0): %+v", err)
+		}
+
+		cond, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(cond): %+v", err)
+		}
+		cIter, err := cond.Parameter("iter", shapes.Make(dtypes.Int32), nil)
+		if err != nil {
+			t.Fatalf("cond.Parameter(iter): %+v", err)
+		}
+		if _, err := cond.Parameter("state", batchShape, nil); err != nil {
+			t.Fatalf("cond.Parameter(state): %+v", err)
+		}
+		two, err := cond.Constant([]int32{2})
+		if err != nil {
+			t.Fatalf("cond.Constant(2): %+v", err)
+		}
+		cRes, err := cond.LessThan(cIter, two)
+		if err != nil {
+			t.Fatalf("cond.LessThan: %+v", err)
+		}
+		if err := cond.Return([]compute.Value{cRes}, nil); err != nil {
+			t.Fatalf("cond.Return: %+v", err)
+		}
+
+		body, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(body): %+v", err)
+		}
+		bIter, err := body.Parameter("iter", shapes.Make(dtypes.Int32), nil)
+		if err != nil {
+			t.Fatalf("body.Parameter(iter): %+v", err)
+		}
+		bState, err := body.Parameter("state", batchShape, nil)
+		if err != nil {
+			t.Fatalf("body.Parameter(state): %+v", err)
+		}
+		// Requires "k" bound from CapturedLocalNodes and "batch" bound from Parameters.
+		iotaK, err := body.Iota(kShape, 0)
+		if err != nil {
+			t.Fatalf("body.Iota(kShape): %+v", err)
+		}
+		extraPlusIota, err := body.Add(extra, iotaK)
+		if err != nil {
+			t.Fatalf("body.Add(extra, iotaK): %+v", err)
+		}
+		extraTotal, err := body.ReduceSum(extraPlusIota, 0, 1)
+		if err != nil {
+			t.Fatalf("body.ReduceSum: %+v", err)
+		}
+		newState, err := body.Add(bState, extraTotal)
+		if err != nil {
+			t.Fatalf("body.Add(state, extraTotal): %+v", err)
+		}
+		one, err := body.Constant([]int32{1})
+		if err != nil {
+			t.Fatalf("body.Constant(1): %+v", err)
+		}
+		newIter, err := body.Add(bIter, one)
+		if err != nil {
+			t.Fatalf("body.Add(iter, 1): %+v", err)
+		}
+		if err := body.Return([]compute.Value{newIter, newState}, nil); err != nil {
+			t.Fatalf("body.Return: %+v", err)
+		}
+
+		whileOuts, err := mainFn.While(cond, body, initIter, initState)
+		if err != nil {
+			t.Fatalf("While: %+v", err)
+		}
+		if err := mainFn.Return([]compute.Value{whileOuts[1]}, nil); err != nil {
+			t.Fatalf("mainFn.Return: %+v", err)
+		}
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		// extra=[[1,1],[2,2]], iotaK=[[0,0],[1,1]] -> sum=8 -> 2 iterations adds 16 to every element of state.
+		sBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 3, 2), []float32{0, 1, 2, 3, 4, 5})
+		eBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 2, 2), []float32{1, 1, 2, 2})
+		outs, err := exec.Execute([]compute.Buffer{sBuf, eBuf}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		got := outs[0].(*gobackend.Buffer).Flat.([]float32)
+		want := []float32{16, 17, 18, 19, 20, 21}
+		if ok, diff := testutil.IsEqual(want, got); !ok {
+			t.Errorf("mismatch:\n%s", diff)
+		}
+		_ = outs[0].Finalize()
+		_ = sBuf.Finalize()
+		_ = eBuf.Finalize()
+	})
+
+	t.Run("Sort_ComparatorCapturingDynamicTensor", func(t *testing.T) {
+		nShape := shapes.MakeDynamic(dtypes.Int32, []int{shapes.DynamicDim}, []string{"n"})
+		mShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim}, []string{"m"})
+
+		builder := backend.Builder("test_sort_captured_dynamic")
+		mainFn := builder.Main()
+
+		keys, err := mainFn.Parameter("keys", nShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(keys): %+v", err)
+		}
+		scores, err := mainFn.Parameter("scores", mShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(scores): %+v", err)
+		}
+
+		// Comparator has scalar parameters only, and captures dynamic scores.
+		comp, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(comp): %+v", err)
+		}
+		lhs, err := comp.Parameter("lhs", shapes.Make(dtypes.Int32), nil)
+		if err != nil {
+			t.Fatalf("comp.Parameter(lhs): %+v", err)
+		}
+		rhs, err := comp.Parameter("rhs", shapes.Make(dtypes.Int32), nil)
+		if err != nil {
+			t.Fatalf("comp.Parameter(rhs): %+v", err)
+		}
+		// Use Iota(mShape, 0) + scores to require CapturedLocalNodes binding of "m".
+		mIota, err := comp.Iota(mShape, 0)
+		if err != nil {
+			t.Fatalf("comp.Iota: %+v", err)
+		}
+		adjScores, err := comp.Add(scores, mIota)
+		if err != nil {
+			t.Fatalf("comp.Add: %+v", err)
+		}
+		lhsIdx, err := comp.Reshape(lhs, 1)
+		if err != nil {
+			t.Fatalf("comp.Reshape(lhs): %+v", err)
+		}
+		rhsIdx, err := comp.Reshape(rhs, 1)
+		if err != nil {
+			t.Fatalf("comp.Reshape(rhs): %+v", err)
+		}
+		lhsVal, err := comp.Gather(adjScores, lhsIdx, 0, nil, []int{0}, []int{0}, []int{1}, false)
+		if err != nil {
+			t.Fatalf("comp.Gather(lhs): %+v", err)
+		}
+		rhsVal, err := comp.Gather(adjScores, rhsIdx, 0, nil, []int{0}, []int{0}, []int{1}, false)
+		if err != nil {
+			t.Fatalf("comp.Gather(rhs): %+v", err)
+		}
+		cmp, err := comp.LessThan(lhsVal, rhsVal)
+		if err != nil {
+			t.Fatalf("comp.LessThan: %+v", err)
+		}
+		if err := comp.Return([]compute.Value{cmp}, nil); err != nil {
+			t.Fatalf("comp.Return: %+v", err)
+		}
+
+		sorted, err := mainFn.Sort(comp, 0, true, keys)
+		if err != nil {
+			t.Fatalf("Sort: %+v", err)
+		}
+		if err := mainFn.Return(sorted, nil); err != nil {
+			t.Fatalf("mainFn.Return: %+v", err)
+		}
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		// scores=[10, 5, 1, 2], mIota=[0, 1, 2, 3] -> adjScores=[10, 6, 3, 5] -> sorted keys: [2, 3, 1, 0].
+		kBuf := makeBuffer(t, shapes.Make(dtypes.Int32, 4), []int32{0, 1, 2, 3})
+		scBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 4), []float32{10, 5, 1, 2})
+		outs, err := exec.Execute([]compute.Buffer{kBuf, scBuf}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		got := outs[0].(*gobackend.Buffer).Flat.([]int32)
+		want := []int32{2, 3, 1, 0}
+		if ok, diff := testutil.IsEqual(want, got); !ok {
+			t.Errorf("Sort mismatch:\n%s", diff)
+		}
+		_ = outs[0].Finalize()
+		_ = kBuf.Finalize()
+		_ = scBuf.Finalize()
+	})
+
+	t.Run("NestedClosures_WhileInsideIfWithDynamicCapture", func(t *testing.T) {
+		dynShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"batch", ""})
+		builder := backend.Builder("test_nested_dynamic_capture")
+		mainFn := builder.Main()
+
+		pred, err := mainFn.Parameter("pred", shapes.Make(dtypes.Bool), nil)
+		if err != nil {
+			t.Fatalf("Parameter(pred): %+v", err)
+		}
+		x, err := mainFn.Parameter("x", dynShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(x): %+v", err)
+		}
+
+		// trueBranch runs a While loop whose body captures grandparent x and uses Iota(dynShape, 0).
+		trueBranch, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(true): %+v", err)
+		}
+		initIter, err := trueBranch.Constant([]int32{0})
+		if err != nil {
+			t.Fatalf("Constant(0): %+v", err)
+		}
+		initAcc, err := trueBranch.Constant([]float32{0})
+		if err != nil {
+			t.Fatalf("Constant(0.0): %+v", err)
+		}
+		cond, err := trueBranch.Closure()
+		if err != nil {
+			t.Fatalf("Closure(cond): %+v", err)
+		}
+		cIter, err := cond.Parameter("iter", shapes.Make(dtypes.Int32), nil)
+		if err != nil {
+			t.Fatalf("cond.Parameter(iter): %+v", err)
+		}
+		if _, err := cond.Parameter("acc", shapes.Make(dtypes.Float32), nil); err != nil {
+			t.Fatalf("cond.Parameter(acc): %+v", err)
+		}
+		two, err := cond.Constant([]int32{2})
+		if err != nil {
+			t.Fatalf("cond.Constant(2): %+v", err)
+		}
+		cRes, err := cond.LessThan(cIter, two)
+		if err != nil {
+			t.Fatalf("cond.LessThan: %+v", err)
+		}
+		if err := cond.Return([]compute.Value{cRes}, nil); err != nil {
+			t.Fatalf("cond.Return: %+v", err)
+		}
+
+		body, err := trueBranch.Closure()
+		if err != nil {
+			t.Fatalf("Closure(body): %+v", err)
+		}
+		bIter, err := body.Parameter("iter", shapes.Make(dtypes.Int32), nil)
+		if err != nil {
+			t.Fatalf("body.Parameter(iter): %+v", err)
+		}
+		bAcc, err := body.Parameter("acc", shapes.Make(dtypes.Float32), nil)
+		if err != nil {
+			t.Fatalf("body.Parameter(acc): %+v", err)
+		}
+		bIota, err := body.Iota(dynShape, 0)
+		if err != nil {
+			t.Fatalf("body.Iota: %+v", err)
+		}
+		summed, err := body.Add(x, bIota)
+		if err != nil {
+			t.Fatalf("body.Add: %+v", err)
+		}
+		s, err := body.ReduceSum(summed, 0, 1)
+		if err != nil {
+			t.Fatalf("body.ReduceSum: %+v", err)
+		}
+		newAcc, err := body.Add(bAcc, s)
+		if err != nil {
+			t.Fatalf("body.Add(acc): %+v", err)
+		}
+		one, err := body.Constant([]int32{1})
+		if err != nil {
+			t.Fatalf("body.Constant(1): %+v", err)
+		}
+		newIter, err := body.Add(bIter, one)
+		if err != nil {
+			t.Fatalf("body.Add(iter): %+v", err)
+		}
+		if err := body.Return([]compute.Value{newIter, newAcc}, nil); err != nil {
+			t.Fatalf("body.Return: %+v", err)
+		}
+
+		wOuts, err := trueBranch.While(cond, body, initIter, initAcc)
+		if err != nil {
+			t.Fatalf("trueBranch.While: %+v", err)
+		}
+		if err := trueBranch.Return([]compute.Value{wOuts[1]}, nil); err != nil {
+			t.Fatalf("trueBranch.Return: %+v", err)
+		}
+
+		falseBranch, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure(false): %+v", err)
+		}
+		fSum, err := falseBranch.ReduceSum(x, 0, 1)
+		if err != nil {
+			t.Fatalf("falseBranch.ReduceSum: %+v", err)
+		}
+		if err := falseBranch.Return([]compute.Value{fSum}, nil); err != nil {
+			t.Fatalf("falseBranch.Return: %+v", err)
+		}
+
+		ifOuts, err := mainFn.If(pred, trueBranch, falseBranch)
+		if err != nil {
+			t.Fatalf("If: %+v", err)
+		}
+		if err := mainFn.Return(ifOuts, nil); err != nil {
+			t.Fatalf("mainFn.Return: %+v", err)
+		}
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		for _, tc := range []struct {
+			pred bool
+			want float32
+		}{
+			{pred: true, want: 24},
+			{pred: false, want: 10},
+		} {
+			pBuf := makeBuffer(t, shapes.Make(dtypes.Bool), []bool{tc.pred})
+			xBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 2, 2), []float32{1, 2, 3, 4})
+			outs, err := exec.Execute([]compute.Buffer{pBuf, xBuf}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute(pred=%v): %+v", tc.pred, err)
+			}
+			got := outs[0].(*gobackend.Buffer).Flat.([]float32)[0]
+			if got != tc.want {
+				t.Errorf("pred=%v: got %v, want %v", tc.pred, got, tc.want)
+			}
+			_ = outs[0].Finalize()
+			_ = pBuf.Finalize()
+			_ = xBuf.Finalize()
+		}
+	})
+
+	t.Run("ConflictingParamAndCapturedBindingError", func(t *testing.T) {
+		dynShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 2}, []string{"batch", ""})
+		builder := backend.Builder("test_conflicting_captured_binding")
+		mainFn := builder.Main()
+
+		capturedParent, err := mainFn.Parameter("captured", dynShape, nil)
+		if err != nil {
+			t.Fatalf("Parameter(captured): %+v", err)
+		}
+		closure, err := mainFn.Closure()
+		if err != nil {
+			t.Fatalf("Closure: %+v", err)
+		}
+		param, err := closure.Parameter("p", dynShape, nil)
+		if err != nil {
+			t.Fatalf("closure.Parameter: %+v", err)
+		}
+		sum, err := closure.Add(param, capturedParent)
+		if err != nil {
+			t.Fatalf("closure.Add: %+v", err)
+		}
+		if err := closure.Return([]compute.Value{sum}, nil); err != nil {
+			t.Fatalf("closure.Return: %+v", err)
+		}
+
+		goBackend := backend.(*gobackend.Backend)
+		compiled := closure.(*gobackend.Function).Compiled
+		pBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 2, 2), []float32{1, 2, 3, 4})
+		cBuf := makeBuffer(t, shapes.Make(dtypes.Float32, 3, 2), []float32{1, 2, 3, 4, 5, 6})
+		_, err = compiled.Execute(goBackend, []*gobackend.Buffer{pBuf}, []bool{true}, []*gobackend.Buffer{cBuf}, []bool{true}, nil)
+		if err == nil {
+			t.Fatalf("expected axis binding conflict error, got nil")
+		}
+		if !strings.Contains(err.Error(), "captured value 0") || !strings.Contains(err.Error(), "conflicting values") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
+}

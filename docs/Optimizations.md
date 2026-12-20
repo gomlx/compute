@@ -1053,6 +1053,34 @@ Profiling `MobileNetV3-Small:q8` (`29.82 ms/batch` profiled / `28.91 ms/batch` s
 
 - **Apple M6 (`pea`, ARM64 NEON+SME, `batch=16`, `-limit=64 -warmup=3 -preload`)**: `MobileNetV2:q8` `p50` dropped **`170 ms → 108.0 ms/batch`** (**`1.57×` faster**, **`2.02×` faster than ORT `218 ms`**), and `MobileNetV3-Small:q8` runs at **`23.5 ms/batch`** (`677 img/s`).
 
+---
+
+## `While` Control-Flow & Closure Execution Overhead (2026-12-20)
+
+### Bottlenecks Identified
+Benchmarking a 200-iteration counted `While` loop (`for i := 0; i < 200; i += 1 { acc += delta }`) on `gobackend` (Ryzen 9 9950X3D) revealed `1,542 ns/iter` and `29.2 allocs/iter` (`1,200 B/iter`) at `vecLen=1`:
+1. **`executeParallel` on tiny / non-branching closures (`~1,150 ns/iter`, `24 allocs/iter`)**: Under `OpsExecutionDynamic`, single-op `cond` (`i < limit`) and `body` (`acc += delta` + independent scalar `i += 1`) both ran `executeParallel`, allocating channels and `sync.OnceFunc` closures and waking an inter-op worker goroutine just to execute `i += 1`.
+2. **Per-call `nil`-donate slice allocations (`2 allocs/call`)**: `FunctionExecutable.executeWithProfile` allocated `make([]bool, len(inputs))` / `make([]bool, len(capturedInputs))` whenever `donate`/`donateCaptures` were `nil`.
+3. **Full `FunctionExecutable` dispatch for simple counted-loop `cond` (`~150 ns/iter`, `2–3 allocs/iter`)** and non-short-circuiting `LogicalAnd(i < limit, someCond)` evaluating `someCond` even on the final iteration when `i >= limit`.
+4. **Discarded idea — eliminating `i += step` in `body`**: Measurements showed `Add(i, 1)` itself only costs `~15–20 ns/iter` and `~0 allocs` because `execWhile` already donates `state` buffers to `bodyFn` so `execAdd` updates `i` in-place; rewriting `body` outputs to skip `Add` was not worth the complexity.
+
+### Changes Made
+- **Compile-time `worthParallelExecution` analysis & zero-alloc nil-donate handling** (`internal/gobackend/executable.go`):
+  - `initParallelPlan()` computes `worthParallelExecution` via a reverse-schedule bottom-up pass marking non-trivial subtrees (`isTinyInterOpNode` excludes simple static ops with `<= 64` elements on all inputs and output). Under `OpsExecutionDynamic`, functions with `< 2` concurrent non-trivial branches execute sequentially without channel/worker overhead (explicit `OpsExecutionParallel` still runs `executeParallel`).
+  - Removed `make([]bool, ...)` allocations when `donate` / `donateCaptures` are empty.
+- **Counted-loop `cond` optimization pass** (`internal/gobackend/passes/while_cond.go`, `internal/gobackend/ops/while.go`, `internal/gobackend/closure.go`):
+  - `passes.WhileCondOptimization` (registered at priority 70) detects scalar bound comparisons `state[c] <cmp> limit` (either operand order; `<`, `<=`, `>`, `>=`, `==`, `!=`; signed/unsigned ints & float32/float64; `limit` from `Constant`, `CapturedValue`, or `[ConvertDType(]DynamicDimensionSize(captured, axis)[)]`) either as the sole `cond` output or as a conjunct inside a `LogicalAnd` tree, attaching an immutable `*ops.FastWhileCond` to `ops.WhileNode.FastCond`.
+  - Pure counted loops evaluate the comparison directly in Go without calling `condFn`; `LogicalAnd` loops short-circuit immediately on loop exit without evaluating remaining `cond` ops. Falls back to `condFn` when `NoOps` or profiling is active.
+
+### Results (`for i := 0; i < 200; i += 1 { acc += delta }`, Ryzen 9 9950X3D)
+
+| `vecLen` | `While` Before | **`While` After** | Speedup | Allocs/iter | Bytes/iter | Unrolled `Add` Reference |
+| ---: | ---: | ---: | :---: | :---: | :---: | ---: |
+| `1` | `1,542.4 ns/iter` | **`223.9 ns/iter`** | **`6.89×`** | `29.2 → 3.1` | `1,200 → 36 B` | `97.8 ns/iter` |
+| `1024` | `1,441.2 ns/iter` | **`255.6 ns/iter`** | **`5.64×`** | `29.2 → 3.1` | `1,220 → 57 B` | `124.9 ns/iter` |
+| `65536` | `3,397.7 ns/iter` | **`2,101.1 ns/iter`** | **`1.62×`** | `29.2 → 3.1` | `2,521 → 1,352 B` | `1,960.1 ns/iter` |
+
+
 
 
 

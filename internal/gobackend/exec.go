@@ -4,7 +4,6 @@ package gobackend
 
 import (
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/gomlx/compute"
@@ -31,10 +30,6 @@ type Executable struct {
 	// mainFn is the compiled main function.
 	mainFn *FunctionExecutable
 
-	// specializations caches resolved-shape versions of the graph for dynamic graphs.
-	// map[string]*ShapeSpecialization where key is bindings.Key()
-	specializations sync.Map
-
 	// lifecycle synchronizes in-flight executions against Executable.Finalize.
 	lifecycle xsync.Lifecycle
 }
@@ -57,7 +52,6 @@ func (e *Executable) Finalize() {
 			e.builder.Finalize()
 			e.builder = nil
 		}
-		e.specializations.Clear()
 	})
 }
 
@@ -159,6 +153,10 @@ type ClosureInputs struct {
 	// Owned indicates which captured inputs can be donated to the closure.
 	// If Owned[i] is true, the closure takes ownership of Buffers[i].
 	Owned []bool
+	// ParentBindings holds resolved axis bindings from the enclosing function's
+	// specialization (if any), allowing closures that reference parent dynamic
+	// axes without directly capturing a tensor carrying them to specialize.
+	ParentBindings shapes.AxisBindings
 }
 
 // nodeClosureExecutor is an executor for operations that call closures (If, While, Sort).
@@ -353,13 +351,15 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, _ compute.D
 	// Handle dynamic shapes: extract bindings and get specialization.
 	var spec *ShapeSpecialization
 	if hasDynamicParameters(params) {
-		bindings, err := extractBindingsFromInputs(params, bufInputs)
+		bindings, err := extractBindingsFromInputs(params, bufInputs, nil, nil)
 		if err != nil {
 			return nil, errors.WithMessage(err, "Execute")
 		}
-		spec, err = e.getOrCreateSpecialization(bindings)
-		if err != nil {
-			return nil, errors.WithMessage(err, "Execute")
+		if len(bindings) > 0 {
+			spec, err = e.mainFn.getOrCreateSpecialization(e.backend, bindings)
+			if err != nil {
+				return nil, errors.WithMessage(err, "Execute")
+			}
 		}
 	}
 
@@ -429,7 +429,7 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, _ compute.D
 	var outputs []*Buffer
 	var err error
 	if profRecording {
-		outputs, err = e.mainFn.executeWithProfile(e.backend, bufInputs, donate, nil, nil, spec, profSess, false)
+		outputs, err = e.mainFn.executeWithProfile(e.backend, bufInputs, donate, nil, nil, spec, nil, profSess, false)
 		execDurNs := time.Since(execStartWall).Nanoseconds()
 		var execCPUNs int64
 		if profSess.Config().WithOSCPUTime {

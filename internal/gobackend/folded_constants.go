@@ -176,12 +176,13 @@ func (fe *FunctionExecutable) releaseSkippedNodeInputs(backend *Backend, node *N
 	}
 }
 
-// Finalize releases cached folded-constant buffers owned by this FunctionExecutable.
+// Finalize releases cached folded-constant buffers and specializations owned by this FunctionExecutable.
 // Must only be called after all in-flight executions of this executable have completed.
 func (fe *FunctionExecutable) Finalize() {
-	if fe == nil || fe.foldedConstants == nil {
+	if fe == nil {
 		return
 	}
+	fe.specializations.Clear()
 	for i := range fe.foldedConstants {
 		if buf := fe.foldedConstants[i].Swap(nil); buf != nil {
 			fe.Backend.PutBuffer(buf)
