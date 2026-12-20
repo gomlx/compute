@@ -1,6 +1,8 @@
 ## Next
 
 - 2026-12-20:
+  - `internal/gobackend/ops`, `gobackend`:
+    - Added a zero-copy `reshapeToShape` fast path in `broadcastToShape` (`internal/gobackend/ops/broadcastindim.go`, `gobackend/dynamic_test.go`) when `BroadcastInDim` or `DynamicBroadcastInDim` has `targetShape.Size() == operand.RawShape.Size() > 0` with strictly increasing non-unit `broadcastAxes` (identity or size-1 axis insertion), reusing donated buffers or returning zero-copy views instead of copying.
   - `internal/gobackend/fusedops`, `internal/gobackend/dot/matmul/{avx512,avx2,neon}`:
     - Optimized `FusedAttentionQKVProjection` (`fusedops/attentionqkv.go`, `fusedops/fusedops_test.go`) for runtime parameter/captured weights (`wConstantData == nil`): when `M < K`, runs a single combined `x @ wQKV` matmul and splits the smaller `[M, qDim+2*kvDim]` output with inline bias addition across `Float32`, `Float64`, `Float16`, and `BFloat16`, eliminating per-call single-threaded `qkvSplitWeights` weight copies (`2.96×` faster `FusedAttentionQKVProjection` on `PP-FormulaNet_plus-M`).
     - Propagated narrow-`M` zero-pack routing (`narrowMNoPack`) to `{avx512,avx2,neon}/large.go` (`*LargeMulti*`) so unpacked narrow-`M` `FusedDense`/`FusedMultiDense` layers avoid per-call RHS packing, and aligned column-parallel small matmul chunking in `{avx512,avx2,neon}/small.go` to exact `colAlign` tile boundaries (`PP-FormulaNet_plus-M` static total median `345.3 → 341.5 ms`; see `docs/Optimizations.md`).

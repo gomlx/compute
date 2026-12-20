@@ -1190,6 +1190,39 @@ Benchmarking `opendatalab/MinerU-4_models_onnx` (`MFR/pp_formulanet_plus_m/PP-Fo
   - End-to-end `go` `dynamic`: `batch1_384` **`162.85 ms → 162.18 ms`** (`min 156.46 ms`), `batch2_384` **`209.62 ms → 208.57 ms`**, total **`372.47 ms → 370.74 ms`** (`1.41×` vs ORT).
   - End-to-end `cuda` `static` (RTX 5090): `batch1_384` **`56.51 ms → 55.65 ms`**, `batch2_384` **`60.49 ms → 59.03 ms`**, total **`117.00 ms → 114.68 ms`**.
 
+### Step 4: Symbolic Shape Preservation in `Reshape`/`Expand`/`ConstantOfShape` + Zero-Copy `BroadcastInDim`
+- **Bottleneck**:
+  1. Inside `PP-FormulaNet_plus-M`'s 23-step decoder `Loop`, `runtimeReshape` (`onnx-gomlx/internal/onnxgomlx/ops/reshape.go`) failed to trace dynamic shape dimensions produced by `Shape`, `Gather(Shape)`, `Slice(Shape)`, `Unsqueeze`, `Mul(dim, const)`, and `Where(Equal([batch, -1], [-1, -1]), [1, 1], [batch, -1])` (PyTorch's `tensor.expand(batch, -1)` ONNX idiom). As a result:
+     - All 36 attention reshapes without `-1` emitted a full runtime `-1`-inference subgraph (`Slice`, `Equal`, `Where`, `Mul`, `DynamicShape`, `ReduceProduct`, `Max`, `Div`) — **60,725+ redundant scalar shape ops** per 5 runs even in `static` mode.
+     - `Reshape`, `ConstantOfShape`, and `Expand` minted distinct `#onnx_reshape_*` / `#onnx_const_of_shape_*` / `#onnx_expand_*` axis names instead of preserving `"batch"` / `"seq"` (and deterministic `#onnx_scaled_16_batch` across sibling Q/K/V reshapes), causing downstream `ConvertMatMul` and `ConvertBinaryOp` to emit **9,220 `DynamicBroadcastInDim` calls (`444 MiB` of copies!)**, **38,845 `DynamicDimensionSize`**, and **37,230 `Where`** ops in `dynamic` mode (`221,870` total ops, explaining the ~29 ms `dynamic`-vs-`static` gap).
+  2. In `compute/internal/gobackend/ops/broadcastindim.go`, `broadcastToShape` always allocated and copied the full buffer even when a runtime `DynamicBroadcastInDim` (or `BroadcastInDim`) had `targetShape.Size() == operand.RawShape.Size()` with order-preserving `broadcastAxes` (a pure identity or size-1 insertion).
+- **Change**:
+  - **`onnx-gomlx`** (`internal/onnxgomlx/ops/{reshape,constant,shape_ops}.go`, `ops/dynamic_test.go`):
+    - Replaced `reshapeTargetStaticDims` with recursive `analyzeReshapeTarget` classifying each target dim as `Static`, `AxisRef(srcNode, srcAxis)`, `Scaled(srcNode, srcAxis, k)`, `NonNeg`, or `Unknown` across `Shape`, `Gather(Shape)`, `Slice(Shape)`, `Unsqueeze`/`Squeeze`/`Reshape`/`Identity`/`Cast`, `Mul`, `Add`, `Where(Equal(...))`, and `Concat`.
+    - Updated `runtimeReshape` to preserve `DimensionSpecFor(srcNode, srcAxis)` and deterministic `#onnx_scaled_<k>_<base>` names across sibling reshapes, skip `allowzero=0` `Equal`/`Where` when `val == 0` provably implies `operand.Dim(axis) == 0`, omit the entire `-1`-inference subgraph when all non-static entries are provably non-negative, infer single remaining operand axes via algebraic cancellation (`resolveInferredDimFromOperand`), and elide identity reshapes (`dynamicReshapeOrIdentity`).
+    - Wired `convertConstantOfShape` and `convertExpand` to use `analyzeReshapeTarget` (`runtimeConstantOfShapeWithInfos`, `runtimeExpandWithInfos`), preserving `"batch"` and static `1` through KV-cache initialization and `embed_positions/Expand`.
+    - Added `TestSymbolicShapeReshapeExpandConstantOfShape` in `internal/onnxgomlx/ops/dynamic_test.go`.
+  - **`compute`** (`internal/gobackend/ops/broadcastindim.go`, `gobackend/dynamic_test.go`):
+    - Added zero-copy `reshapeToShape` fast path in `broadcastToShape` when `targetShape.Size() == operand.RawShape.Size() > 0` and non-unit `broadcastAxes` are strictly increasing (buffer ownership reuse or zero-copy `NewView`).
+    - Added `TestBroadcastInDimZeroCopyAndTranspose` in `gobackend/dynamic_test.go`.
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D AVX-512 + RTX 5090 CUDA, 5 warmup / 10 iters)**:
+  - Executed op dispatches (5 runs): `static` **`116,430 → 55,705` (`-52.2%`)**; `dynamic` **`221,870 → 69,350` (`-68.7%`)** (`DynamicBroadcastInDim` traffic dropped **`444.0 MiB → 5.4 MiB`, `82×` less**).
+  - End-to-end `go` `static`: `batch1_384` **`149.76 ms → 146.55 ms`** (`min 144.45 ms`), `batch2_384` **`191.72 ms → 188.96 ms`** (`min 179.97 ms`), total **`341.48 ms → 335.51 ms`** (`1.27×` vs ORT `263.24 ms`).
+  - End-to-end `go` `dynamic`: `batch1_384` **`162.18 ms → 151.58 ms`** (`-10.6 ms`), `batch2_384` **`208.57 ms → 188.83 ms`** (`-19.7 ms`, matching `static`!), total **`370.74 ms → 340.41 ms`** (`-30.3 ms`, closing the `dynamic`-vs-`static` gap from `29.3 ms` to **`4.9 ms` / `1.4%`**).
+  - End-to-end `cuda` (RTX 5090): `static` **`114.68 ms → 41.14 ms`** (**`2.79×` faster**; `batch1_384 = 19.05 ms`, `batch2_384 = 22.09 ms`), `dynamic` **`43.13 ms`** (`batch1_384 = 20.00 ms`, `batch2_384 = 23.13 ms`).
+
+### Cumulative Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)
+
+| Stage | `go` static `batch1` | `go` static `batch2` | `go` static total | `go` dynamic total | `go` static vs ORT CPU (`263.24 ms`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **Baseline** | `188.34 ms` | `231.55 ms` | `419.89 ms` | `424.13 ms` | `1.60×` |
+| **+ Step 1** (Narrow-`M` col-parallel + zero-pack) | `156.01 ms` | `199.77 ms` | `355.78 ms` | `374.23 ms` | `1.35×` |
+| **+ Step 2** (64B-aligned NCHWc param kernel cache) | `150.82 ms` | `194.44 ms` | `345.26 ms` | `372.47 ms` | `1.31×` |
+| **+ Step 3** (Subgraph fusion + QKV runtime fast path + tile-aligned cols) | `149.76 ms` | `191.72 ms` | `341.48 ms` | `370.74 ms` | `1.30×` |
+| **+ Step 4** (Symbolic `Reshape`/`Expand`/`ConstantOfShape` + zero-copy `BroadcastInDim`) | **`146.55 ms`** | **`188.96 ms`** | **`335.51 ms`** | **`340.41 ms`** | **`1.27×`** *(batch2: `1.21×`)* |
+| *Total Improvement* | **`-41.79 ms` (`1.29×`)** | **`-42.59 ms` (`1.23×`)** | **`-84.38 ms` (`1.25×`)** | **`-83.72 ms` (`1.25×`)** | *ORT CPU: `107.26 / 155.99 / 263.24 ms`* |
+
+
 
 
 
