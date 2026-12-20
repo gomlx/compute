@@ -486,31 +486,34 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				branchInCs: info.branchInCs,
 			}
 
-			// Pre-pack constant kernel once at compile time (converting Half -> Float32 once).
+			// Pre-pack constant kernel once at compile time (converting Half -> Float32 once),
+			// or enable per-node runtime packing cache for parameter/captured weight buffers.
 			if node.Inputs[1].OpType == compute.OpTypeConstant {
 				if cd, ok := node.Inputs[1].Data.(*gobackend.ConstantData); ok && cd.Buffer() != nil {
 					wFlat := bufferToFloat32Copy(cd.Buffer())
 					ocBlocks := nchwcBlocks(data.outC, cBlk)
 					switch kind {
 					case nchwcKindDepthwise:
-						data.cachedW = make([]float32, ocBlocks*data.kH*data.kW*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * data.kH * data.kW * cBlk)
 						packKernelDepthwiseNCHWc(wFlat, data.cachedW, data.outC, data.kH, data.kW, cBlk)
 					case nchwcKindStem:
-						data.cachedW = make([]float32, ocBlocks*data.inC*data.kH*data.kW*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * data.inC * data.kH * data.kW * cBlk)
 						packKernelStemNCHWc(wFlat, data.cachedW, data.outC, data.inC, data.kH, data.kW, cBlk)
 					case nchwcKindConcat1x1:
 						totalICBlocks := 0
 						for _, brC := range data.branchInCs {
 							totalICBlocks += nchwcBlocks(brC, cBlk)
 						}
-						data.cachedW = make([]float32, ocBlocks*totalICBlocks*cBlk*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * totalICBlocks * cBlk * cBlk)
 						packKernelConcat1x1NCHWc(nil, ks.ReorderTo, wFlat, data.cachedW, data.outC, data.branchInCs, cBlk)
 					default:
 						icBlocks := nchwcBlocks(data.inC, cBlk)
-						data.cachedW = make([]float32, ocBlocks*icBlocks*data.kH*data.kW*cBlk*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * icBlocks * data.kH * data.kW * cBlk * cBlk)
 						packKernelStandardNCHWc(nil, ks.ReorderTo, wFlat, data.cachedW, data.outC, data.inC, data.kH, data.kW, cBlk)
 					}
 				}
+			} else if node.Inputs[1].OpType == compute.OpTypeParameter || node.Inputs[1].OpType == compute.OpTypeCapturedValue {
+				data.cacheParamW = true
 			}
 
 			// Pre-pad constant bias once at compile time (converting Half -> Float32 once),

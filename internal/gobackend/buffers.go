@@ -59,6 +59,15 @@ type Buffer struct {
 	// making subsequent Finalize() calls a no-op.
 	isDonated bool
 
+	// isShared is true when external code holds a direct slice reference to RawBytes/Flat
+	// (e.g., via NewSharedBuffer, NewBufferWithBytes, or Data()) and may mutate the memory
+	// directly without notifying the Buffer.
+	isShared atomic.Bool
+
+	// version is a monotonically increasing ID assigned when a buffer is created or reused
+	// from the pool/arena, and bumped on internal mutations or release.
+	version atomic.Uint64
+
 	// RawBytes is the underlying storage for the buffer.
 	// Its length is always >= requested size in bytes.
 	RawBytes []byte
@@ -88,6 +97,28 @@ type Buffer struct {
 // isArenaBacked reports whether this buffer's storage comes from activationArena.
 func (b *Buffer) isArenaBacked() bool {
 	return b != nil && b.arenaBlock != nil
+}
+
+var globalBufferVersion atomic.Uint64
+
+func nextBufferVersion() uint64 {
+	return globalBufferVersion.Add(1)
+}
+
+// Version returns the buffer's monotonic generation counter.
+func (b *Buffer) Version() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.version.Load()
+}
+
+// IsShared reports whether external code may hold a direct mutable slice to this buffer's storage.
+func (b *Buffer) IsShared() bool {
+	if b == nil {
+		return false
+	}
+	return b.isShared.Load()
 }
 
 // EqualNodeData implements nodeDataComparable for Buffer.
@@ -408,6 +439,8 @@ func (b *Backend) getPoolBuffer(shape shapes.Shape, dtype dtypes.DType, length, 
 	buf.InUse = true
 	buf.isUserFed = false
 	buf.isDonated = false
+	buf.isShared.Store(false)
+	buf.version.Store(nextBufferVersion())
 	buf.arenaBlock = nil
 	buf.RawShape = shape
 	buf.RawShape.AxisNames = nil
@@ -461,6 +494,8 @@ func (buffer *Buffer) NewView(targetShape shapes.Shape) *Buffer {
 		flatLen:    buffer.flatLen,
 		viewOf:     root,
 	}
+	view.isShared.Store(root.isShared.Load())
+	view.version.Store(nextBufferVersion())
 	view.RawShape.DType = targetShape.DType
 	rank := len(targetShape.Dimensions)
 	if rank <= len(view.ShapeDimensionsBuffer) {
@@ -491,6 +526,8 @@ func (buffer *Buffer) NewSubView(targetShape shapes.Shape, elemOffset int) *Buff
 		RawBytes:   subBytes,
 		viewOf:     root,
 	}
+	view.isShared.Store(root.isShared.Load())
+	view.version.Store(nextBufferVersion())
 	view.RawShape.DType = targetShape.DType
 	rank := len(targetShape.Dimensions)
 	if rank <= len(view.ShapeDimensionsBuffer) {
@@ -553,6 +590,7 @@ func (b *Backend) releaseBufferNow(buffer *Buffer) {
 
 	buffer.InUse = false
 	buffer.RawShape = shapes.Invalid()
+	buffer.version.Store(nextBufferVersion())
 	pool := b.getBufferPool(len(buffer.RawBytes))
 	pool.Put(buffer)
 }
@@ -629,6 +667,7 @@ func (b *Buffer) MutableBytes() ([]byte, error) {
 	if b == nil || !b.RawShape.Ok() {
 		return nil, nil
 	}
+	b.version.Store(nextBufferVersion())
 	byteSize := int(b.RawShape.ByteSize())
 	if byteSize == 0 {
 		return nil, nil
@@ -681,6 +720,7 @@ func (b *Buffer) UnsafePointer() unsafe.Pointer {
 //
 // As a special case, if value is nil, it will fill the buffer with zeroes for the corresponding DType.
 func (b *Buffer) Fill(value any) error {
+	b.version.Store(nextBufferVersion())
 	dtype := b.RawShape.DType
 	if value != nil && dtypes.FromAny(value) != dtype {
 		return errors.Errorf("fillBuffer: invalid value type %T for buffer of dtype %s", value, dtype)
@@ -781,6 +821,7 @@ func NewBuffer(shape shapes.Shape) *Buffer {
 		isUserFed: true,
 		RawShape:  shape,
 	}
+	buf.version.Store(nextBufferVersion())
 	buf.recast(dtype, length)
 	return buf
 }
@@ -796,6 +837,8 @@ func NewBufferWithBytes(shape shapes.Shape, rawBytes []byte) *Buffer {
 		isUserFed: true,
 		RawShape:  shape,
 	}
+	buf.isShared.Store(true)
+	buf.version.Store(nextBufferVersion())
 	buf.recast(dtype, length)
 	return buf
 }
@@ -805,6 +848,7 @@ func NewBufferWithBytes(shape shapes.Shape, rawBytes []byte) *Buffer {
 func (buffer *Buffer) markDonated() {
 	buffer.InUse = false
 	buffer.isDonated = true
+	buffer.version.Store(nextBufferVersion())
 	buffer.Flat = nil
 	buffer.flatDType = dtypes.InvalidDType
 	buffer.flatLen = 0
@@ -830,6 +874,7 @@ func (buffer *Buffer) Finalize() error {
 	}
 	buffer.isDonated = false
 	buffer.InUse = false
+	buffer.version.Store(nextBufferVersion())
 	buffer.Flat = nil
 	buffer.flatDType = dtypes.InvalidDType
 	buffer.flatLen = 0
@@ -940,6 +985,7 @@ func (b *Backend) NewSharedBuffer(deviceNum compute.DeviceNum, shape shapes.Shap
 	}
 	goBuffer := NewBuffer(shape)
 	goBuffer.RawBackend = b
+	goBuffer.isShared.Store(true)
 	return goBuffer, goBuffer.Flat, nil
 }
 
@@ -956,6 +1002,8 @@ func (buffer *Buffer) Data() (flat any, err error) {
 	if buffer.RawBackend != nil && buffer.RawBackend.IsFinalized() {
 		return nil, errors.Wrapf(compute.ErrBackendFinalized, "Data(%p)", buffer)
 	}
+	buffer.isShared.Store(true)
+	buffer.version.Store(nextBufferVersion())
 	return buffer.Flat, nil
 }
 

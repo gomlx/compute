@@ -919,3 +919,153 @@ func TestConvNCHWcUnresolvedDynamicBatch(t *testing.T) {
 		}
 	}
 }
+
+// TestConvNCHWcParamKernelCacheInvalidation verifies that the NCHWc parameter-kernel
+// packing cache hits across repeated inference calls and invalidates cleanly when:
+//  1. A new weight buffer is passed (training variable replacement), or
+//  2. A NewSharedBuffer weight slice is mutated in-place between executions.
+func TestConvNCHWcParamKernelCacheInvalidation(t *testing.T) {
+	if conv.ActiveNCHWcBlockSize() == 0 {
+		t.Skip("NCHWc is not active on this host")
+	}
+
+	const B, C, H, W = 1, 32, 8, 8
+	axesNCHW := compute.ConvolveAxesConfig{
+		InputBatch: 0, InputChannels: 1, InputSpatial: []int{2, 3},
+		KernelOutputChannels: 0, KernelInputChannels: 1, KernelSpatial: []int{2, 3},
+		OutputBatch: 0, OutputChannels: 1, OutputSpatial: []int{2, 3},
+	}
+
+	compileConv := func(enableNCHWc bool) (compute.Backend, compute.Executable) {
+		restore := conv.SetNCHWcEnabledForTest(enableNCHWc)
+		defer restore()
+		b, err := New("")
+		if err != nil {
+			t.Fatalf("New: %+v", err)
+		}
+		builder := b.Builder("nchwc_param_cache")
+		fn := builder.Main()
+		x, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, B, C, H, W), nil)
+		w1, _ := fn.Parameter("w1", shapes.Make(dtypes.Float32, C, C, 3, 3), nil)
+		w2, _ := fn.Parameter("w2", shapes.Make(dtypes.Float32, C, C, 1, 1), nil)
+		y, err := fn.ConvGeneral(x, w1, axesNCHW, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+		if err != nil {
+			t.Fatalf("ConvGeneral #1: %+v", err)
+		}
+		y, err = fn.ConvGeneral(y, w2, axesNCHW, []int{1, 1}, nil, nil, nil, 1, 1)
+		if err != nil {
+			t.Fatalf("ConvGeneral #2: %+v", err)
+		}
+		if err := fn.Return([]compute.Value{y}, nil); err != nil {
+			t.Fatalf("Return: %+v", err)
+		}
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		return b, exec
+	}
+
+	bRef, execRef := compileConv(false)
+	defer bRef.Finalize()
+	defer execRef.Finalize()
+	bOpt, execOpt := compileConv(true)
+	defer bOpt.Finalize()
+	defer execOpt.Finalize()
+
+	makeRand := func(seed uint64, n int) []float32 {
+		rng := rand.New(rand.NewPCG(seed, seed^0x55555555))
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = (rng.Float32()*2 - 1) * 0.2
+		}
+		return out
+	}
+
+	xData := makeRand(1, B*C*H*W)
+	w1Data := makeRand(2, C*C*3*3)
+	w2Data := makeRand(3, C*C*1*1)
+
+	runExec := func(exec compute.Executable, xBuf, w1Buf, w2Buf compute.Buffer) []float32 {
+		outs, err := exec.Execute([]compute.Buffer{xBuf, w1Buf, w2Buf}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		defer outs[0].Finalize()
+		sh, _ := outs[0].Shape()
+		res := make([]float32, sh.Size())
+		if err := outs[0].ToFlatData(res); err != nil {
+			t.Fatalf("ToFlatData: %+v", err)
+		}
+		return res
+	}
+	checkEqual := func(label string, got, want []float32) {
+		t.Helper()
+		var maxDiff float64
+		for i := range want {
+			if d := math.Abs(float64(got[i] - want[i])); d > maxDiff {
+				maxDiff = d
+			}
+		}
+		if maxDiff > 1e-4 {
+			t.Fatalf("%s: max abs diff %g > 1e-4", label, maxDiff)
+		}
+	}
+
+	xRef, _ := bRef.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, B, C, H, W))
+	defer xRef.Finalize()
+	xOpt, _ := bOpt.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, B, C, H, W))
+	defer xOpt.Finalize()
+
+	// 1. Shared buffer: repeated execution (cache hit), then in-place mutation of a single weight.
+	w1SharedBuf, w1FlatAny, err := bOpt.NewSharedBuffer(0, shapes.Make(dtypes.Float32, C, C, 3, 3))
+	if err != nil {
+		t.Fatalf("NewSharedBuffer(w1): %+v", err)
+	}
+	defer w1SharedBuf.Finalize()
+	w1Flat := w1FlatAny.([]float32)
+	copy(w1Flat, w1Data)
+
+	w2SharedBuf, w2FlatAny, err := bOpt.NewSharedBuffer(0, shapes.Make(dtypes.Float32, C, C, 1, 1))
+	if err != nil {
+		t.Fatalf("NewSharedBuffer(w2): %+v", err)
+	}
+	defer w2SharedBuf.Finalize()
+	w2Flat := w2FlatAny.([]float32)
+	copy(w2Flat, w2Data)
+
+	w1Ref1, _ := bRef.BufferFromFlatData(0, w1Data, shapes.Make(dtypes.Float32, C, C, 3, 3))
+	w2Ref1, _ := bRef.BufferFromFlatData(0, w2Data, shapes.Make(dtypes.Float32, C, C, 1, 1))
+	want1 := runExec(execRef, xRef, w1Ref1, w2Ref1)
+	w1Ref1.Finalize()
+	w2Ref1.Finalize()
+
+	// Two runs on unchanged shared buffers (cold pack + warm cache hit).
+	checkEqual("shared run 1", runExec(execOpt, xOpt, w1SharedBuf, w2SharedBuf), want1)
+	checkEqual("shared run 2 (cache hit)", runExec(execOpt, xOpt, w1SharedBuf, w2SharedBuf), want1)
+
+	// Mutate a single weight in-place inside the shared buffer!
+	w1Flat[17] += 1.5
+	w2Flat[3] -= 0.75
+	w1Ref2, _ := bRef.BufferFromFlatData(0, w1Flat, shapes.Make(dtypes.Float32, C, C, 3, 3))
+	w2Ref2, _ := bRef.BufferFromFlatData(0, w2Flat, shapes.Make(dtypes.Float32, C, C, 1, 1))
+	want2 := runExec(execRef, xRef, w1Ref2, w2Ref2)
+	w1Ref2.Finalize()
+	w2Ref2.Finalize()
+	checkEqual("shared run 3 (after in-place mutation)", runExec(execOpt, xOpt, w1SharedBuf, w2SharedBuf), want2)
+
+	// 2. Non-shared BufferFromFlatData: cache hit + replacement buffer invalidation.
+	w1DataNew := makeRand(4, C*C*3*3)
+	w2DataNew := makeRand(5, C*C*1*1)
+	w1OptNew, _ := bOpt.BufferFromFlatData(0, w1DataNew, shapes.Make(dtypes.Float32, C, C, 3, 3))
+	w2OptNew, _ := bOpt.BufferFromFlatData(0, w2DataNew, shapes.Make(dtypes.Float32, C, C, 1, 1))
+	defer w1OptNew.Finalize()
+	defer w2OptNew.Finalize()
+	w1Ref3, _ := bRef.BufferFromFlatData(0, w1DataNew, shapes.Make(dtypes.Float32, C, C, 3, 3))
+	w2Ref3, _ := bRef.BufferFromFlatData(0, w2DataNew, shapes.Make(dtypes.Float32, C, C, 1, 1))
+	want3 := runExec(execRef, xRef, w1Ref3, w2Ref3)
+	w1Ref3.Finalize()
+	w2Ref3.Finalize()
+	checkEqual("non-shared run 1", runExec(execOpt, xOpt, w1OptNew, w2OptNew), want3)
+	checkEqual("non-shared run 2 (cache hit)", runExec(execOpt, xOpt, w1OptNew, w2OptNew), want3)
+}

@@ -1,6 +1,8 @@
 ## Next
 
 - 2026-12-20:
+  - `internal/gobackend`, `internal/gobackend/conv`, `gobackend`:
+    - Added 64-byte-aligned per-node NCHWc packed-kernel caching for `OpTypeParameter` / `OpTypeCapturedValue` weights (`internal/gobackend/conv/nchwc.go`, `nchwc_pass.go`) backed by `Buffer.Version()` / `Buffer.IsShared()` tracking (`buffers.go`, `activation_arena.go`): non-shared buffers validate in `O(1)`, while `NewSharedBuffer` weights verify a parallelized `hash/maphash` digest so external in-place mutations always invalidate cleanly (`TestConvNCHWcParamKernelCacheInvalidation` in `gobackend/conv_nchwc_test.go`; eliminates per-inference NCHWc kernel re-packing on `PP-FormulaNet_plus-M`, cutting static total median `355.8 → 345.3 ms`).
   - `internal/gobackend/dot/matmul/{avx512,avx2,neon}`:
     - Added single-batch column-parallel (`N`-split) dispatch for narrow-`M` small matmuls (`small.go`, `small_{nontransposed,transposed}.go` and generated `bf16`/`f16`/`f64` variants; also upgraded `avx2/small_transposed.go` remainder rows `M % 4 != 0` to 4-row ASM tiles) so GEMV / small-batch decode (`M ∈ {1..7}`) utilizes multiple cores instead of running single-threaded.
     - Updated `{avx512,avx2,neon}/router.go` (including `smeRouter`) so narrow-`M` single-batch matmuls (`M <= 4`) without a pre-packed cache route directly to the zero-pack column-parallel kernel instead of re-packing RHS on every call (`PP-FormulaNet_plus-M` `DotGeneral` `1.48×` faster; end-to-end `batch1_384` `188.3 → 156.0 ms`, `batch2_384` `231.5 → 199.8 ms`; see `docs/Optimizations.md`).

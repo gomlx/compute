@@ -1157,6 +1157,18 @@ Benchmarking `opendatalab/MinerU-4_models_onnx` (`MFR/pp_formulanet_plus_m/PP-Fo
   - End-to-end `static`: `batch1_384` **`188.34 ms → 156.01 ms`** (`-32.3 ms`, `1.21×` faster; `1.45×` vs ORT), `batch2_384` **`231.55 ms → 199.77 ms`** (`-31.8 ms`, `1.16×` faster; `1.28×` vs ORT), total **`419.89 ms → 355.78 ms`** (`1.35×` vs ORT).
   - End-to-end `dynamic`: `batch1_384` **`190.74 ms → 164.16 ms`**, `batch2_384` **`233.39 ms → 210.08 ms`**, total **`424.13 ms → 374.23 ms`** (`1.42×` vs ORT).
 
+### Step 2: 64-Byte-Aligned NCHWc Parameter-Kernel Packing Cache
+- **Bottleneck**: `optimizeNCHWc` (`internal/gobackend/conv/nchwc_pass.go`) only pre-packed `data.cachedW` when the kernel node was `OpTypeConstant`. In `onnx-gomlx` and `ml/model.Store`, model weights are passed as `OpTypeParameter` / `OpTypeCapturedValue` buffers (`NewSharedBuffer` or `BufferFromFlatData`), so all 174 HGNetV2 convolution kernels were re-packed from scratch on every inference (`packKernelStandardNCHWc` → `reorderBlockToNCHW16cAVX512` took `0.79s` / `11.6%` of total CPU cycles).
+- **Change**:
+  - Added monotonic `version atomic.Uint64` and `isShared atomic.Bool` tracking to `gobackend.Buffer` (`buffers.go`, `activation_arena.go`), initialized on creation/pool reuse and bumped on internal mutations (`Fill`, `MutableBytes`, `Data`, `Finalize`, `PutBuffer`).
+  - Added lock-free `atomic.Pointer[nchwcPackedCache]` on `nchwcConvData` (`conv/nchwc.go`, `conv/nchwc_pass.go`) enabled when `node.Inputs[1]` is `OpTypeParameter` or `OpTypeCapturedValue`. Non-shared buffers validate in `O(1)` via `(bufPtr, version)`; shared buffers (`NewSharedBuffer`, which may be mutated externally via raw slice) additionally verify a parallelized hardware-accelerated `hash/maphash` content digest so in-place mutations always invalidate cleanly.
+  - Allocated cached packed kernels (`cachedW` and `paramWCache`) 64-byte aligned (`allocAlignedFloat32`) to avoid AVX-512 split-cache-line loads (unaligned `make([]float32)` regressed `convNCHW16cRow32AVX512Asm` by ~5 ms; 64B alignment recovered it completely).
+  - Added `TestConvNCHWcParamKernelCacheInvalidation` in `gobackend/conv_nchwc_test.go` covering shared-buffer in-place mutation invalidation and non-shared replacement buffers.
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)**:
+  - `packKernelStandardNCHWc` dropped **`0.79s → 0.00s` CPU** (`memHashAES` verification for shared buffers adds `0.21s` CPU).
+  - End-to-end `static`: `batch1_384` **`156.01 ms → 150.82 ms`** (`min 145.43 ms`, `-5.2 ms`), `batch2_384` **`199.77 ms → 194.44 ms`** (`min 184.24 ms`, `-5.3 ms`), total **`355.78 ms → 345.26 ms`** (`1.31×` vs ORT).
+  - End-to-end `dynamic`: `batch1_384` **`164.16 ms → 162.85 ms`**, `batch2_384` **`210.08 ms → 209.62 ms`**, total **`374.23 ms → 372.47 ms`** (`1.41×` vs ORT).
+
 
 
 

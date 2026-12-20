@@ -333,6 +333,8 @@ func (a *activationArena) allocBuffer(b *Backend, shape shapes.Shape, requestedS
 	length := shape.Size()
 	buf.RawBackend = b
 	buf.InUse = true
+	buf.isShared.Store(false)
+	buf.version.Store(nextBufferVersion())
 	buf.isUserFed = false
 	buf.isDonated = false
 	buf.RawBytes = rawSlice
