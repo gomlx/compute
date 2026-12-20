@@ -92,6 +92,38 @@ func avx2SmallFloat32Parallel( //alt:f32
 		}
 	}
 
+	// Single-batch (batchSize == 1) with narrow M (or unable to split across M):
+	// parallelize across RHS columns (N) in colAlign-aligned tiles so GEMV / small-batch
+	// decode (M=1..7) utilizes multiple cores without unaligned inner-tile remainders.
+	if batchSize == 1 && AVX2UseAsm {
+		const colAlign = 32 //alt:f32|bf16|f16
+		//alt:f64 const colAlign = 16
+		workPerCol := max(lhsCrossSize*contractingSize, 4*contractingSize)
+		if workPerCol*rhsCrossSize >= 2*matmul.MinMatMulFlopsPerWorker && rhsCrossSize > colAlign {
+			colsPerWorker := max(colAlign, ((matmul.MinMatMulFlopsPerWorker+workPerCol-1)/workPerCol+colAlign-1)&^(colAlign-1))
+			numTiles := (rhsCrossSize + colAlign - 1) / colAlign
+			tilesPerWorker := max(1, colsPerWorker/colAlign)
+			if tilesPerWorker < numTiles {
+				backend.Scheduler.ParallelizeChunks(numTiles, tilesPerWorker, func(tileStart, tileEnd int) {
+					colStart := tileStart * colAlign
+					colEnd := min(rhsCrossSize, tileEnd*colAlign)
+					if layout == dot.LayoutNonTransposed {
+						avx2SmallFloat32NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output) //alt:f32
+						//alt:bf16 avx2SmallBFloat16NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:f16 avx2SmallFloat16NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:f64 avx2SmallFloat64NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+					} else {
+						avx2SmallFloat32TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output) //alt:f32
+						//alt:bf16 avx2SmallBFloat16TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:f16 avx2SmallFloat16TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:f64 avx2SmallFloat64TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+					}
+				})
+				return
+			}
+		}
+	}
+
 	if layout == dot.LayoutNonTransposed {
 		avx2SmallFloat32(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output) //alt:f32
 		//alt:bf16 avx2SmallBFloat16(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)

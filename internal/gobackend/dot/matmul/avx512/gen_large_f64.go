@@ -577,12 +577,16 @@ func avx512LargeMultiFloat64( //alt:f64
 	}
 
 	totalRHSCrossSize := 0
+	minRHSCrossSize := 0
 	hasPackedCache := false
 	mustUseLarge := false
 	forcePack := false
 	for i := range targets {
 		t := &targets[i]
 		totalRHSCrossSize += t.RHSCrossSize
+		if i == 0 || t.RHSCrossSize < minRHSCrossSize {
+			minRHSCrossSize = t.RHSCrossSize
+		}
 		if t.NodeData != nil {
 			if t.NodeData.RHSConstantData.CachedForm() != nil {
 				hasPackedCache = true
@@ -596,7 +600,10 @@ func avx512LargeMultiFloat64( //alt:f64
 		}
 	}
 	flops := batchSize * lhsCrossSize * totalRHSCrossSize * contractingSize
-	useSmallVariant := !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold))
+	//alt:f32|bf16|f16 const narrowMMinCols = 64
+	const narrowMMinCols = 32 //alt:f64
+	narrowMNoPack := AVX512UseAsm && batchSize == 1 && lhsCrossSize <= 4 && minRHSCrossSize >= narrowMMinCols
+	useSmallVariant := !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && (flops < matmul.SmallMatMulSizeThreshold || narrowMNoPack)))
 	if useSmallVariant {
 		// Parallelize small Multi-RHS calls (e.g. batched 1x1 NCHW convolutions below SmallMatMulSizeThreshold)
 		// across targets in a single wave instead of falling back to sequential per-target calls.

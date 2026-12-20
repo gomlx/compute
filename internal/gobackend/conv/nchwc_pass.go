@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapes"
 )
@@ -33,6 +34,23 @@ func isNCHWcActivationShape(s shapes.Shape) bool {
 	return isFloatOrHalfDType(s.DType) && s.Rank() == 4 &&
 		(s.Dimensions[0] > 0 || s.Dimensions[0] == shapes.DynamicDim) &&
 		s.Dimensions[1] > 0 && s.Dimensions[2] > 0 && s.Dimensions[3] > 0
+}
+
+// nchwcPhysicalShape returns the physical 5D Float32 NCHWc buffer shape
+// [B, ceil(C/cBlk), H, W, cBlk] corresponding to a logical 4D NCHW shape [B, C, H, W],
+// preserving any dynamic batch axis name on axis 0.
+func nchwcPhysicalShape(logical shapes.Shape, cBlk int) shapes.Shape {
+	dims := []int{
+		logical.Dimensions[0],
+		nchwcBlocks(logical.Dimensions[1], cBlk),
+		logical.Dimensions[2],
+		logical.Dimensions[3],
+		cBlk,
+	}
+	if batchName := logical.AxisName(0); batchName != "" {
+		return shapes.MakeDynamic(dtypes.Float32, dims, []string{batchName, "", "", "", ""})
+	}
+	return shapes.Make(dtypes.Float32, dims...)
 }
 
 func isChannelOrScalarBiasFor(s, ref4D shapes.Shape) bool {
@@ -380,7 +398,7 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 			Index:          len(f.Nodes) + len(newNodes),
 			Inputs:         []*gobackend.Node{src},
 			OpType:         compute.OpTypeTranspose,
-			Shape:          src.Shape,
+			Shape:          nchwcPhysicalShape(src.Shape, cBlk),
 			Builder:        f.RawBuilder,
 			Function:       f,
 			Data:           &nchwcReorderData{ks: ks, cBlk: cBlk, logicalShape: src.Shape.Clone()},
@@ -468,31 +486,34 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 				branchInCs: info.branchInCs,
 			}
 
-			// Pre-pack constant kernel once at compile time (converting Half -> Float32 once).
+			// Pre-pack constant kernel once at compile time (converting Half -> Float32 once),
+			// or enable per-node runtime packing cache for parameter/captured weight buffers.
 			if node.Inputs[1].OpType == compute.OpTypeConstant {
 				if cd, ok := node.Inputs[1].Data.(*gobackend.ConstantData); ok && cd.Buffer() != nil {
 					wFlat := bufferToFloat32Copy(cd.Buffer())
 					ocBlocks := nchwcBlocks(data.outC, cBlk)
 					switch kind {
 					case nchwcKindDepthwise:
-						data.cachedW = make([]float32, ocBlocks*data.kH*data.kW*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * data.kH * data.kW * cBlk)
 						packKernelDepthwiseNCHWc(wFlat, data.cachedW, data.outC, data.kH, data.kW, cBlk)
 					case nchwcKindStem:
-						data.cachedW = make([]float32, ocBlocks*data.inC*data.kH*data.kW*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * data.inC * data.kH * data.kW * cBlk)
 						packKernelStemNCHWc(wFlat, data.cachedW, data.outC, data.inC, data.kH, data.kW, cBlk)
 					case nchwcKindConcat1x1:
 						totalICBlocks := 0
 						for _, brC := range data.branchInCs {
 							totalICBlocks += nchwcBlocks(brC, cBlk)
 						}
-						data.cachedW = make([]float32, ocBlocks*totalICBlocks*cBlk*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * totalICBlocks * cBlk * cBlk)
 						packKernelConcat1x1NCHWc(nil, ks.ReorderTo, wFlat, data.cachedW, data.outC, data.branchInCs, cBlk)
 					default:
 						icBlocks := nchwcBlocks(data.inC, cBlk)
-						data.cachedW = make([]float32, ocBlocks*icBlocks*data.kH*data.kW*cBlk*cBlk)
+						data.cachedW = allocAlignedFloat32(ocBlocks * icBlocks * data.kH * data.kW * cBlk * cBlk)
 						packKernelStandardNCHWc(nil, ks.ReorderTo, wFlat, data.cachedW, data.outC, data.inC, data.kH, data.kW, cBlk)
 					}
 				}
+			} else if node.Inputs[1].OpType == compute.OpTypeParameter || node.Inputs[1].OpType == compute.OpTypeCapturedValue {
+				data.cacheParamW = true
 			}
 
 			// Pre-pad constant bias once at compile time (converting Half -> Float32 once),
@@ -640,6 +661,15 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 	for i, out := range f.Outputs {
 		if out != nil && out.Index < nNodes && isBlocked[out.Index] {
 			f.Outputs[i] = getFromBlocked(out)
+		}
+	}
+
+	// Phase 6: Update node.Shape on blocked nodes to their physical 5D Float32 NCHWc shape
+	// [B, ceil(C/cBlk), H, W, cBlk] so per-node dynamic shape specialization
+	// (specializeNode / AxisBindings.Extract) matches the actual 5D buffer RawShape.
+	for idx, node := range origNodes {
+		if isBlocked[idx] {
+			node.Shape = nchwcPhysicalShape(node.Shape, cBlk)
 		}
 	}
 

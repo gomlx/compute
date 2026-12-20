@@ -152,7 +152,8 @@ func (fe *FunctionExecutable) initDynamicShapeInfo() {
 	}
 }
 
-func specializeFunction(backend *Backend, origNodes []*Node, bindings shapes.AxisBindings) (spec *ShapeSpecialization, err error) {
+func specializeFunction(backend *Backend, fe *FunctionExecutable, bindings shapes.AxisBindings) (spec *ShapeSpecialization, err error) {
+	origNodes := fe.Function.Nodes
 	resolved := make([]*Node, len(origNodes))
 
 	// First pass: shallow copy each node and resolve its shape.
@@ -214,10 +215,12 @@ func specializeFunction(backend *Backend, origNodes []*Node, bindings shapes.Axi
 		}
 	}
 
-	// Third pass: recompute shape-dependent node.Data for ops that need it.
+	// Third pass: recompute shape-dependent node.Data for live ops that need it.
+	// Dead nodes (i >= fe.NumNodesToProcess || fe.NumUses[i] == 0) are never executed
+	// and may reference inputs rewritten by layout optimization passes (e.g. NCHWc).
 	for i, orig := range origNodes {
-		if orig == nil || !anyInputHasDynamicDims(orig, nil) {
-			continue // Static inputs → original data is fine
+		if orig == nil || i >= fe.NumNodesToProcess || fe.NumUses[i] == 0 || !anyInputHasDynamicDims(orig, nil) {
+			continue // Dead node or static inputs → original data is fine
 		}
 		// Data-dependent or anonymous dimensions may not be bound by parameters.
 		// Leave their metadata unchanged here; specializeNode recomputes it just
@@ -271,7 +274,7 @@ func (fe *FunctionExecutable) getOrCreateSpecialization(backend *Backend, bindin
 	if spec, ok := fe.specializations.Load(key); ok {
 		return spec.(*ShapeSpecialization), nil
 	}
-	newSpec, err := specializeFunction(backend, fe.Function.Nodes, bindings)
+	newSpec, err := specializeFunction(backend, fe, bindings)
 	if err != nil {
 		return nil, err
 	}

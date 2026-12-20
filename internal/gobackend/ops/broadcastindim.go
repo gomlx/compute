@@ -175,7 +175,8 @@ func buildBroadcastPlan(operandShape, outputShape shapes.Shape, broadcastAxes []
 	return broadcastPlan{runs: slices.Clone(runs)}
 }
 
-func broadcastToShape(backend *gobackend.Backend, targetShape shapes.Shape, broadcastAxes []int, operand *gobackend.Buffer) (*gobackend.Buffer, error) {
+func broadcastToShape(backend *gobackend.Backend, targetShape shapes.Shape, broadcastAxes []int, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
+	operand := inputs[0]
 	for operandAxis, outputAxis := range broadcastAxes {
 		inDim := operand.RawShape.Dimensions[operandAxis]
 		outDim := targetShape.Dimensions[outputAxis]
@@ -183,6 +184,25 @@ func broadcastToShape(backend *gobackend.Backend, targetShape shapes.Shape, broa
 			return nil, errors.Errorf(
 				"BroadcastInDim runtime dimension mismatch: operand axis %d has size %d, cannot broadcast to target axis %d of size %d (operand=%s, target=%s)",
 				operandAxis, inDim, outputAxis, outDim, operand.RawShape, targetShape)
+		}
+	}
+	if !backend.NoOps && targetShape.Size() > 0 && targetShape.Size() == operand.RawShape.Size() {
+		// If no non-unit axis is reordered and total element count is unchanged, the broadcast
+		// is purely inserting/removing size-1 axes (or an exact no-op): reuse/view zero-copy.
+		orderPreserved := true
+		prevOutAxis := -1
+		for operandAxis, outputAxis := range broadcastAxes {
+			if operand.RawShape.Dimensions[operandAxis] <= 1 {
+				continue
+			}
+			if outputAxis <= prevOutAxis {
+				orderPreserved = false
+				break
+			}
+			prevOutAxis = outputAxis
+		}
+		if orderPreserved {
+			return reshapeToShape(backend, targetShape, inputs, inputsOwned)
 		}
 	}
 	output, err := backend.GetBuffer(targetShape)
@@ -210,16 +230,13 @@ func broadcastToShape(backend *gobackend.Backend, targetShape shapes.Shape, broa
 // execBroadcastInDim executes the BroadcastInDim operation.
 func execBroadcastInDim(
 	backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
-	_ = inputsOwned
-	operand := inputs[0]
 	broadcastAxes := node.Data.([]int)
-	return broadcastToShape(backend, node.Shape, broadcastAxes, operand)
+	return broadcastToShape(backend, node.Shape, broadcastAxes, inputs, inputsOwned)
 }
 
 // execDynamicBroadcastInDim executes the DynamicBroadcastInDim operation.
 func execDynamicBroadcastInDim(
 	backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
-	_ = inputsOwned
 	operand := inputs[0]
 	data := node.Data.(dynamicBroadcastInDimData)
 	specs := data.specs
@@ -262,7 +279,7 @@ func execDynamicBroadcastInDim(
 	}
 
 	targetShape := shapes.Make(operand.RawShape.DType, concreteDims...)
-	return broadcastToShape(backend, targetShape, broadcastAxes, operand)
+	return broadcastToShape(backend, targetShape, broadcastAxes, inputs, inputsOwned)
 }
 
 // repeatSliceDoubling tiles src across dst (whose length is a multiple of len(src))

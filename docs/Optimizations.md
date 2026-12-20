@@ -1131,6 +1131,99 @@ Benchmarking `ms://RapidAI/RapidTable` (`slanet-plus.onnx`, PaddleOCR table-stru
 | `batch2_488` (17 steps) | `24.36 ms` | `18.93 ms` | `16.92 ms` | **`15.47 ms`** | **`1.57×`** | `15.45 ms` | **`1.00×` (parity)** |
 | `batch16_488` (102 steps) | `288.44 ms` | `287.62 ms` | `193.19 ms` | **`174.32 ms`** | **`1.65×`** | `200.11 ms` | **`1.15×` faster** |
 
+---
+
+## PP-FormulaNet_plus-M (`opendatalab/MinerU-4_models_onnx`: HGNetV2 Encoder + 6-Layer MBart Autoregressive `Loop` Decoder) (2026-12-20)
+
+### Benchmark Setup
+Benchmarking `opendatalab/MinerU-4_models_onnx` (`MFR/pp_formulanet_plus_m/PP-FormulaNet_plus-M.onnx`, 174-conv HGNetV2 encoder + 1,064-node 6-layer MBart autoregressive `Loop` decoder with 50,000-vocab `lm_head`, 24 decode steps) on **AMD Ryzen 9 9950X3D (16 cores, AVX-512, `parallelism=16`)**, comparing pure warmed-up `exec.Call` (`go` static and dynamic batch modes) vs pure warmed-up `session.Run` (ORT 1.32.0 CPU), with **5 warmup rounds** and **10 timed iterations** per case (`batch1_384`: `[1, 1, 384, 384] -> [1, 24]`; `batch2_384`: `[2, 1, 384, 384] -> [2, 24]`):
+
+- **ORT 1.32.0 CPU reference**: `batch1_384` median **`107.26 ms`** (`min 106.45 ms`), `batch2_384` median **`155.99 ms`** (`min 154.52 ms`), total median **`263.24 ms`**.
+- **Baseline (`go` before optimizations)**:
+  - `static`: `batch1_384` **`188.34 ms`** (`1.76×` slower), `batch2_384` **`231.55 ms`** (`1.48×` slower), total **`419.89 ms`** (`1.60×` slower).
+  - `dynamic`: `batch1_384` **`190.74 ms`** (`1.78×` slower), `batch2_384` **`233.39 ms`** (`1.50×` slower), total **`424.13 ms`** (`1.61×` slower).
+
+### Step 1: Narrow-`M` Column-Parallel Small MatMul + Zero-Pack Narrow-`M` Routing (`avx512`, `avx2`, `neon`)
+- **Bottleneck**:
+  1. In `small.go` (`avx512`, `avx2`, `neon`), single-batch (`batchSize == 1`) small matmul only parallelized across `lhsCrossSize >= 8`. For autoregressive decode (`M ∈ {1, 2}`), all MBart decoder `fc1` (`[1, 512]×[512, 2048]`), `fc2` (`[1, 2048]×[2048, 512]`), and `q/k/v/out_proj` (`[1, 512]×[512, 512]`) ran strictly single-threaded (`~90 ms/run` on 1 of 16 cores).
+  2. `lm_head` (`[1, 512]×[512, 50000]`, 25.6M FLOPs) exceeded `SmallMatMulSizeThreshold` and entered `avx512LargeFloat32` without a pre-packed `RHSConstantData` cache (weights are `model.Variable` parameters), causing `avx512PackRHSFullStripsAsm` to copy and repack the 102 MB weight matrix on all 23 decode steps (**31.3% of total CPU cycles** vs 1.2% in the M=1 compute kernel).
+- **Change**:
+  - Extracted column-range entrypoints (`*NonTransposedColsAsm` and `*TransposedColsAsm`) in `internal/gobackend/dot/matmul/{avx512,avx2,neon}/small_{nontransposed,transposed}.go` (also upgrading `avx2/small_transposed.go` remainder rows `M % 4 != 0` from scalar to the 4-row ASM tile with stack `tmpOut`).
+  - Added single-batch column-parallel (`N`-split) dispatch in `{avx512,avx2,neon}/small.go` aligned to tile widths (`64`/`32` AVX-512, `32`/`16` AVX2, `16`/`8` NEON).
+  - Updated `{avx512,avx2,neon}/router.go` (including `smeRouter`) so narrow-`M` single-batch calls (`batchSize == 1 && lhsCrossSize <= 4`) without a pre-packed cache route directly to the zero-pack column-parallel small kernel instead of packing RHS.
+  - Verified with `-race` on AVX-512 (`galactica`), native AVX2 (`wallabi`), and Apple M6 ARM64 NEON+SME (`pea`).
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)**:
+  - `DotGeneral` total wall time (5 runs): **`630.4 ms → 425.0 ms`** (`1.48×` faster); `fc1`/`fc2` **`18.7 ms → 9.4 ms`** (`2.0×`); `k_proj`/`v_proj` **`7.5 ms → 4.4 ms`** (`1.7×`); `lm_head` **`178.2 ms → 166.6 ms`** (saturating ~70.6 GB/s DDR5 read bandwidth with zero RHS packing).
+  - End-to-end `static`: `batch1_384` **`188.34 ms → 156.01 ms`** (`-32.3 ms`, `1.21×` faster; `1.45×` vs ORT), `batch2_384` **`231.55 ms → 199.77 ms`** (`-31.8 ms`, `1.16×` faster; `1.28×` vs ORT), total **`419.89 ms → 355.78 ms`** (`1.35×` vs ORT).
+  - End-to-end `dynamic`: `batch1_384` **`190.74 ms → 164.16 ms`**, `batch2_384` **`233.39 ms → 210.08 ms`**, total **`424.13 ms → 374.23 ms`** (`1.42×` vs ORT).
+
+### Step 2: 64-Byte-Aligned NCHWc Parameter-Kernel Packing Cache
+- **Bottleneck**: `optimizeNCHWc` (`internal/gobackend/conv/nchwc_pass.go`) only pre-packed `data.cachedW` when the kernel node was `OpTypeConstant`. In `onnx-gomlx` and `ml/model.Store`, model weights are passed as `OpTypeParameter` / `OpTypeCapturedValue` buffers (`NewSharedBuffer` or `BufferFromFlatData`), so all 174 HGNetV2 convolution kernels were re-packed from scratch on every inference (`packKernelStandardNCHWc` → `reorderBlockToNCHW16cAVX512` took `0.79s` / `11.6%` of total CPU cycles).
+- **Change**:
+  - Added monotonic `version atomic.Uint64` and `isShared atomic.Bool` tracking to `gobackend.Buffer` (`buffers.go`, `activation_arena.go`), initialized on creation/pool reuse and bumped on internal mutations (`Fill`, `MutableBytes`, `Data`, `Finalize`, `PutBuffer`).
+  - Added lock-free `atomic.Pointer[nchwcPackedCache]` on `nchwcConvData` (`conv/nchwc.go`, `conv/nchwc_pass.go`) enabled when `node.Inputs[1]` is `OpTypeParameter` or `OpTypeCapturedValue`. Non-shared buffers validate in `O(1)` via `(bufPtr, version)`; shared buffers (`NewSharedBuffer`, which may be mutated externally via raw slice) additionally verify a parallelized hardware-accelerated `hash/maphash` content digest so in-place mutations always invalidate cleanly.
+  - Allocated cached packed kernels (`cachedW` and `paramWCache`) 64-byte aligned (`allocAlignedFloat32`) to avoid AVX-512 split-cache-line loads (unaligned `make([]float32)` regressed `convNCHW16cRow32AVX512Asm` by ~5 ms; 64B alignment recovered it completely).
+  - Added `TestConvNCHWcParamKernelCacheInvalidation` in `gobackend/conv_nchwc_test.go` covering shared-buffer in-place mutation invalidation and non-shared replacement buffers.
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)**:
+  - `packKernelStandardNCHWc` dropped **`0.79s → 0.00s` CPU** (`memHashAES` verification for shared buffers adds `0.21s` CPU).
+  - End-to-end `static`: `batch1_384` **`156.01 ms → 150.82 ms`** (`min 145.43 ms`, `-5.2 ms`), `batch2_384` **`199.77 ms → 194.44 ms`** (`min 184.24 ms`, `-5.3 ms`), total **`355.78 ms → 345.26 ms`** (`1.31×` vs ORT).
+  - End-to-end `dynamic`: `batch1_384` **`164.16 ms → 162.85 ms`**, `batch2_384` **`210.08 ms → 209.62 ms`**, total **`374.23 ms → 372.47 ms`** (`1.41×` vs ORT).
+
+### Step 3: ONNX Subgraph Fusion (`ConvertSubGraph`) + `FusedAttentionQKVProjection` Runtime-Weight Fast Path & Tile-Aligned Small MatMul Chunking
+- **Bottleneck**:
+  1. `onnx-gomlx`'s fusion pass (`detectFusionPatterns`) only ran on the root `GraphProto`, skipping all `Loop` and `If` subgraph bodies (including the entire 6-layer MBart autoregressive decoder loop in `PP-FormulaNet_plus-M`, leaving `q/k/v_proj`, `MatMul+Add` dense layers, and 6-op decomposed `GELU` unfused).
+  2. Enabling subgraph fusion immediately exposed three `gobackend` bottlenecks affecting all runtime `Parameter`/`CapturedValue` models:
+     - **`FusedAttentionQKVProjection` (`fusedops/attentionqkv.go`)**: when `wQKV` is a runtime parameter/captured variable (`wConstantData == nil`), `qkvExecMatmul` / `qkvExecMatmulHalf` copied the entire `[K, qDim+2*kvDim]` weight matrix (`3 MiB × 690 calls = 2.07 GB` over 5 runs) single-threaded via `qkvSplitWeights` on every call before running 3 separate matmuls — causing an initial **+22 ms regression** (`batch1_384` `150.8 → 173.0 ms`, `FusedAttentionQKVProjection` `132.9 ms` wall / `164.5 ms` CPU).
+     - **`*LargeMulti*` (`dot/matmul/{avx512,avx2,neon}/large.go`)**: `ExecuteWithEpilogue` bypassed `router.go` for fused dense layers with bias/activation and lacked Step 1's `narrowMNoPack` bypass, causing unpacked narrow-`M` (`M <= 4`) `FusedDense`/`FusedMultiDense` layers above `SmallMatMulSizeThreshold` to re-pack RHS weights on every call.
+     - **Unaligned column chunking (`dot/matmul/{avx512,avx2,neon}/small.go`)**: `ParallelizeChunks(rhsCrossSize, colsPerWorker, ...)` split `N` at arbitrary non-tile boundaries (e.g., `1536 / 16 = 96` on `wQKV`, forcing `64 + 16 + 16` = 3 K-passes per worker instead of 1–2; and `50000 / 16 = 3125` on `lm_head`, shifting 15/16 workers off 64B cache-line alignment).
+- **Change**:
+  - **`onnx-gomlx`** (`internal/onnxgomlx/{onnxgomlx,fusion,graph,variables}.go`, `fusion/subgraph_test.go`):
+    - Added recursive subgraph fusion detection (`Model.SubGraphFusions`) across `Loop`/`If` subgraphs, honoring input/initializer shadowing, marking subgraph outputs as externally consumed, promoting synthesized `__fused_wQKV_*` initializers used by selected candidates to `rootGraph.Initializer` (and retaining them in `FreeUnusedVariables`), capturing fusion external inputs in `PrepareSubGraphCaptures`, and dispatching subgraph fusions in `ConvertSubGraph`.
+  - **`compute`** (`internal/gobackend/fusedops/attentionqkv.go`, `fusedops/fusedops_test.go`, `dot/matmul/{avx512,avx2,neon}/{large,small}.go` + generated `bf16`/`f16`/`f64` variants):
+    - In `qkvExecMatmul` / `qkvExecMatmulHalf`, when `wConstantData == nil && lhsCrossSize < inFeatures`, execute ONE combined `x @ wQKV` (`[M, K] × [K, qDim+2*kvDim]`) matmul (reusing a stack buffer for small `M*totalOut <= 4096`, or `tmpF32` for half-precision) and split the smaller `[M, totalOut]` output with fused bias addition (`qkvSplitOutputWithBias` / `qkvSplitOutputWithBiasHalf`), eliminating `qkvSplitWeights` completely.
+    - Added `narrowMNoPack` to `{avx512,avx2,neon}/large.go` (`*LargeMulti*`) matching `router.go`.
+    - Aligned column-parallel small matmul chunking in `{avx512,avx2,neon}/small.go` over `numTiles = ceil(rhsCrossSize / colAlign)` so every worker starts on an exact tile boundary (`64`/`32` AVX-512, `32`/`16` AVX2, `16`/`8` NEON).
+    - Verified with `-race` on AVX-512 (`galactica`), native AVX2 (`wallabi`), and Apple M6 ARM64 NEON+SME (`pea`).
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)**:
+  - `FusedAttentionQKVProjection` dropped **`132.9 ms → 44.9 ms`** (**`2.96×` faster**); total executed ops over 5 runs dropped **`126,515 → 116,430`** (`-10,085` dispatches) and sum-of-ops dropped **`854.7 ms → 786.0 ms`** (`-8.0%`).
+  - End-to-end `go` `static`: `batch1_384` **`150.82 ms → 149.76 ms`** (`min 145.12 ms`), `batch2_384` **`194.44 ms → 191.72 ms`** (`min 182.90 ms`), total **`345.26 ms → 341.48 ms`** (`1.30×` vs ORT).
+  - End-to-end `go` `dynamic`: `batch1_384` **`162.85 ms → 162.18 ms`** (`min 156.46 ms`), `batch2_384` **`209.62 ms → 208.57 ms`**, total **`372.47 ms → 370.74 ms`** (`1.41×` vs ORT).
+  - End-to-end `cuda` `static` (RTX 5090): `batch1_384` **`56.51 ms → 55.65 ms`**, `batch2_384` **`60.49 ms → 59.03 ms`**, total **`117.00 ms → 114.68 ms`**.
+
+### Step 4: Symbolic Shape Preservation in `Reshape`/`Expand`/`ConstantOfShape` + Zero-Copy `BroadcastInDim`
+- **Bottleneck**:
+  1. Inside `PP-FormulaNet_plus-M`'s 23-step decoder `Loop`, `runtimeReshape` (`onnx-gomlx/internal/onnxgomlx/ops/reshape.go`) failed to trace dynamic shape dimensions produced by `Shape`, `Gather(Shape)`, `Slice(Shape)`, `Unsqueeze`, `Mul(dim, const)`, and `Where(Equal([batch, -1], [-1, -1]), [1, 1], [batch, -1])` (PyTorch's `tensor.expand(batch, -1)` ONNX idiom). As a result:
+     - All 36 attention reshapes without `-1` emitted a full runtime `-1`-inference subgraph (`Slice`, `Equal`, `Where`, `Mul`, `DynamicShape`, `ReduceProduct`, `Max`, `Div`) — **60,725+ redundant scalar shape ops** per 5 runs even in `static` mode.
+     - `Reshape`, `ConstantOfShape`, and `Expand` minted distinct `#onnx_reshape_*` / `#onnx_const_of_shape_*` / `#onnx_expand_*` axis names instead of preserving `"batch"` / `"seq"` (and deterministic `#onnx_scaled_16_batch` across sibling Q/K/V reshapes), causing downstream `ConvertMatMul` and `ConvertBinaryOp` to emit **9,220 `DynamicBroadcastInDim` calls (`444 MiB` of copies!)**, **38,845 `DynamicDimensionSize`**, and **37,230 `Where`** ops in `dynamic` mode (`221,870` total ops, explaining the ~29 ms `dynamic`-vs-`static` gap).
+  2. In `compute/internal/gobackend/ops/broadcastindim.go`, `broadcastToShape` always allocated and copied the full buffer even when a runtime `DynamicBroadcastInDim` (or `BroadcastInDim`) had `targetShape.Size() == operand.RawShape.Size()` with order-preserving `broadcastAxes` (a pure identity or size-1 insertion).
+- **Change**:
+  - **`onnx-gomlx`** (`internal/onnxgomlx/ops/{reshape,constant,shape_ops}.go`, `ops/dynamic_test.go`):
+    - Replaced `reshapeTargetStaticDims` with recursive `analyzeReshapeTarget` classifying each target dim as `Static`, `AxisRef(srcNode, srcAxis)`, `Scaled(srcNode, srcAxis, k)`, `NonNeg`, or `Unknown` across `Shape`, `Gather(Shape)`, `Slice(Shape)`, `Unsqueeze`/`Squeeze`/`Reshape`/`Identity`/`Cast`, `Mul`, `Add`, `Where(Equal(...))`, and `Concat`.
+    - Updated `runtimeReshape` to preserve `DimensionSpecFor(srcNode, srcAxis)` and deterministic `#onnx_scaled_<k>_<base>` names across sibling reshapes, skip `allowzero=0` `Equal`/`Where` when `val == 0` provably implies `operand.Dim(axis) == 0`, omit the entire `-1`-inference subgraph when all non-static entries are provably non-negative, infer single remaining operand axes via algebraic cancellation (`resolveInferredDimFromOperand`), and elide identity reshapes (`dynamicReshapeOrIdentity`).
+    - Wired `convertConstantOfShape` and `convertExpand` to use `analyzeReshapeTarget` (`runtimeConstantOfShapeWithInfos`, `runtimeExpandWithInfos`), preserving `"batch"` and static `1` through KV-cache initialization and `embed_positions/Expand`.
+    - Added `TestSymbolicShapeReshapeExpandConstantOfShape` in `internal/onnxgomlx/ops/dynamic_test.go`.
+  - **`compute`** (`internal/gobackend/ops/broadcastindim.go`, `gobackend/dynamic_test.go`):
+    - Added zero-copy `reshapeToShape` fast path in `broadcastToShape` when `targetShape.Size() == operand.RawShape.Size() > 0` and non-unit `broadcastAxes` are strictly increasing (buffer ownership reuse or zero-copy `NewView`).
+    - Added `TestBroadcastInDimZeroCopyAndTranspose` in `gobackend/dynamic_test.go`.
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D AVX-512 + RTX 5090 CUDA, 5 warmup / 10 iters)**:
+  - Executed op dispatches (5 runs): `static` **`116,430 → 55,705` (`-52.2%`)**; `dynamic` **`221,870 → 69,350` (`-68.7%`)** (`DynamicBroadcastInDim` traffic dropped **`444.0 MiB → 5.4 MiB`, `82×` less**).
+  - End-to-end `go` `static`: `batch1_384` **`149.76 ms → 146.55 ms`** (`min 144.45 ms`), `batch2_384` **`191.72 ms → 188.96 ms`** (`min 179.97 ms`), total **`341.48 ms → 335.51 ms`** (`1.27×` vs ORT `263.24 ms`).
+  - End-to-end `go` `dynamic`: `batch1_384` **`162.18 ms → 151.58 ms`** (`-10.6 ms`), `batch2_384` **`208.57 ms → 188.83 ms`** (`-19.7 ms`, matching `static`!), total **`370.74 ms → 340.41 ms`** (`-30.3 ms`, closing the `dynamic`-vs-`static` gap from `29.3 ms` to **`4.9 ms` / `1.4%`**).
+  - End-to-end `cuda` (RTX 5090): `static` **`114.68 ms → 41.14 ms`** (**`2.79×` faster**; `batch1_384 = 19.05 ms`, `batch2_384 = 22.09 ms`), `dynamic` **`43.13 ms`** (`batch1_384 = 20.00 ms`, `batch2_384 = 23.13 ms`).
+
+### Cumulative Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)
+
+| Stage | `go` static `batch1` | `go` static `batch2` | `go` static total | `go` dynamic total | `go` static vs ORT CPU (`263.24 ms`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **Baseline** | `188.34 ms` | `231.55 ms` | `419.89 ms` | `424.13 ms` | `1.60×` |
+| **+ Step 1** (Narrow-`M` col-parallel + zero-pack) | `156.01 ms` | `199.77 ms` | `355.78 ms` | `374.23 ms` | `1.35×` |
+| **+ Step 2** (64B-aligned NCHWc param kernel cache) | `150.82 ms` | `194.44 ms` | `345.26 ms` | `372.47 ms` | `1.31×` |
+| **+ Step 3** (Subgraph fusion + QKV runtime fast path + tile-aligned cols) | `149.76 ms` | `191.72 ms` | `341.48 ms` | `370.74 ms` | `1.30×` |
+| **+ Step 4** (Symbolic `Reshape`/`Expand`/`ConstantOfShape` + zero-copy `BroadcastInDim`) | **`146.55 ms`** | **`188.96 ms`** | **`335.51 ms`** | **`340.41 ms`** | **`1.27×`** *(batch2: `1.21×`)* |
+| *Total Improvement* | **`-41.79 ms` (`1.29×`)** | **`-42.59 ms` (`1.23×`)** | **`-84.38 ms` (`1.25×`)** | **`-83.72 ms` (`1.25×`)** | *ORT CPU: `107.26 / 155.99 / 263.24 ms`* |
+
+
+
 
 
 

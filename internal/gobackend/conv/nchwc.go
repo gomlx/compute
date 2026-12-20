@@ -3,9 +3,12 @@
 package conv
 
 import (
+	"hash/maphash"
+	"math/bits"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/gomlx/compute"
@@ -390,27 +393,94 @@ const (
 	nchwcKindDepthwise
 )
 
+func allocAlignedFloat32(n int) []float32 {
+	if n <= 0 {
+		return nil
+	}
+	raw := make([]float32, n+16)
+	addr := uintptr(unsafe.Pointer(&raw[0]))
+	if rem := addr & 63; rem != 0 {
+		shift := (64 - rem) / 4
+		return raw[shift : shift+uintptr(n)]
+	}
+	return raw[:n]
+}
+
+// nchwcPackedCache caches a packed NCHWc kernel for a parameter/captured weight buffer
+// (typically a model.Variable weight in inference). For non-shared buffers, (buf, version)
+// is an exact O(1) immutability check; for shared buffers (NewSharedBuffer), the content
+// hash is also verified so external in-place mutations always invalidate the cache.
+type nchwcPackedCache struct {
+	buf     *gobackend.Buffer
+	version uint64
+	hash    uint64
+	packedW []float32
+}
+
+var nchwcHashSeed = maphash.MakeSeed()
+
+func hashBufferBytes(backend *gobackend.Backend, buf *gobackend.Buffer) uint64 {
+	byteSize := int(buf.RawShape.ByteSize())
+	if byteSize <= 0 || len(buf.RawBytes) < byteSize {
+		return 1
+	}
+	raw := buf.RawBytes[:byteSize]
+	const chunkBytes = 256 * 1024
+	if backend == nil || backend.Scheduler == nil || !backend.Scheduler.IsEnabled() || byteSize < 2*chunkBytes {
+		h := maphash.Bytes(nchwcHashSeed, raw)
+		if h == 0 {
+			h = 1
+		}
+		return h
+	}
+	numChunks := (byteSize + chunkBytes - 1) / chunkBytes
+	var partials [256]uint64
+	var chunkHashes []uint64
+	if numChunks <= len(partials) {
+		chunkHashes = partials[:numChunks]
+	} else {
+		chunkHashes = make([]uint64, numChunks)
+	}
+	backend.Scheduler.ParallelizeChunks(numChunks, 1, func(start, end int) {
+		for c := start; c < end; c++ {
+			lo := c * chunkBytes
+			hi := min(lo+chunkBytes, byteSize)
+			chunkHashes[c] = maphash.Bytes(nchwcHashSeed, raw[lo:hi])
+		}
+	})
+	var combined uint64 = 0x9e3779b97f4a7c15
+	for _, ch := range chunkHashes {
+		combined = bits.RotateLeft64(combined^ch, 17) * 0xbf58476d1ce4e5b9
+	}
+	if combined == 0 {
+		combined = 1
+	}
+	return combined
+}
+
 // nchwcConvData holds compile-time precomputed metadata and optional constant-weight caches
 // for an NCHWc-rewritten ConvGeneral node.
 type nchwcConvData struct {
-	orig       *convNode
-	ks         *NCHWcKernelSet
-	cBlk       int
-	kind       nchwcConvKind
-	logicalOut shapes.Shape // [B, outC, outH, outW] (B may be dynamic)
-	inC        int
-	inH, inW   int
-	outC       int
-	outH, outW int
-	kH, kW     int
-	strideH    int
-	strideW    int
-	padTop     int
-	padLeft    int
-	postOp     convPostOp
-	branchInCs []int     // non-nil for nchwcKindConcat1x1
-	cachedW    []float32 // pre-packed constant kernel if kernel node was OpTypeConstant
-	cachedBias []float32 // padded constant bias [ocBlocks*cBlk] if bias node was OpTypeConstant
+	orig        *convNode
+	ks          *NCHWcKernelSet
+	cBlk        int
+	kind        nchwcConvKind
+	logicalOut  shapes.Shape // [B, outC, outH, outW] (B may be dynamic)
+	inC         int
+	inH, inW    int
+	outC        int
+	outH, outW  int
+	kH, kW      int
+	strideH     int
+	strideW     int
+	padTop      int
+	padLeft     int
+	postOp      convPostOp
+	branchInCs  []int     // non-nil for nchwcKindConcat1x1
+	cachedW     []float32 // pre-packed constant kernel if kernel node was OpTypeConstant
+	cachedBias  []float32 // padded constant bias [ocBlocks*cBlk] if bias node was OpTypeConstant
+	cacheParamW bool      // true when kernel input is OpTypeParameter or OpTypeCapturedValue
+	paramWCache atomic.Pointer[nchwcPackedCache]
 }
 
 func (d *nchwcConvData) postOpPreservesZero(clampMin, clampMax float32, hasClamp bool) bool {
@@ -585,14 +655,49 @@ func execConvNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	return outBuf, nil
 }
 
-func (d *nchwcConvData) getPackedStandardW(backend *gobackend.Backend, kernelBuf *gobackend.Buffer) ([]float32, *gobackend.Buffer, error) {
+func (d *nchwcConvData) getPackedW(
+	backend *gobackend.Backend,
+	kernelBuf *gobackend.Buffer,
+	packedElems int,
+	packFn func(kerFlat, packedW []float32),
+) ([]float32, *gobackend.Buffer, error) {
 	if d.cachedW != nil {
 		return d.cachedW, nil, nil
 	}
-	cBlk := d.cBlk
-	ocBlocks := nchwcBlocks(d.outC, cBlk)
-	icBlocks := nchwcBlocks(d.inC, cBlk)
-	wBuf, packedW, err := GetScratchFloat32(backend, ocBlocks*icBlocks*d.kH*d.kW*cBlk*cBlk)
+	if d.cacheParamW {
+		bufVer := kernelBuf.Version()
+		isShared := kernelBuf.IsShared()
+		var h uint64
+		if entry := d.paramWCache.Load(); entry != nil && entry.buf == kernelBuf && entry.version == bufVer {
+			if !isShared {
+				return entry.packedW, nil, nil
+			}
+			h = hashBufferBytes(backend, kernelBuf)
+			if h == entry.hash {
+				return entry.packedW, nil, nil
+			}
+		}
+		if isShared && h == 0 {
+			h = hashBufferBytes(backend, kernelBuf)
+		}
+		kerFlat, kerScratch, err := bufferToFloat32Slice(backend, kernelBuf)
+		if err != nil {
+			return nil, nil, err
+		}
+		if kerScratch != nil {
+			defer backend.PutBuffer(kerScratch)
+		}
+		packedW := allocAlignedFloat32(packedElems)
+		packFn(kerFlat, packedW)
+		d.paramWCache.Store(&nchwcPackedCache{
+			buf:     kernelBuf,
+			version: bufVer,
+			hash:    h,
+			packedW: packedW,
+		})
+		return packedW, nil, nil
+	}
+	wBuf, packedW, err := GetScratchFloat32(backend, packedElems)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -604,8 +709,17 @@ func (d *nchwcConvData) getPackedStandardW(backend *gobackend.Backend, kernelBuf
 	if kerScratch != nil {
 		defer backend.PutBuffer(kerScratch)
 	}
-	packKernelStandardNCHWc(backend, d.ks.ReorderTo, kerFlat, packedW, d.outC, d.inC, d.kH, d.kW, cBlk)
+	packFn(kerFlat, packedW)
 	return packedW, wBuf, nil
+}
+
+func (d *nchwcConvData) getPackedStandardW(backend *gobackend.Backend, kernelBuf *gobackend.Buffer) ([]float32, *gobackend.Buffer, error) {
+	cBlk := d.cBlk
+	ocBlocks := nchwcBlocks(d.outC, cBlk)
+	icBlocks := nchwcBlocks(d.inC, cBlk)
+	return d.getPackedW(backend, kernelBuf, ocBlocks*icBlocks*d.kH*d.kW*cBlk*cBlk, func(kerFlat, packedW []float32) {
+		packKernelStandardNCHWc(backend, d.ks.ReorderTo, kerFlat, packedW, d.outC, d.inC, d.kH, d.kW, cBlk)
+	})
 }
 
 func (d *nchwcConvData) execStandard(
@@ -1098,29 +1212,15 @@ func (d *nchwcConvData) execPointwise1x1(
 }
 
 func (d *nchwcConvData) getPackedConcat1x1W(backend *gobackend.Backend, kernelBuf *gobackend.Buffer) ([]float32, *gobackend.Buffer, error) {
-	if d.cachedW != nil {
-		return d.cachedW, nil, nil
-	}
 	cBlk := d.cBlk
 	ocBlocks := nchwcBlocks(d.outC, cBlk)
 	totalICBlocks := 0
 	for _, brC := range d.branchInCs {
 		totalICBlocks += nchwcBlocks(brC, cBlk)
 	}
-	wBuf, packedW, err := GetScratchFloat32(backend, ocBlocks*totalICBlocks*cBlk*cBlk)
-	if err != nil {
-		return nil, nil, err
-	}
-	kerFlat, kerScratch, err := bufferToFloat32Slice(backend, kernelBuf)
-	if err != nil {
-		backend.PutBuffer(wBuf)
-		return nil, nil, err
-	}
-	if kerScratch != nil {
-		defer backend.PutBuffer(kerScratch)
-	}
-	packKernelConcat1x1NCHWc(backend, d.ks.ReorderTo, kerFlat, packedW, d.outC, d.branchInCs, cBlk)
-	return packedW, wBuf, nil
+	return d.getPackedW(backend, kernelBuf, ocBlocks*totalICBlocks*cBlk*cBlk, func(kerFlat, packedW []float32) {
+		packKernelConcat1x1NCHWc(backend, d.ks.ReorderTo, kerFlat, packedW, d.outC, d.branchInCs, cBlk)
+	})
 }
 
 func (d *nchwcConvData) execConcat1x1(
@@ -1345,22 +1445,14 @@ func (d *nchwcConvData) execStem(
 ) error {
 	cBlk := d.cBlk
 	ocBlocks := nchwcBlocks(d.outC, cBlk)
-	packedW := d.cachedW
-	if packedW == nil {
-		wBuf, slice, err := GetScratchFloat32(backend, ocBlocks*d.inC*d.kH*d.kW*cBlk)
-		if err != nil {
-			return err
-		}
-		defer backend.PutBuffer(wBuf)
-		kerFlat, kerScratch, err := bufferToFloat32Slice(backend, inputs[1])
-		if err != nil {
-			return err
-		}
-		if kerScratch != nil {
-			defer backend.PutBuffer(kerScratch)
-		}
+	packedW, wBuf, err := d.getPackedW(backend, inputs[1], ocBlocks*d.inC*d.kH*d.kW*cBlk, func(kerFlat, slice []float32) {
 		packKernelStemNCHWc(kerFlat, slice, d.outC, d.inC, d.kH, d.kW, cBlk)
-		packedW = slice
+	})
+	if err != nil {
+		return err
+	}
+	if wBuf != nil {
+		defer backend.PutBuffer(wBuf)
 	}
 
 	inFlat, inScratch, err := bufferToFloat32Slice(backend, inputs[0])
@@ -1426,22 +1518,14 @@ func (d *nchwcConvData) execDepthwise(
 ) error {
 	cBlk := d.cBlk
 	cBlocks := nchwcBlocks(d.outC, cBlk)
-	packedW := d.cachedW
-	if packedW == nil {
-		wBuf, slice, err := GetScratchFloat32(backend, cBlocks*d.kH*d.kW*cBlk)
-		if err != nil {
-			return err
-		}
-		defer backend.PutBuffer(wBuf)
-		kerFlat, kerScratch, err := bufferToFloat32Slice(backend, inputs[1])
-		if err != nil {
-			return err
-		}
-		if kerScratch != nil {
-			defer backend.PutBuffer(kerScratch)
-		}
+	packedW, wBuf, err := d.getPackedW(backend, inputs[1], cBlocks*d.kH*d.kW*cBlk, func(kerFlat, slice []float32) {
 		packKernelDepthwiseNCHWc(kerFlat, slice, d.outC, d.kH, d.kW, cBlk)
-		packedW = slice
+	})
+	if err != nil {
+		return err
+	}
+	if wBuf != nil {
+		defer backend.PutBuffer(wBuf)
 	}
 
 	inFlat := inputs[0].Flat.([]float32)

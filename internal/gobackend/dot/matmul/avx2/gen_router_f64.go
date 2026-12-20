@@ -38,7 +38,10 @@ func avx2RouterFloat64( //alt:f64
 	mustUseLarge := (lhs == nil && nodeData != nil && nodeData.LHSConstantData != nil) ||
 		(rhs == nil && nodeData != nil && nodeData.RHSConstantData != nil)
 	forcePack := nodeData != nil && (nodeData.LHSConstantData.ForceCache() || nodeData.RHSConstantData.ForceCache())
-	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold)) {
+	//alt:f32|bf16|f16 const narrowMMinCols = 32
+	const narrowMMinCols = 16 //alt:f64
+	narrowMNoPack := AVX2UseAsm && batchSize == 1 && lhsCrossSize <= 4 && rhsCrossSize >= narrowMMinCols
+	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && (flops < matmul.SmallMatMulSizeThreshold || narrowMNoPack))) {
 		if nodeData != nil && nodeData.SingleThreaded {
 			if layout == dot.LayoutNonTransposed {
 				//alt:f32 avx2SmallFloat32(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
