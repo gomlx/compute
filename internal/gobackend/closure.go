@@ -78,6 +78,16 @@ func (n *Node) AddNodeCapturedInputs(closure *Function) {
 	n.CapturedInputs = append(n.CapturedInputs, capturedNodes)
 }
 
+// CaptureIndex returns the index into Function.CapturedLocalNodes / closureInputs.Buffers
+// if n is an OpTypeCapturedValue node.
+func (n *Node) CaptureIndex() (int, bool) {
+	if n == nil || n.OpType != compute.OpTypeCapturedValue {
+		return -1, false
+	}
+	idx, ok := n.Data.(capturedNodeData)
+	return int(idx), ok
+}
+
 // ValidateClosure validates that a compute.Function is a compiled closure of the current function.
 func (f *Function) ValidateClosure(opName, closureName string, closure compute.Function) (*Function, error) {
 	fn, ok := closure.(*Function)

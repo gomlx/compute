@@ -71,6 +71,7 @@ type FunctionExecutable struct {
 	parallelActiveDepCounts []int32
 	parallelInitialReady    []int
 	parallelExpected        int32
+	worthParallelExecution  bool
 
 	// ExecutionBuffersPool allows reuse of execution buffers.
 	ExecutionBuffersPool sync.Pool
@@ -1602,16 +1603,6 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 		}
 	}
 
-	// donate defaults to false
-	if len(donate) == 0 {
-		donate = make([]bool, len(inputs))
-	}
-
-	// donateCaptures defaults to false (no donation)
-	if len(donateCaptures) == 0 {
-		donateCaptures = make([]bool, len(capturedInputs))
-	}
-
 	// Get execution buffers from pool and reset
 	execBuf := fe.ExecutionBuffersPool.Get().(*funcExecBuffers)
 	execBuf.readyClosed = false
@@ -1630,31 +1621,34 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 		execBuf.numUsed[i].Store(0)
 	}
 
-	// Set up parameters from inputs using idx directly
+	// Set up parameters from inputs using idx directly.
+	// Nil/empty donate defaults to false without allocating a slice.
 	for i, inputNode := range funcParams {
+		donated := i < len(donate) && donate[i]
 		inputIdx := inputNode.Index
 		if inputIdx >= fe.NumNodesToProcess || fe.NumUses[inputIdx] == 0 {
-			if donate[i] {
+			if donated {
 				backend.PutBuffer(inputs[i])
 			}
 			continue
 		}
 		execBuf.results[inputIdx] = inputs[i]
-		execBuf.owned[inputIdx] = donate[i]
+		execBuf.owned[inputIdx] = donated
 	}
 
 	// Set up captured values from parent scope.
 	// If donateCaptures[i] is true, the closure takes ownership of the buffer.
-	for i, captureNode := range fe.Function.CapturedLocalNodes {
+	for i, captureNode := range capturedNodes {
+		donated := i < len(donateCaptures) && donateCaptures[i]
 		captureIdx := captureNode.Index
 		if captureIdx >= fe.NumNodesToProcess || fe.NumUses[captureIdx] == 0 {
-			if donateCaptures[i] {
+			if donated {
 				backend.PutBuffer(capturedInputs[i])
 			}
 			continue
 		}
 		execBuf.results[captureIdx] = capturedInputs[i]
-		execBuf.owned[captureIdx] = donateCaptures[i]
+		execBuf.owned[captureIdx] = donated
 	}
 
 	// Decide execution mode
@@ -1663,7 +1657,7 @@ func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buf
 	}
 	executionMode := backend.OpsExecutionType
 	if executionMode == OpsExecutionDynamic {
-		if backend.NumLiveExecutions.Load() <= 1 {
+		if fe.worthParallelExecution && backend.NumLiveExecutions.Load() <= 1 {
 			executionMode = OpsExecutionParallel
 		} else {
 			executionMode = OpsExecutionSequential
@@ -1831,6 +1825,140 @@ func (fe *FunctionExecutable) initParallelPlan() {
 			fe.parallelInitialReady = append(fe.parallelInitialReady, nodeIdx)
 		}
 	}
+	fe.worthParallelExecution = fe.computeWorthParallelExecution()
+}
+
+// tinyParallelOpMaxElements is the maximum static element count (for both output and inputs)
+// below which a simple non-heavy op is considered too cheap to justify waking an inter-op
+// parallel branch executor goroutine (e.g., a loop counter increment `i += 1`).
+const tinyParallelOpMaxElements = 64
+
+func isTinyInterOpNode(node *Node) bool {
+	if node == nil || node.IsMultiOutputs() || node.CustomExecutor != nil {
+		return false
+	}
+	if NodeClosureExecutors[node.OpType] != nil {
+		return false
+	}
+	switch node.OpType {
+	case compute.OpTypeCall,
+		compute.OpTypeDotGeneral,
+		compute.OpTypeConvGeneral,
+		compute.OpTypeFFT,
+		compute.OpTypeFusedDense,
+		compute.OpTypeFusedDenseVJP,
+		compute.OpTypeFusedQuantizedDense,
+		compute.OpTypeFusedQuantizedDenseVJP,
+		compute.OpTypeFusedAttentionQKVProjection,
+		compute.OpTypeFusedScaledDotProductAttention,
+		compute.OpTypeFusedScaledDotProductAttentionVJP,
+		compute.OpTypeFusedLinearAttention,
+		compute.OpTypeFusedLayerNorm,
+		compute.OpTypeFusedLayerNormVJP,
+		compute.OpTypeFusedSoftmax,
+		compute.OpTypeFusedTopK,
+		compute.OpTypeFusedRoPE:
+		return false
+	}
+	if !node.Shape.Ok() || node.Shape.IsDynamic() || node.Shape.Size() > tinyParallelOpMaxElements {
+		return false
+	}
+	for _, in := range node.Inputs {
+		if in == nil || !in.Shape.Ok() || in.Shape.IsDynamic() || in.Shape.Size() > tinyParallelOpMaxElements {
+			return false
+		}
+	}
+	return true
+}
+
+// computeWorthParallelExecution reports whether this function has at least two potentially
+// concurrent branches containing non-trivial work (worth paying executeParallel's channel
+// and worker-dispatch overhead). Linear chains, single-op closures (like `i < limit`), and
+// loops where the only extra branch is a tiny scalar op (like `i += 1`) return false and run
+// on the zero-overhead sequential path when OpsExecutionDynamic is active.
+func (fe *FunctionExecutable) computeWorthParallelExecution() bool {
+	if len(fe.parallelActiveNodes) <= 1 {
+		return false
+	}
+
+	// Bottom-up pass in reverse schedule order: mark nodes that are non-trivial or can reach
+	// a non-trivial dependent node.
+	hasNontrivial := make([]bool, fe.NumNodesToProcess)
+	for i := len(fe.Schedule) - 1; i >= 0; i-- {
+		nodeIdx := fe.Schedule[i]
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		node := fe.Function.Nodes[nodeIdx]
+		if node == nil || isPreResolvedLeafNode(node) {
+			continue
+		}
+		if !node.IsNodeSelectOutput && !isTinyInterOpNode(node) {
+			hasNontrivial[nodeIdx] = true
+			continue
+		}
+		if node.IsMultiOutputs() {
+			for _, outNode := range node.MultiOutputsNodes {
+				if outNode.Index < fe.NumNodesToProcess && hasNontrivial[outNode.Index] {
+					hasNontrivial[nodeIdx] = true
+					break
+				}
+			}
+			if hasNontrivial[nodeIdx] {
+				continue
+			}
+		}
+		for _, depIdx := range fe.Dependents[nodeIdx] {
+			if hasNontrivial[depIdx] {
+				hasNontrivial[nodeIdx] = true
+				break
+			}
+		}
+	}
+
+	// Parallel if >= 2 independent initial ready roots lead to non-trivial work.
+	nontrivialRoots := 0
+	for _, rootIdx := range fe.parallelInitialReady {
+		if hasNontrivial[rootIdx] {
+			nontrivialRoots++
+			if nontrivialRoots >= 2 {
+				return true
+			}
+		}
+	}
+
+	// Or if any active node (or multi-output sub-node) fans out to >= 2 non-trivial dependents.
+	for _, nodeIdx := range fe.parallelActiveNodes {
+		node := fe.Function.Nodes[nodeIdx]
+		if node.IsMultiOutputs() {
+			nontrivialDeps := 0
+			for _, outNode := range node.MultiOutputsNodes {
+				if outNode.Index >= fe.NumNodesToProcess || fe.NumUses[outNode.Index] == 0 {
+					continue
+				}
+				for _, depIdx := range fe.Dependents[outNode.Index] {
+					if hasNontrivial[depIdx] {
+						nontrivialDeps++
+						if nontrivialDeps >= 2 {
+							return true
+						}
+					}
+				}
+			}
+		} else {
+			nontrivialDeps := 0
+			for _, depIdx := range fe.Dependents[nodeIdx] {
+				if hasNontrivial[depIdx] {
+					nontrivialDeps++
+					if nontrivialDeps >= 2 {
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	return false
 }
 
 // nodeCompleted records completion of nodeIdx and its sub-outputs (for multi-output ops),
