@@ -117,18 +117,21 @@ func execIf(
 	var branchFn *gobackend.Function
 	var capturedInputs []*gobackend.Buffer
 	var donateCaptures []bool
+	var parentBindings shapes.AxisBindings
 	if pred {
 		branchFn = data.trueBranch
 		capturedInputs = closureInputs[0].Buffers
 		donateCaptures = closureInputs[0].Owned
+		parentBindings = closureInputs[0].ParentBindings
 	} else {
 		branchFn = data.falseBranch
 		capturedInputs = closureInputs[1].Buffers
 		donateCaptures = closureInputs[1].Owned
+		parentBindings = closureInputs[1].ParentBindings
 	}
 
 	// Execute the branch with proper donation of captured values
-	outputs, err := branchFn.Compiled.Execute(backend, nil, nil, capturedInputs, donateCaptures, nil)
+	outputs, err := branchFn.Compiled.ExecuteClosure(backend, nil, nil, capturedInputs, donateCaptures, parentBindings)
 	// Donated captured buffers are now owned by the branch: mark them as consumed so the caller doesn't free them again.
 	for i, donated := range donateCaptures {
 		if donated {

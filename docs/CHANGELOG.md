@@ -1,5 +1,10 @@
 ## Next
 
+- 2026-12-20:
+  - `internal/gobackend`, `internal/gobackend/ops`, `support/backendtest`:
+    - Fixed dynamic shape axis binding and specialization for closure-executing ops (`If`, `While`, `Sort`, and nested closures): `extractBindingsFromInputs` now binds dynamic axes from both `Parameters` and `CapturedLocalNodes`, validates captured input counts before extraction, frees donated buffers on early validation/binding errors, caches `ShapeSpecialization`s per `FunctionExecutable` (eliminating per-iteration/comparison re-specialization and avoiding map allocations on static functions), and propagates enclosing `ParentBindings` to closures for unbound dynamic axes (e.g., `Iota` or zero-size `BroadcastInDim`). Also guarded `Function.DynamicAxisValue` against cross-sibling closure captures.
+    - Added unit tests (`TestClosureDynamicCapturedBindings` in `internal/gobackend/function_test.go`) and compliance tests (`Functions/DynamicCapturedTensors/{If,While,Sort}` in `support/backendtest/function.go`).
+
 - 2026-12-18:
   - `internal/gobackend/ops`, `internal/gobackend/conv`:
     - Added bit-exact **`QuantizeFusion` graph transformation** (`ops/fuse_quantize{,_simd,_amd64,_arm64}.go`, priority 80) fusing three common quantization/dequantization subgraphs into single-pass parallel SIMD `CustomExecutor` nodes across AVX-512, AVX2, and ARM64 NEON:

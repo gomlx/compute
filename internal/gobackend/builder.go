@@ -232,6 +232,10 @@ func (b *Builder) Finalize() {
 	b.releaseConstantArenaRefs()
 	for _, fn := range b.Functions {
 		if fn != nil {
+			if fn.Compiled != nil {
+				fn.Compiled.Finalize()
+				fn.Compiled = nil
+			}
 			for _, node := range fn.Nodes {
 				node.Finalize()
 			}
@@ -239,7 +243,6 @@ func (b *Builder) Finalize() {
 			fn.nodeDedup = nil
 			fn.Parameters = nil
 			fn.Outputs = nil
-			fn.Compiled = nil
 		}
 	}
 	b.Functions = nil

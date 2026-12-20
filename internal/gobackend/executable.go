@@ -86,6 +86,17 @@ type FunctionExecutable struct {
 	// of weights (FusedQuantizedDense / FusedDense), so top-level Execute warms the cached DRAM probe
 	// once in a quiet state before launching parallel graph/worker execution.
 	hasLargeStreamingOp bool
+
+	// specializations caches resolved-shape versions of this function for dynamic shapes.
+	// map[string]*ShapeSpecialization where key is bindings.Key()
+	specializations sync.Map
+
+	// hasDynamicInputs is true if any parameter or captured input node has dynamic dimensions.
+	hasDynamicInputs bool
+
+	// unboundDynamicAxes lists dynamic axis variable names referenced by live nodes in this
+	// function that are not directly defined by its parameters or captured nodes.
+	unboundDynamicAxes []string
 }
 
 // newFunctionExecutable creates a FunctionExecutable for the given function.
@@ -305,6 +316,7 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 
 	fe.InitSchedule()
 	fe.initParallelPlan()
+	fe.initDynamicShapeInfo()
 	if fe.Function.RawParent == nil {
 		fe.setupFoldedConstants()
 	}
@@ -1498,6 +1510,18 @@ type funcExecBuffers struct {
 // spec is the shape specialization for the current execution, or nil for static graphs.
 func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate []bool, capturedInputs []*Buffer,
 	donateCaptures []bool, spec *ShapeSpecialization) ([]*Buffer, error) {
+	return fe.executeWithAutoProfile(backend, inputs, donate, capturedInputs, donateCaptures, spec, nil)
+}
+
+// ExecuteClosure runs a compiled closure with the given inputs, captured values, and optional
+// resolved axis bindings inherited from the enclosing function's specialization.
+func (fe *FunctionExecutable) ExecuteClosure(backend *Backend, inputs []*Buffer, donate []bool, capturedInputs []*Buffer,
+	donateCaptures []bool, parentBindings shapes.AxisBindings) ([]*Buffer, error) {
+	return fe.executeWithAutoProfile(backend, inputs, donate, capturedInputs, donateCaptures, nil, parentBindings)
+}
+
+func (fe *FunctionExecutable) executeWithAutoProfile(backend *Backend, inputs []*Buffer, donate []bool, capturedInputs []*Buffer,
+	donateCaptures []bool, spec *ShapeSpecialization, parentBindings shapes.AxisBindings) ([]*Buffer, error) {
 	// If called as a nested closure/sub-function while a top-level profiled execution is active,
 	// inherit the backend's active profile session.
 	var profSess *profile.Session
@@ -1508,43 +1532,74 @@ func (fe *FunctionExecutable) Execute(backend *Backend, inputs []*Buffer, donate
 			isNested = true
 		}
 	}
-	return fe.executeWithProfile(backend, inputs, donate, capturedInputs, donateCaptures, spec, profSess, isNested)
+	return fe.executeWithProfile(backend, inputs, donate, capturedInputs, donateCaptures, spec, parentBindings, profSess, isNested)
 }
 
 func (fe *FunctionExecutable) executeWithProfile(backend *Backend, inputs []*Buffer, donate []bool, capturedInputs []*Buffer,
-	donateCaptures []bool, spec *ShapeSpecialization, profSess *profile.Session, profIsNested bool) ([]*Buffer, error) {
+	donateCaptures []bool, spec *ShapeSpecialization, parentBindings shapes.AxisBindings, profSess *profile.Session, profIsNested bool) ([]*Buffer, error) {
 	var profSetupStartNs int64
 	profTimeline := profSess != nil && profSess.Config().TimelineLevel >= profile.TimelineOps
 	if profTimeline {
 		profSetupStartNs = profSess.NowNs()
 	}
 
-	// Use function's parameters (not builder.inputs) for proper function/closure support
-	funcParams := fe.Function.Parameters
-	if len(inputs) != len(funcParams) {
-		return nil, errors.Errorf("function expects %d inputs, got %d",
-			len(funcParams), len(inputs))
-	}
-
-	// Named functions may receive dimensions produced by data-dependent ops
-	// in their caller. Bind these parameters before executing shape-only ops.
-	if spec == nil {
-		bindings, err := extractBindingsFromInputs(funcParams, inputs)
-		if err != nil {
-			return nil, err
+	releaseEarlyDonated := func() {
+		for i, d := range donate {
+			if d && i < len(inputs) && inputs[i] != nil {
+				backend.PutBuffer(inputs[i])
+			}
 		}
-		if len(bindings) > 0 {
-			spec, err = specializeFunction(backend, fe.Function.Nodes, bindings)
-			if err != nil {
-				return nil, err
+		for i, d := range donateCaptures {
+			if d && i < len(capturedInputs) && capturedInputs[i] != nil {
+				backend.PutBuffer(capturedInputs[i])
 			}
 		}
 	}
 
+	// Use function's parameters (not builder.inputs) for proper function/closure support
+	funcParams := fe.Function.Parameters
+	if len(inputs) != len(funcParams) {
+		releaseEarlyDonated()
+		return nil, errors.Errorf("function expects %d inputs, got %d",
+			len(funcParams), len(inputs))
+	}
+
 	// Validate captured inputs count
-	if len(capturedInputs) != len(fe.Function.CapturedLocalNodes) {
+	capturedNodes := fe.Function.CapturedLocalNodes
+	if len(capturedInputs) != len(capturedNodes) {
+		releaseEarlyDonated()
 		return nil, errors.Errorf("function expects %d captured values, got %d",
-			len(fe.Function.CapturedLocalNodes), len(capturedInputs))
+			len(capturedNodes), len(capturedInputs))
+	}
+
+	// Named functions and closures may receive dynamic dimensions via parameters,
+	// captured values from enclosing scopes, or parent-scope axis bindings.
+	// Bind them before executing ops.
+	if spec == nil && (fe.hasDynamicInputs || (len(parentBindings) > 0 && len(fe.unboundDynamicAxes) > 0)) {
+		bindings, err := extractBindingsFromInputs(funcParams, inputs, capturedNodes, capturedInputs)
+		if err != nil {
+			releaseEarlyDonated()
+			return nil, err
+		}
+		if len(parentBindings) > 0 && len(fe.unboundDynamicAxes) > 0 {
+			for _, axisName := range fe.unboundDynamicAxes {
+				if val, ok := parentBindings[axisName]; ok {
+					if bindings == nil {
+						bindings = make(shapes.AxisBindings)
+					}
+					if _, exists := bindings[axisName]; !exists {
+						bindings[axisName] = val
+					}
+				}
+			}
+		}
+		if len(bindings) > 0 {
+			spec, err = fe.getOrCreateSpecialization(backend, bindings)
+			if err != nil {
+				releaseEarlyDonated()
+				return nil, err
+			}
+		}
 	}
 
 	// donate defaults to false
@@ -2241,12 +2296,17 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		execBuf.owned[nodeIdx] = true
 
 	case closureExecutor != nil:
+		var parentBindings shapes.AxisBindings
+		if spec != nil {
+			parentBindings = spec.bindings
+		}
 		// Build []ClosureInputs from node.capturedInputs (already grouped per closure).
 		closureInputs := make([]ClosureInputs, len(node.CapturedInputs))
 		for closureIdx, closureCaptures := range node.CapturedInputs {
 			closureInputs[closureIdx] = ClosureInputs{
-				Buffers: make([]*Buffer, len(closureCaptures)),
-				Owned:   make([]bool, len(closureCaptures)),
+				Buffers:        make([]*Buffer, len(closureCaptures)),
+				Owned:          make([]bool, len(closureCaptures)),
+				ParentBindings: parentBindings,
 			}
 			for i, capturedNode := range closureCaptures {
 				capturedIdx := capturedNode.Index

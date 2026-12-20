@@ -527,7 +527,7 @@ func (f *Function) DynamicAxisValue(name string) (compute.Value, bool, error) {
 		rootFn = rootFn.RawParent
 	}
 	src, ok := rootFn.dynamicAxisSources[name]
-	if !ok {
+	if !ok || src.node == nil || !src.node.Function.IsAncestorOf(f) {
 		return nil, false, nil
 	}
 	dimVal, err := f.DynamicDimensionSize(src.node, src.axis)
