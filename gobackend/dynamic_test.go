@@ -113,3 +113,99 @@ func TestDynamicShapeOps(t *testing.T) {
 		t.Errorf("Expected shape to be [4, 3], got %v", shapeFlat4)
 	}
 }
+
+// TestMultiOutputUnusedTrailingOutput verifies that a multi-output node (such as While)
+// with unused outputs sorted past fe.NumNodesToProcess does not panic during post-execution
+// buffer-reuse checking when releasing owned input buffers.
+func TestMultiOutputUnusedTrailingOutput(t *testing.T) {
+	builder := backend.Builder("test_while_unused_output")
+	mainFn := builder.Main()
+
+	x, err := mainFn.Parameter("x", shapes.Make(dtypes.Int64, 2), nil)
+	if err != nil {
+		t.Fatalf("Parameter: %+v", err)
+	}
+	// Owned intermediate buffer passed into While and released on last use.
+	initVal, err := mainFn.Add(x, x)
+	if err != nil {
+		t.Fatalf("Add: %+v", err)
+	}
+	initStep, err := mainFn.Constant([]int64{0})
+	if err != nil {
+		t.Fatalf("Constant: %+v", err)
+	}
+	limit, err := mainFn.Constant([]int64{3})
+	if err != nil {
+		t.Fatalf("Constant: %+v", err)
+	}
+	one, err := mainFn.Constant([]int64{1})
+	if err != nil {
+		t.Fatalf("Constant: %+v", err)
+	}
+
+	condFn, err := mainFn.Closure()
+	if err != nil {
+		t.Fatalf("Closure(cond): %+v", err)
+	}
+	cVal, _ := condFn.Parameter("val", shapes.Make(dtypes.Int64, 2), nil)
+	_ = cVal
+	cStep, _ := condFn.Parameter("step", shapes.Make(dtypes.Int64), nil)
+	condRes, err := condFn.LessThan(cStep, limit)
+	if err != nil {
+		t.Fatalf("LessThan: %+v", err)
+	}
+	if err := condFn.Return([]compute.Value{condRes}, nil); err != nil {
+		t.Fatalf("condFn.Return: %+v", err)
+	}
+
+	bodyFn, err := mainFn.Closure()
+	if err != nil {
+		t.Fatalf("Closure(body): %+v", err)
+	}
+	bVal, _ := bodyFn.Parameter("val", shapes.Make(dtypes.Int64, 2), nil)
+	bStep, _ := bodyFn.Parameter("step", shapes.Make(dtypes.Int64), nil)
+	nextVal, err := bodyFn.Add(bVal, one)
+	if err != nil {
+		t.Fatalf("body Add(val): %+v", err)
+	}
+	nextStep, err := bodyFn.Add(bStep, one)
+	if err != nil {
+		t.Fatalf("body Add(step): %+v", err)
+	}
+	if err := bodyFn.Return([]compute.Value{nextVal, nextStep}, nil); err != nil {
+		t.Fatalf("bodyFn.Return: %+v", err)
+	}
+
+	outs, err := mainFn.While(condFn, bodyFn, initVal, initStep)
+	if err != nil {
+		t.Fatalf("While: %+v", err)
+	}
+	// Return only outs[0]; outs[1] (final step counter) is unused and sorted past NumNodesToProcess.
+	if err := mainFn.Return([]compute.Value{outs[0]}, nil); err != nil {
+		t.Fatalf("mainFn.Return: %+v", err)
+	}
+
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	defer exec.Finalize()
+
+	inBuf, err := backend.BufferFromFlatData(0, []int64{10, 20}, shapes.Make(dtypes.Int64, 2))
+	if err != nil {
+		t.Fatalf("BufferFromFlatData: %+v", err)
+	}
+	defer inBuf.Finalize()
+
+	res, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+	if err != nil {
+		t.Fatalf("Execute: %+v", err)
+	}
+	defer res[0].Finalize()
+
+	got := readBufferInt64(t, res[0])
+	want := []int64{23, 43}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}

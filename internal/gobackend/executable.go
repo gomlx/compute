@@ -2624,7 +2624,7 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 				// If we find the input buffer reused as an output but it is not nil here, it is a bug in the operator implementation.
 				if node.IsMultiOutputs() {
 					for outIdx, outputNode := range node.MultiOutputsNodes {
-						if execBuf.results[outputNode.Index] == inputBuffers[i] {
+						if outputNode.Index < fe.NumNodesToProcess && execBuf.results[outputNode.Index] == inputBuffers[i] {
 							return errors.Errorf("op %s (output %d) reused input %d as output but didn't set input to nil in buffer slice", node.OpType, outIdx, i)
 						}
 					}
@@ -2697,8 +2697,10 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		var outBytes int64
 		if node.IsMultiOutputs() {
 			for _, outNode := range node.MultiOutputsNodes {
-				if outBuf := execBuf.results[outNode.Index]; outBuf != nil {
-					outBytes += outBuf.RawShape.ByteSize()
+				if outNode.Index < fe.NumNodesToProcess {
+					if outBuf := execBuf.results[outNode.Index]; outBuf != nil {
+						outBytes += outBuf.RawShape.ByteSize()
+					}
 				}
 			}
 		} else if outBuf := execBuf.results[nodeIdx]; outBuf != nil {

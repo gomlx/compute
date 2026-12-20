@@ -1609,17 +1609,42 @@ func ConvGeneral(input, kernel shapes.Shape, axes compute.ConvolveAxesConfig,
 		return errorf("output channels dimension %d must be divisible by batchGroupCount %d", outputChannels, batchGroupCount)
 	}
 
-	// Find the output shape.
-	output := input.Clone()
+	// Find the output shape. Build from scratch so AxisNames map cleanly to
+	// output axes and never leak stale input axis names onto output channels or
+	// resized/reordered axes.
+	output := shapes.Shape{
+		DType:      input.DType,
+		Dimensions: make([]int, rank),
+	}
+	setAxisName := func(axis int, name string) {
+		if name == "" {
+			return
+		}
+		if output.AxisNames == nil {
+			output.AxisNames = make([]string, rank)
+		}
+		output.AxisNames[axis] = name
+	}
+
 	if inputBatch == shapes.DynamicDim {
 		output.Dimensions[axes.OutputBatch] = shapes.DynamicDim
+		if batchGroupCount == 1 {
+			setAxisName(axes.OutputBatch, input.AxisName(axes.InputBatch))
+		} else {
+			setAxisName(axes.OutputBatch, shapes.UniqueAxisName("#conv"))
+		}
 	} else {
 		output.Dimensions[axes.OutputBatch] = inputBatch / batchGroupCount
+		if batchGroupCount == 1 {
+			setAxisName(axes.OutputBatch, input.AxisName(axes.InputBatch))
+		}
 	}
 	output.Dimensions[axes.OutputChannels] = outputChannels
+	setAxisName(axes.OutputChannels, kernel.AxisName(axes.KernelOutputChannels))
 
 	for spatialAxisIdx, inputAxis := range axes.InputSpatial {
 		inputDim := input.Dim(inputAxis)
+		outputSpatialAxis := axes.OutputSpatial[spatialAxisIdx]
 
 		filterAxis := axes.KernelSpatial[spatialAxisIdx]
 		kernelDim := kernel.Dim(filterAxis)
@@ -1644,13 +1669,11 @@ func ConvGeneral(input, kernel shapes.Shape, axes compute.ConvolveAxesConfig,
 
 		// Runtime convolution geometry is derived from concrete input sizes.
 		if inputDim == shapes.DynamicDim {
-			outputAxis := axes.OutputSpatial[spatialAxisIdx]
-			output.Dimensions[outputAxis] = shapes.DynamicDim
+			output.Dimensions[outputSpatialAxis] = shapes.DynamicDim
 			if stride != 1 || inputDilation != 1 || padding[0]+padding[1] != (kernelDim-1)*kernelDilation {
-				if output.AxisNames == nil {
-					output.AxisNames = make([]string, output.Rank())
-				}
-				output.AxisNames[outputAxis] = shapes.UniqueAxisName("#conv")
+				setAxisName(outputSpatialAxis, shapes.UniqueAxisName("#conv"))
+			} else {
+				setAxisName(outputSpatialAxis, input.AxisName(inputAxis))
 			}
 			continue
 		}
@@ -1658,7 +1681,8 @@ func ConvGeneral(input, kernel shapes.Shape, axes compute.ConvolveAxesConfig,
 		// An empty spatial input produces an empty output on the same axis.
 		// No convolution windows exist, so kernel size does not constrain it.
 		if inputDim == 0 {
-			output.Dimensions[axes.OutputSpatial[spatialAxisIdx]] = 0
+			output.Dimensions[outputSpatialAxis] = 0
+			setAxisName(outputSpatialAxis, input.AxisName(inputAxis))
 			continue
 		}
 
@@ -1678,8 +1702,10 @@ func ConvGeneral(input, kernel shapes.Shape, axes compute.ConvolveAxesConfig,
 				padding[0], padding[1], input)
 		}
 		outputDim := (paddedEffectiveInputDim-effectiveKernelDim)/stride + 1
-		outputSpatialAxis := axes.OutputSpatial[spatialAxisIdx]
 		output.Dimensions[outputSpatialAxis] = outputDim
+		if outputDim == inputDim {
+			setAxisName(outputSpatialAxis, input.AxisName(inputAxis))
+		}
 	}
 
 	return output, nil
