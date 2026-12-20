@@ -97,6 +97,34 @@ func avx2SmallFloat64Parallel( //alt:f64
 		}
 	}
 
+	// Single-batch (batchSize == 1) with narrow M (or unable to split across M):
+	// parallelize across RHS columns (N) so GEMV / small-batch decode (M=1..7)
+	// utilizes multiple cores.
+	if batchSize == 1 && AVX2UseAsm {
+		//alt:f32|bf16|f16 const colAlign = 32
+		const colAlign = 16 //alt:f64
+		workPerCol := max(lhsCrossSize*contractingSize, 4*contractingSize)
+		if workPerCol*rhsCrossSize >= 2*matmul.MinMatMulFlopsPerWorker && rhsCrossSize > colAlign {
+			colsPerWorker := max(colAlign, ((matmul.MinMatMulFlopsPerWorker+workPerCol-1)/workPerCol+colAlign-1)&^(colAlign-1))
+			if colsPerWorker < rhsCrossSize {
+				backend.Scheduler.ParallelizeChunks(rhsCrossSize, colsPerWorker, func(colStart, colEnd int) {
+					if layout == dot.LayoutNonTransposed {
+						//alt:f32 avx2SmallFloat32NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:bf16  avx2SmallBFloat16NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:f16  avx2SmallFloat16NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						avx2SmallFloat64NonTransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output) //alt:f64
+					} else {
+						//alt:f32 avx2SmallFloat32TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:bf16  avx2SmallBFloat16TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						//alt:f16  avx2SmallFloat16TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+						avx2SmallFloat64TransposedColsAsm(lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output) //alt:f64
+					}
+				})
+				return
+			}
+		}
+	}
+
 	if layout == dot.LayoutNonTransposed {
 		//alt:f32 avx2SmallFloat32(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
 		//alt:bf16  avx2SmallBFloat16(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)

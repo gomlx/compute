@@ -1131,6 +1131,32 @@ Benchmarking `ms://RapidAI/RapidTable` (`slanet-plus.onnx`, PaddleOCR table-stru
 | `batch2_488` (17 steps) | `24.36 ms` | `18.93 ms` | `16.92 ms` | **`15.47 ms`** | **`1.57×`** | `15.45 ms` | **`1.00×` (parity)** |
 | `batch16_488` (102 steps) | `288.44 ms` | `287.62 ms` | `193.19 ms` | **`174.32 ms`** | **`1.65×`** | `200.11 ms` | **`1.15×` faster** |
 
+---
+
+## PP-FormulaNet_plus-M (`opendatalab/MinerU-4_models_onnx`: HGNetV2 Encoder + 6-Layer MBart Autoregressive `Loop` Decoder) (2026-12-20)
+
+### Benchmark Setup
+Benchmarking `opendatalab/MinerU-4_models_onnx` (`MFR/pp_formulanet_plus_m/PP-FormulaNet_plus-M.onnx`, 174-conv HGNetV2 encoder + 1,064-node 6-layer MBart autoregressive `Loop` decoder with 50,000-vocab `lm_head`, 24 decode steps) on **AMD Ryzen 9 9950X3D (16 cores, AVX-512, `parallelism=16`)**, comparing pure warmed-up `exec.Call` (`go` static and dynamic batch modes) vs pure warmed-up `session.Run` (ORT 1.32.0 CPU), with **5 warmup rounds** and **10 timed iterations** per case (`batch1_384`: `[1, 1, 384, 384] -> [1, 24]`; `batch2_384`: `[2, 1, 384, 384] -> [2, 24]`):
+
+- **ORT 1.32.0 CPU reference**: `batch1_384` median **`107.26 ms`** (`min 106.45 ms`), `batch2_384` median **`155.99 ms`** (`min 154.52 ms`), total median **`263.24 ms`**.
+- **Baseline (`go` before optimizations)**:
+  - `static`: `batch1_384` **`188.34 ms`** (`1.76×` slower), `batch2_384` **`231.55 ms`** (`1.48×` slower), total **`419.89 ms`** (`1.60×` slower).
+  - `dynamic`: `batch1_384` **`190.74 ms`** (`1.78×` slower), `batch2_384` **`233.39 ms`** (`1.50×` slower), total **`424.13 ms`** (`1.61×` slower).
+
+### Step 1: Narrow-`M` Column-Parallel Small MatMul + Zero-Pack Narrow-`M` Routing (`avx512`, `avx2`, `neon`)
+- **Bottleneck**:
+  1. In `small.go` (`avx512`, `avx2`, `neon`), single-batch (`batchSize == 1`) small matmul only parallelized across `lhsCrossSize >= 8`. For autoregressive decode (`M ∈ {1, 2}`), all MBart decoder `fc1` (`[1, 512]×[512, 2048]`), `fc2` (`[1, 2048]×[2048, 512]`), and `q/k/v/out_proj` (`[1, 512]×[512, 512]`) ran strictly single-threaded (`~90 ms/run` on 1 of 16 cores).
+  2. `lm_head` (`[1, 512]×[512, 50000]`, 25.6M FLOPs) exceeded `SmallMatMulSizeThreshold` and entered `avx512LargeFloat32` without a pre-packed `RHSConstantData` cache (weights are `model.Variable` parameters), causing `avx512PackRHSFullStripsAsm` to copy and repack the 102 MB weight matrix on all 23 decode steps (**31.3% of total CPU cycles** vs 1.2% in the M=1 compute kernel).
+- **Change**:
+  - Extracted column-range entrypoints (`*NonTransposedColsAsm` and `*TransposedColsAsm`) in `internal/gobackend/dot/matmul/{avx512,avx2,neon}/small_{nontransposed,transposed}.go` (also upgrading `avx2/small_transposed.go` remainder rows `M % 4 != 0` from scalar to the 4-row ASM tile with stack `tmpOut`).
+  - Added single-batch column-parallel (`N`-split) dispatch in `{avx512,avx2,neon}/small.go` aligned to tile widths (`64`/`32` AVX-512, `32`/`16` AVX2, `16`/`8` NEON).
+  - Updated `{avx512,avx2,neon}/router.go` (including `smeRouter`) so narrow-`M` single-batch calls (`batchSize == 1 && lhsCrossSize <= 4`) without a pre-packed cache route directly to the zero-pack column-parallel small kernel instead of packing RHS.
+  - Verified with `-race` on AVX-512 (`galactica`), native AVX2 (`wallabi`), and Apple M6 ARM64 NEON+SME (`pea`).
+- **Results (`PP-FormulaNet_plus-M`, Ryzen 9 9950X3D, AVX-512, 5 warmup / 10 iters)**:
+  - `DotGeneral` total wall time (5 runs): **`630.4 ms → 425.0 ms`** (`1.48×` faster); `fc1`/`fc2` **`18.7 ms → 9.4 ms`** (`2.0×`); `k_proj`/`v_proj` **`7.5 ms → 4.4 ms`** (`1.7×`); `lm_head` **`178.2 ms → 166.6 ms`** (saturating ~70.6 GB/s DDR5 read bandwidth with zero RHS packing).
+  - End-to-end `static`: `batch1_384` **`188.34 ms → 156.01 ms`** (`-32.3 ms`, `1.21×` faster; `1.45×` vs ORT), `batch2_384` **`231.55 ms → 199.77 ms`** (`-31.8 ms`, `1.16×` faster; `1.28×` vs ORT), total **`419.89 ms → 355.78 ms`** (`1.35×` vs ORT).
+  - End-to-end `dynamic`: `batch1_384` **`190.74 ms → 164.16 ms`**, `batch2_384` **`233.39 ms → 210.08 ms`**, total **`424.13 ms → 374.23 ms`** (`1.42×` vs ORT).
+
 
 
 

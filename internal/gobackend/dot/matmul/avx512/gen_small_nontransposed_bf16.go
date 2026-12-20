@@ -139,6 +139,43 @@ func avx512SmallBFloat16NonTransposedAsm( //alt:bf16
 	}
 
 	// 3. For N >= vecWidth: Column-vectorized execution accumulating in registers across K.
+	//alt:f32 avx512SmallFloat32NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output)
+	avx512SmallBFloat16NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output) //alt:bf16
+	//alt:f16  avx512SmallFloat16NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output)
+	//alt:f64  avx512SmallFloat64NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output)
+}
+
+// avx512SmallFloat32NonTransposedColsAsm computes output[:, :, colStart:colEnd] for NonTransposed small matmul
+// using column-vectorized AVX-512 microkernels. Safe to invoke concurrently for disjoint [colStart, colEnd) ranges.
+//
+//alt:f32 func avx512SmallFloat32NonTransposedColsAsm(
+func avx512SmallBFloat16NonTransposedColsAsm( //alt:bf16
+	//alt:f16  func avx512SmallFloat16NonTransposedColsAsm(
+	//alt:f64  func avx512SmallFloat64NonTransposedColsAsm(
+	//alt:f32 lhs, rhs []float32,
+	lhs, rhs []bfloat16.BFloat16, //alt:bf16
+	//alt:f16  lhs, rhs []float16.Float16,
+	//alt:f64  lhs, rhs []float64,
+	batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd int,
+	output []float32) { //alt:f32|bf16|f16
+	//alt:f64  output []float64) {
+
+	if batchCount == 0 || lhsCrossSize == 0 || colStart >= colEnd || contractingSize == 0 {
+		return
+	}
+
+	lhsStride := lhsCrossSize * contractingSize
+	rhsStride := contractingSize * rhsCrossSize
+	outputStride := lhsCrossSize * rhsCrossSize
+
+	//alt:f32 const elemSize = 4
+	const elemSize = 2 //alt:bf16
+	//alt:f16  const elemSize = 2
+	//alt:f64  const elemSize = 8
+
+	const outputElemSize = 4 //alt:f32|bf16|f16
+	//alt:f64  const outputElemSize = 8
+
 	lhsPtr := unsafe.Pointer(unsafe.SliceData(lhs))
 	rhsPtr := unsafe.Pointer(unsafe.SliceData(rhs))
 	outputPtr := unsafe.Pointer(unsafe.SliceData(output))
@@ -171,9 +208,9 @@ func avx512SmallBFloat16NonTransposedAsm( //alt:bf16
 			lRow2 := unsafe.Add(lhsBase, uintptr(r2Idx*contractingSize)*elemSize)
 			lRow3 := unsafe.Add(lhsBase, uintptr(r3Idx*contractingSize)*elemSize)
 
-			col := 0
+			col := colStart
 			// 4 rows x 64 cols tile //alt:f32|bf16|f16
-			for ; col+63 < rhsCrossSize; col += 64 { //alt:f32|bf16|f16
+			for ; col+63 < colEnd; col += 64 { //alt:f32|bf16|f16
 				rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)                                //alt:f32|bf16|f16
 				outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
 				outRow1 := dummyPtr                                                                 //alt:f32|bf16|f16
@@ -200,7 +237,7 @@ func avx512SmallBFloat16NonTransposedAsm( //alt:bf16
 			} //alt:f32|bf16|f16
 
 			// 4 rows x 16 cols tile //alt:f32|bf16|f16
-			for ; col+15 < rhsCrossSize; col += 16 { //alt:f32|bf16|f16
+			for ; col+15 < colEnd; col += 16 { //alt:f32|bf16|f16
 				rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)                                //alt:f32|bf16|f16
 				outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
 				outRow1 := dummyPtr                                                                 //alt:f32|bf16|f16
@@ -227,7 +264,7 @@ func avx512SmallBFloat16NonTransposedAsm( //alt:bf16
 			} //alt:f32|bf16|f16
 
 			//alt:f64 // 4 rows x 32 cols tile
-			//alt:f64  for ; col+31 < rhsCrossSize; col += 32 {
+			//alt:f64  for ; col+31 < colEnd; col += 32 {
 			//alt:f64  rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:f64  outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
 			//alt:f64  outRow1 := dummyPtr
@@ -251,7 +288,7 @@ func avx512SmallBFloat16NonTransposedAsm( //alt:bf16
 			//alt:f64  }
 
 			//alt:f64 // 4 rows x 8 cols tile
-			//alt:f64  for ; col+7 < rhsCrossSize; col += 8 {
+			//alt:f64  for ; col+7 < colEnd; col += 8 {
 			//alt:f64  rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:f64  outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
 			//alt:f64  outRow1 := dummyPtr
@@ -275,7 +312,7 @@ func avx512SmallBFloat16NonTransposedAsm( //alt:bf16
 			//alt:f64  }
 
 			// Scalar tail for remainder columns across up to 4 rows
-			for ; col < rhsCrossSize; col++ {
+			for ; col < colEnd; col++ {
 				var s0, s1, s2, s3 float32 //alt:f32|bf16|f16
 				//alt:f64  var s0, s1, s2, s3 float64
 				for k := range contractingSize {

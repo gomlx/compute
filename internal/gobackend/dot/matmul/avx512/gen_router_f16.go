@@ -36,12 +36,18 @@ func avx512RouterFloat16( //alt:f16
 	nodeData *dot.NodeData) {
 
 	// Check if small matrix multiplication kernel can be used.
+	// For narrow-M single-batch calls (M <= 4) without a pre-packed RHS cache,
+	// skip packing RHS (which would copy all weights only to read each weight once)
+	// and stream directly in the N-parallelized zero-pack small kernel.
 	flops := batchSize * lhsCrossSize * rhsCrossSize * contractingSize
 	hasPackedCache := nodeData != nil && (nodeData.LHSConstantData.CachedForm() != nil || nodeData.RHSConstantData.CachedForm() != nil)
 	mustUseLarge := (lhs == nil && nodeData != nil && nodeData.LHSConstantData != nil) ||
 		(rhs == nil && nodeData != nil && nodeData.RHSConstantData != nil)
 	forcePack := nodeData != nil && (nodeData.LHSConstantData.ForceCache() || nodeData.RHSConstantData.ForceCache())
-	useSmallVariant := !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold))
+	const narrowMMinCols = 64 //alt:f32|bf16|f16
+	//alt:f64  const narrowMMinCols = 32
+	narrowMNoPack := AVX512UseAsm && batchSize == 1 && lhsCrossSize <= 4 && rhsCrossSize >= narrowMMinCols
+	useSmallVariant := !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && (flops < matmul.SmallMatMulSizeThreshold || narrowMNoPack)))
 	if klog.V(1).Enabled() {
 		variant := "large (avx512)"
 		if useSmallVariant {

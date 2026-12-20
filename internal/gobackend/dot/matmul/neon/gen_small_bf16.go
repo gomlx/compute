@@ -104,6 +104,36 @@ func neonSmallBFloat16Parallel( //alt:bf16
 		}
 	}
 
+	// Single-batch (batchSize == 1) with narrow M (or unable to split across M):
+	// parallelize across RHS columns (N) so GEMV / small-batch decode (M=1..7)
+	// utilizes multiple cores.
+	if batchSize == 1 && NEONUseAsm {
+		const colAlign = 16 //alt:f32|bf16|f16
+		//alt:f64  const colAlign = 8
+		workPerCol := max(lhsCrossSize*contractingSize, 4*contractingSize)
+		if workPerCol*rhsCrossSize >= 2*matmul.MinMatMulFlopsPerWorker && rhsCrossSize > colAlign {
+			colsPerWorker := max(colAlign, ((matmul.MinMatMulFlopsPerWorker+workPerCol-1)/workPerCol+colAlign-1)&^(colAlign-1))
+			if colsPerWorker < rhsCrossSize {
+				backend.Scheduler.ParallelizeChunks(rhsCrossSize, colsPerWorker, func(colStart, colEnd int) {
+					if layout == dot.LayoutNonTransposed {
+						//alt:f32 neonSmallFloat32NonTransposedColsAsm(
+						neonSmallBFloat16NonTransposedColsAsm( //alt:bf16
+							//alt:f16  neonSmallFloat16NonTransposedColsAsm(
+							//alt:f64  neonSmallFloat64NonTransposedColsAsm(
+							lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+					} else {
+						//alt:f32 neonSmallFloat32TransposedColsAsm(
+						neonSmallBFloat16TransposedColsAsm( //alt:bf16
+							//alt:f16  neonSmallFloat16TransposedColsAsm(
+							//alt:f64  neonSmallFloat64TransposedColsAsm(
+							lhs, rhs, 0, 1, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd, output)
+					}
+				})
+				return
+			}
+		}
+	}
+
 	if layout == dot.LayoutNonTransposed {
 		//alt:f32 neonSmallFloat32(
 		neonSmallBFloat16( //alt:bf16

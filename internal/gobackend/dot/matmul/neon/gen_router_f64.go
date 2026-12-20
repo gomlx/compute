@@ -38,7 +38,10 @@ func neonRouterFloat64( //alt:f64
 	mustUseLarge := (lhs == nil && nodeData != nil && nodeData.LHSConstantData != nil) ||
 		(rhs == nil && nodeData != nil && nodeData.RHSConstantData != nil)
 	forcePack := nodeData != nil && (nodeData.LHSConstantData.ForceCache() || nodeData.RHSConstantData.ForceCache())
-	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && flops < matmul.SmallMatMulSizeThreshold)) {
+	//alt:f32|bf16|f16 const narrowMMinCols = 16
+	const narrowMMinCols = 8 //alt:f64
+	narrowMNoPack := NEONUseAsm && batchSize == 1 && lhsCrossSize <= 4 && rhsCrossSize >= narrowMMinCols
+	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && (flops < matmul.SmallMatMulSizeThreshold || narrowMNoPack))) {
 		if nodeData != nil && nodeData.SingleThreaded {
 			if layout == dot.LayoutNonTransposed {
 				//alt:f32 neonSmallFloat32(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)
@@ -89,7 +92,10 @@ func smeRouterFloat64( //alt:f64
 		(rhs == nil && nodeData != nil && nodeData.RHSConstantData != nil)
 	forcePack := nodeData != nil && (nodeData.LHSConstantData.ForceCache() || nodeData.RHSConstantData.ForceCache())
 	if !mustUseLarge && !matmul.ForceLargeVariant && (matmul.ForceSmallVariant || (!hasPackedCache && !forcePack && (flops < SMESmallMatMulSizeThreshold || lhsCrossSize < 8 || rhsCrossSize < 8))) {
-		if matmul.ForceSmallVariant || flops < matmul.SmallMatMulSizeThreshold {
+		//alt:f32|bf16|f16 const narrowMMinCols = 16
+		const narrowMMinCols = 8 //alt:f64
+		narrowMNoPack := NEONUseAsm && batchSize == 1 && lhsCrossSize <= 4 && rhsCrossSize >= narrowMMinCols
+		if matmul.ForceSmallVariant || flops < matmul.SmallMatMulSizeThreshold || narrowMNoPack {
 			if nodeData != nil && nodeData.SingleThreaded {
 				if layout == dot.LayoutNonTransposed {
 					//alt:f32 neonSmallFloat32(lhs, rhs, 0, batchSize, lhsCrossSize, rhsCrossSize, contractingSize, output)

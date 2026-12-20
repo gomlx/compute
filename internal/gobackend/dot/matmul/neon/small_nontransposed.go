@@ -131,6 +131,42 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 	}
 
 	// 3. For N >= vecWidth: Column-vectorized execution accumulating in registers across K.
+	neonSmallFloat32NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output) //alt:f32
+	//alt:bf16 neonSmallBFloat16NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output)
+	//alt:f16 neonSmallFloat16NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output)
+	//alt:f64 neonSmallFloat64NonTransposedColsAsm(lhs, rhs, batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, 0, rhsCrossSize, output)
+}
+
+// neonSmallFloat32NonTransposedColsAsm computes output[:, :, colStart:colEnd] for NonTransposed small matmul
+// using column-vectorized ARM64 NEON microkernels. Safe to invoke concurrently for disjoint [colStart, colEnd) ranges.
+func neonSmallFloat32NonTransposedColsAsm( //alt:f32
+	//alt:bf16 func neonSmallBFloat16NonTransposedColsAsm(
+	//alt:f16 func neonSmallFloat16NonTransposedColsAsm(
+	//alt:f64 func neonSmallFloat64NonTransposedColsAsm(
+	lhs, rhs []float32, //alt:f32
+	//alt:bf16 lhs, rhs []bfloat16.BFloat16,
+	//alt:f16 lhs, rhs []float16.Float16,
+	//alt:f64 lhs, rhs []float64,
+	batchStart, batchCount, lhsCrossSize, rhsCrossSize, contractingSize, colStart, colEnd int,
+	output []float32) { //alt:f32|bf16|f16
+	//alt:f64 output []float64) {
+
+	if batchCount == 0 || lhsCrossSize == 0 || colStart >= colEnd || contractingSize == 0 {
+		return
+	}
+
+	lhsStride := lhsCrossSize * contractingSize
+	rhsStride := contractingSize * rhsCrossSize
+	outputStride := lhsCrossSize * rhsCrossSize
+
+	const elemSize = 4 //alt:f32
+	//alt:bf16 const elemSize = 2
+	//alt:f16 const elemSize = 2
+	//alt:f64 const elemSize = 8
+
+	const outputElemSize = 4 //alt:f32|bf16|f16
+	//alt:f64 const outputElemSize = 8
+
 	lhsPtr := unsafe.Pointer(unsafe.SliceData(lhs))
 	rhsPtr := unsafe.Pointer(unsafe.SliceData(rhs))
 	outputPtr := unsafe.Pointer(unsafe.SliceData(output))
@@ -165,9 +201,9 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 			lRow2 := unsafe.Add(lhsBase, uintptr(r2Idx*contractingSize)*elemSize)
 			lRow3 := unsafe.Add(lhsBase, uintptr(r3Idx*contractingSize)*elemSize)
 
-			col := 0
+			col := colStart
 			// 4 rows x 16 cols tile //alt:f32|bf16|f16
-			for ; col+15 < rhsCrossSize; col += 16 { //alt:f32|bf16|f16
+			for ; col+15 < colEnd; col += 16 { //alt:f32|bf16|f16
 				rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)                               //alt:f32|bf16|f16
 				outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize) //alt:f32|bf16|f16
 				outRow1 := dummyPtr                                                                 //alt:f32|bf16|f16
@@ -200,7 +236,7 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 			} //alt:f32|bf16|f16
 
 			// 4 rows x 4 cols tile //alt:f32
-			for ; col+3 < rhsCrossSize; col += 4 { //alt:f32
+			for ; col+3 < colEnd; col += 4 { //alt:f32
 				rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)                               //alt:f32
 				outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize) //alt:f32
 				outRow1 := dummyPtr                                                                 //alt:f32
@@ -225,7 +261,7 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 			} //alt:f32
 
 			// 4 rows x 8 cols tile //alt:bf16|f16
-			//alt:bf16 for ; col+7 < rhsCrossSize; col += 8 {
+			//alt:bf16 for ; col+7 < colEnd; col += 8 {
 			//alt:bf16 	rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:bf16 	outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
 			//alt:bf16 	outRow1 := dummyPtr
@@ -249,7 +285,7 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 			//alt:bf16 		useBFDOT)
 			//alt:bf16 }
 
-			//alt:f16 for ; col+7 < rhsCrossSize; col += 8 {
+			//alt:f16 for ; col+7 < colEnd; col += 8 {
 			//alt:f16 	rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:f16 	outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
 			//alt:f16 	outRow1 := dummyPtr
@@ -273,7 +309,7 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 			//alt:f16 }
 
 			// 4 rows x 8 cols tile //alt:f64
-			//alt:f64 for ; col+7 < rhsCrossSize; col += 8 {
+			//alt:f64 for ; col+7 < colEnd; col += 8 {
 			//alt:f64 	rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:f64 	outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
 			//alt:f64 	outRow1 := dummyPtr
@@ -297,7 +333,7 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 			//alt:f64 }
 
 			// 4 rows x 2 cols tile //alt:f64
-			//alt:f64 for ; col+1 < rhsCrossSize; col += 2 {
+			//alt:f64 for ; col+1 < colEnd; col += 2 {
 			//alt:f64 	rhsCol := unsafe.Add(rhsBase, uintptr(col)*elemSize)
 			//alt:f64 	outRow0 := unsafe.Add(outputBase, uintptr((row+0)*rhsCrossSize+col)*outputElemSize)
 			//alt:f64 	outRow1 := dummyPtr
@@ -322,7 +358,7 @@ func neonSmallFloat32NonTransposedAsm( //alt:f32
 
 			// Remainder columns for these rows
 			rowLimit := min(row+4, lhsCrossSize)
-			for ; col < rhsCrossSize; col++ {
+			for ; col < colEnd; col++ {
 				for r := row; r < rowLimit; r++ {
 					lRow := unsafe.Add(lhsBase, uintptr(r*contractingSize)*elemSize)
 					var s float32 //alt:f32|bf16|f16
