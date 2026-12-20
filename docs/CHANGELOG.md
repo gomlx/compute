@@ -1,6 +1,8 @@
 ## Next
 
 - 2026-12-20:
+  - `internal/gobackend/passes`, `internal/gobackend/fusedops`, `internal/gobackend/ops`:
+    - Consolidated all `Builder.Optimize()` graph-transformation matchers (`RMSNormFusion` at priority 90 and `QuantizeFusion` at priority 80) into `internal/gobackend/passes/` (`passes/rmsnorm.go`, `passes/fuse_quantize.go`, `passes/doc.go`), keeping their SIMD/runtime executors in `fusedops/rmsnorm*.go` and `ops/fuse_quantize*.go` with exported binding helpers (`fusedops.RewriteNodeAsFusedRMSNorm`, `ops.BindFusedQuantizeLinear`, `ops.BindFusedConvertSubInt32`, `ops.BindFusedDequantizeInt32Affine`) and cross-referenced documentation.
   - `internal/gobackend`, `internal/gobackend/ops`, `support/backendtest`:
     - Fixed dynamic shape axis binding and specialization for closure-executing ops (`If`, `While`, `Sort`, and nested closures): `extractBindingsFromInputs` now binds dynamic axes from both `Parameters` and `CapturedLocalNodes`, validates captured input counts before extraction, frees donated buffers on early validation/binding errors, caches `ShapeSpecialization`s per `FunctionExecutable` (eliminating per-iteration/comparison re-specialization and avoiding map allocations on static functions), and propagates enclosing `ParentBindings` to closures for unbound dynamic axes (e.g., `Iota` or zero-size `BroadcastInDim`). Also guarded `Function.DynamicAxisValue` against cross-sibling closure captures.
     - Added unit tests (`TestClosureDynamicCapturedBindings` in `internal/gobackend/function_test.go`) and compliance tests (`Functions/DynamicCapturedTensors/{If,While,Sort}` in `support/backendtest/function.go`).
