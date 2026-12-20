@@ -3,18 +3,18 @@
 package shapeinference
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
-	"github.com/stretchr/testify/require"
 )
 
 func TestWhile(t *testing.T) {
 	scalarBool := shapes.Make(dtypes.Bool)
 	scalarI64 := shapes.Make(dtypes.Int64)
 
-	t.Run("static_invariant", func(t *testing.T) {
+	t.Run("StaticInvariant", func(t *testing.T) {
 		s := shapes.Make(dtypes.Float32, 2, 3)
 		outs, varying, err := While(
 			[]shapes.Shape{scalarI64, s},
@@ -24,16 +24,24 @@ func TestWhile(t *testing.T) {
 			[]shapes.Shape{scalarI64, s},
 			false,
 		)
-		require.NoError(t, err)
-		require.False(t, varying)
-		require.Len(t, outs, 2)
-		require.True(t, outs[1].Equal(s))
+		if err != nil {
+			t.Fatalf("While failed: %+v", err)
+		}
+		if varying {
+			t.Fatalf("expected hasVaryingShape=false, got true")
+		}
+		if len(outs) != 2 {
+			t.Fatalf("expected 2 output shapes, got %d", len(outs))
+		}
+		if !outs[1].Equal(s) {
+			t.Fatalf("expected output[1] shape %s, got %s", s, outs[1])
+		}
 	})
 
-	t.Run("dynamic_varying_rejected_when_disallowed", func(t *testing.T) {
+	t.Run("DynamicVaryingRejectedWhenDisallowed", func(t *testing.T) {
 		initKV := shapes.Make(dtypes.Float32, 1, 4, 0, 8)
-		paramKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 4, -1, 8}, []string{"", "", "past", ""})
-		outKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 4, -1, 8}, []string{"", "", "past+1", ""})
+		paramKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 4, shapes.DynamicDim, 8}, []string{"", "", "past", ""})
+		outKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 4, shapes.DynamicDim, 8}, []string{"", "", "past+1", ""})
 		_, _, err := While(
 			[]shapes.Shape{initKV},
 			[]shapes.Shape{paramKV},
@@ -42,21 +50,23 @@ func TestWhile(t *testing.T) {
 			[]shapes.Shape{outKV},
 			false,
 		)
-		require.Error(t, err)
+		if err == nil {
+			t.Fatalf("expected error when allowDynamicState=false for varying state shapes, got nil")
+		}
 	})
 
-	t.Run("dynamic_varying_and_shared_axes", func(t *testing.T) {
+	t.Run("DynamicVaryingAndSharedAxes", func(t *testing.T) {
 		// Two KV caches sharing "batch" (invariant) and "past" (varying 0 -> past+1),
 		// plus an independent history tensor starting at 1 -> hist+1.
-		initK := shapes.MakeDynamic(dtypes.Float32, []int{-1, 4, 0, 8}, []string{"batch", "", "", ""})
-		initV := shapes.MakeDynamic(dtypes.Float32, []int{-1, 4, 0, 8}, []string{"batch", "", "", ""})
-		initHist := shapes.MakeDynamic(dtypes.Int64, []int{-1, 1}, []string{"batch", ""})
+		initK := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 4, 0, 8}, []string{"batch", "", "", ""})
+		initV := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 4, 0, 8}, []string{"batch", "", "", ""})
+		initHist := shapes.MakeDynamic(dtypes.Int64, []int{shapes.DynamicDim, 1}, []string{"batch", ""})
 
-		paramKV := shapes.MakeDynamic(dtypes.Float32, []int{-1, 4, -1, 8}, []string{"batch", "", "past", ""})
-		paramHist := shapes.MakeDynamic(dtypes.Int64, []int{-1, -1}, []string{"batch", "hist"})
+		paramKV := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 4, shapes.DynamicDim, 8}, []string{"batch", "", "past", ""})
+		paramHist := shapes.MakeDynamic(dtypes.Int64, []int{shapes.DynamicDim, shapes.DynamicDim}, []string{"batch", "hist"})
 
-		outKV := shapes.MakeDynamic(dtypes.Float32, []int{-1, 4, -1, 8}, []string{"batch", "", "past+1", ""})
-		outHist := shapes.MakeDynamic(dtypes.Int64, []int{-1, -1}, []string{"batch", "hist+1"})
+		outKV := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 4, shapes.DynamicDim, 8}, []string{"batch", "", "past+1", ""})
+		outHist := shapes.MakeDynamic(dtypes.Int64, []int{shapes.DynamicDim, shapes.DynamicDim}, []string{"batch", "hist+1"})
 
 		outs, varying, err := While(
 			[]shapes.Shape{initK, initV, initHist},
@@ -66,35 +76,55 @@ func TestWhile(t *testing.T) {
 			[]shapes.Shape{outKV, outKV, outHist},
 			true,
 		)
-		require.NoError(t, err)
-		require.True(t, varying)
-		require.Len(t, outs, 3)
+		if err != nil {
+			t.Fatalf("While failed: %+v", err)
+		}
+		if !varying {
+			t.Fatalf("expected hasVaryingShape=true, got false")
+		}
+		if len(outs) != 3 {
+			t.Fatalf("expected 3 output shapes, got %d", len(outs))
+		}
 
 		// Batch axis preserved on all outputs.
-		require.Equal(t, "batch", outs[0].AxisName(0))
-		require.Equal(t, "batch", outs[1].AxisName(0))
-		require.Equal(t, "batch", outs[2].AxisName(0))
+		for i, out := range outs {
+			if got := out.AxisName(0); got != "batch" {
+				t.Fatalf("output[%d] axis 0 name = %q, want %q", i, got, "batch")
+			}
+		}
 
 		// Static dims preserved.
-		require.Equal(t, []int{-1, 4, -1, 8}, outs[0].Dimensions)
-		require.Equal(t, []int{-1, -1}, outs[2].Dimensions)
+		wantKVDims := []int{shapes.DynamicDim, 4, shapes.DynamicDim, 8}
+		if !slices.Equal(outs[0].Dimensions, wantKVDims) {
+			t.Fatalf("output[0] dimensions = %v, want %v", outs[0].Dimensions, wantKVDims)
+		}
+		wantHistDims := []int{shapes.DynamicDim, shapes.DynamicDim}
+		if !slices.Equal(outs[2].Dimensions, wantHistDims) {
+			t.Fatalf("output[2] dimensions = %v, want %v", outs[2].Dimensions, wantHistDims)
+		}
 
 		// Varying axis gets fresh unique names, shared between K and V, distinct from param "past" and from hist.
 		kvOutAxis := outs[0].AxisName(2)
-		require.NotEmpty(t, kvOutAxis)
-		require.NotEqual(t, "past", kvOutAxis)
-		require.Equal(t, kvOutAxis, outs[1].AxisName(2))
+		if !shapes.IsGeneratedAxisName(kvOutAxis) || kvOutAxis == "past" {
+			t.Fatalf("expected fresh generated axis name for KV output axis 2, got %q", kvOutAxis)
+		}
+		if got := outs[1].AxisName(2); got != kvOutAxis {
+			t.Fatalf("expected K and V outputs to share varying axis name %q, got %q", kvOutAxis, got)
+		}
 
 		histOutAxis := outs[2].AxisName(1)
-		require.NotEmpty(t, histOutAxis)
-		require.NotEqual(t, "hist", histOutAxis)
-		require.NotEqual(t, kvOutAxis, histOutAxis)
+		if !shapes.IsGeneratedAxisName(histOutAxis) || histOutAxis == "hist" {
+			t.Fatalf("expected fresh generated axis name for hist output axis 1, got %q", histOutAxis)
+		}
+		if histOutAxis == kvOutAxis {
+			t.Fatalf("expected distinct varying axis names for KV and hist, both got %q", kvOutAxis)
+		}
 	})
 
-	t.Run("static_axis_mismatch_rejected", func(t *testing.T) {
+	t.Run("StaticAxisMismatchRejected", func(t *testing.T) {
 		initKV := shapes.Make(dtypes.Float32, 1, 4, 0, 8)
-		paramKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 4, -1, 8}, []string{"", "", "past", ""})
-		badOutKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 5, -1, 8}, []string{"", "", "past+1", ""})
+		paramKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 4, shapes.DynamicDim, 8}, []string{"", "", "past", ""})
+		badOutKV := shapes.MakeDynamic(dtypes.Float32, []int{1, 5, shapes.DynamicDim, 8}, []string{"", "", "past+1", ""})
 		_, _, err := While(
 			[]shapes.Shape{initKV},
 			[]shapes.Shape{paramKV},
@@ -103,6 +133,8 @@ func TestWhile(t *testing.T) {
 			[]shapes.Shape{badOutKV},
 			true,
 		)
-		require.Error(t, err)
+		if err == nil {
+			t.Fatalf("expected error on static axis mismatch, got nil")
+		}
 	})
 }
