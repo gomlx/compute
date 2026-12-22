@@ -3,7 +3,7 @@
 - 2026-12-22:
   - `compute`, `shapeinference`, `internal/gobackend/fusedops`, `support/backendtest`:
     - Added `QuantFP4` (`FP4E2M1LookupTable`, 4-bit OCP FP4 E2M1 / NVIDIA NVFP4) to `QuantizationScheme`, `shapeinference.QuantizedGather`, `shapeinference.FusedQuantizedDense`, and `gobackend`'s `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` executors.
-    - Added fast zero-allocation streaming `M == 1` fused 4-bit LUT GEMV (`execQuantizedDenseLUT4BitM1`) and direct packed-byte chunk dequantization in `internal/gobackend/fusedops/quantizeddense_float_matmul.go` that decode `BFloat16`/`Float16`/`Float32` scales inline without materializing Float32 scale copies, plus `QuantFP4` compliance tests in `support/backendtest/{quantized_dense,quantized_gather}.go`.
+    - Added fast zero-allocation streaming `M == 1` fused 4-bit LUT GEMV (`execQuantizedDenseLUT4BitM1`) and direct packed-byte chunk dequantization in `internal/gobackend/fusedops/quantizeddense_float_matmul.go` that decode `BFloat16`/`Float16`/`Float32` scales inline without materializing Float32 scale copies, plus `QuantFP4` unit and compliance tests in `shapeinference`, `internal/gobackend/fusedops`, and `support/backendtest/{quantized_dense,quantized_dense_vjp,quantized_gather}.go`.
 
 - 2026-12-20:
   - `internal/gobackend/ops`, `gobackend`:

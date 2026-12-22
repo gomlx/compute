@@ -3,8 +3,6 @@
 package fusedops
 
 import (
-	"math"
-
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/dtypes/bfloat16"
@@ -362,7 +360,7 @@ func execQuantizedDenseLUT4BitM1(
 	scaleReader := makeFloat32ElemReader(wScaleBuf)
 
 	computeRows := func(n0, n1 int) {
-		if blkSize == 16 && K%16 == 0 && len(xF32) >= K {
+		if blkSize == 16 && K > 0 && K%16 == 0 && len(xF32) >= K {
 			_ = xF32[K-1]
 			for n := n0; n < n1; n++ {
 				wRow := wBytes[n*bytesPerRow : (n+1)*bytesPerRow]
@@ -371,7 +369,7 @@ func execQuantizedDenseLUT4BitM1(
 				if bf16Scales != nil {
 					sRow := bf16Scales[sRowOff : sRowOff+numColBlks]
 					for bIdx, rawS := range sRow {
-						sc := math.Float32frombits(uint32(rawS) << 16)
+						sc := rawS.Float32()
 						wb := wRow[bIdx<<3 : (bIdx<<3)+8]
 						xs := xF32[bIdx<<4 : (bIdx<<4)+16]
 						_ = wb[7]
@@ -580,7 +578,7 @@ func dequantLinearOrNF4RowsChunk(
 					if bf16Scales != nil {
 						for k0 := 0; k0 < rowLen; k0 += colStep {
 							k1 := min(k0+colStep, rowLen)
-							sc := math.Float32frombits(uint32(bf16Scales[sRowOff+k0/sLayout.ColBlockSize]) << 16)
+							sc := bf16Scales[sRowOff+k0/sLayout.ColBlockSize].Float32()
 							bStart := k0 >> 1
 							bEnd := k1 >> 1
 							k := k0
@@ -614,7 +612,7 @@ func dequantLinearOrNF4RowsChunk(
 						k1 := min(k0+colStep, rowLen)
 						var sc float32
 						if bf16Scales != nil {
-							sc = math.Float32frombits(uint32(bf16Scales[sRowOff+k0/sLayout.ColBlockSize]) << 16)
+							sc = bf16Scales[sRowOff+k0/sLayout.ColBlockSize].Float32()
 						} else {
 							sc = scaleAt(sRowOff + k0/sLayout.ColBlockSize)
 						}
@@ -628,7 +626,7 @@ func dequantLinearOrNF4RowsChunk(
 						k1 := min(k0+colStep, rowLen)
 						var sc float32
 						if bf16Scales != nil {
-							sc = math.Float32frombits(uint32(bf16Scales[sRowOff+k0/sLayout.ColBlockSize]) << 16)
+							sc = bf16Scales[sRowOff+k0/sLayout.ColBlockSize].Float32()
 						} else {
 							sc = scaleAt(sRowOff + k0/sLayout.ColBlockSize)
 						}
@@ -695,7 +693,7 @@ func dequantLinearOrNF4RowsChunk(
 }
 
 // dequantLinearOrNF4ColsChunk dequantizes column slice [0..K, nStart..nEnd) of a [K, N]
-// QuantLinear or QuantNF4 weight tensor into dst of shape [K, nEnd-nStart].
+// QuantLinear, QuantNF4, or QuantFP4 weight tensor into dst of shape [K, nEnd-nStart].
 func dequantLinearOrNF4ColsChunk(
 	backend *gobackend.Backend,
 	scheme compute.QuantizationScheme,

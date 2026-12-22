@@ -439,6 +439,53 @@ func TestFusedQuantizedDenseVJP(t *testing.T) {
 			t.Fatalf("unexpected VJP shapes: dx=%s dBias=%s", dx, dBias)
 		}
 
+		// QuantFP4 with PackedDType=Uint4, BFloat16 block-16 scales, forward + VJP shape check.
+		wFP4OI := S(dtypes.Uint8, 8, 16) // logical [8, 32] Uint4
+		xFP4 := S(F32, 2, 32)
+		fp4Cfg := QuantizedDenseConfigShapes{
+			WeightQuantization: &QuantizationShapes{
+				Scheme:      compute.QuantFP4,
+				Scale:       S(dtypes.BFloat16, 8, 2),
+				BlockAxis:   1,
+				BlockSize:   16,
+				PackedDType: dtypes.Uint4,
+			},
+			WeightLayout: compute.DenseLayoutOutputsInput,
+		}
+		fp4Info, err := FusedQuantizedDenseWithInfo(xFP4, wFP4OI, S(F32, 8), fp4Cfg)
+		if err != nil {
+			t.Fatalf("PackedDType FP4 forward failed: %+v", err)
+		}
+		if fp4Info.K != 32 || fp4Info.N != 8 || !fp4Info.OutputShape.Equal(S(F32, 2, 8)) {
+			t.Fatalf("unexpected FP4 info: K=%d N=%d out=%s", fp4Info.K, fp4Info.N, fp4Info.OutputShape)
+		}
+		fp4Dx, fp4DBias, err := FusedQuantizedDenseVJP(xFP4, wFP4OI, S(F32, 8), shapes.Invalid(), S(F32, 2, 8), fp4Cfg)
+		if err != nil {
+			t.Fatalf("PackedDType FP4 VJP failed: %+v", err)
+		}
+		if !fp4Dx.Equal(xFP4) || !fp4DBias.Equal(S(F32, 8)) {
+			t.Fatalf("unexpected FP4 VJP shapes: dx=%s dBias=%s", fp4Dx, fp4DBias)
+		}
+		// QuantFP4 rejects ZeroPoint and unsupported weight dtypes.
+		fp4BadZP := fp4Cfg
+		wqBadZP := *fp4Cfg.WeightQuantization
+		wqBadZP.ZeroPoint = S(dtypes.Uint8, 8, 2)
+		fp4BadZP.WeightQuantization = &wqBadZP
+		if _, err := FusedQuantizedDenseWithInfo(xFP4, wFP4OI, shapes.Invalid(), fp4BadZP); err == nil {
+			t.Fatalf("expected error for QuantFP4 with ZeroPoint")
+		}
+		if _, err := FusedQuantizedDenseWithInfo(xFP4, S(dtypes.Int16, 8, 32), shapes.Invalid(), QuantizedDenseConfigShapes{
+			WeightQuantization: &QuantizationShapes{
+				Scheme:    compute.QuantFP4,
+				Scale:     S(dtypes.BFloat16, 8, 2),
+				BlockAxis: 1,
+				BlockSize: 16,
+			},
+			WeightLayout: compute.DenseLayoutOutputsInput,
+		}); err == nil {
+			t.Fatalf("expected error for QuantFP4 with Int16 weight")
+		}
+
 		// Errors: non-Uint8 weight, non-packed PackedDType, PackedDType on XQuantization.
 		if _, err := FusedQuantizedDenseWithInfo(x, S(dtypes.Int8, 8, 8), shapes.Invalid(), QuantizedDenseConfigShapes{
 			WeightQuantization: &QuantizationShapes{Scheme: compute.QuantLinear, Scale: S(F32, 8), PackedDType: dtypes.Uint4},

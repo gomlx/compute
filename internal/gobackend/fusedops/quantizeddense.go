@@ -489,6 +489,7 @@ func (d *nodeFusedQuantizedDense) EqualNodeData(other gobackend.NodeDataComparab
 	o := other.(*nodeFusedQuantizedDense)
 	return d.weightScheme == o.weightScheme &&
 		d.weightGGMLType == o.weightGGMLType &&
+		d.weightDType == o.weightDType &&
 		d.weightLayout == o.weightLayout &&
 		d.hasXQuant == o.hasXQuant &&
 		d.xScheme == o.xScheme &&
@@ -875,7 +876,7 @@ func configureQuantizedDenseCaching(
 		return
 	}
 
-	// Mode A: weight-only float32 matmul (QuantGGML, QuantLinear, or QuantNF4).
+	// Mode A: weight-only float32 matmul (QuantGGML, QuantLinear, QuantNF4, or QuantFP4).
 	if !data.quantizedMatmul && !data.hasXQuant {
 		sSig, zpSig, constOK := scaleAndZPSigs()
 		if !constOK {

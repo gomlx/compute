@@ -27,6 +27,9 @@ func testFusedQuantizedDenseVJP(t *testing.T, b compute.Backend) {
 		t.Run("QuantNF4_LayoutsAndBlockAxes", func(t *testing.T) {
 			testQDVJPNF4LayoutsAndBlockAxes(t, b)
 		})
+		t.Run("QuantFP4_LayoutsAndPackedUint4", func(t *testing.T) {
+			testQDVJPFP4LayoutsAndPackedUint4(t, b)
+		})
 		t.Run("QuantLinear_LayoutsDTypesZeroPointAndQuantizedMatmul", func(t *testing.T) {
 			testQDVJPLinearLayoutsDTypesAndQuantizedMatmul(t, b)
 		})
@@ -126,6 +129,78 @@ func testQDVJPNF4LayoutsAndBlockAxes(t *testing.T, b compute.Backend) {
 				t.Errorf("NF4 VJP %s dBias mismatch:\n%s", layout, diff)
 			}
 		})
+	}
+}
+
+func testQDVJPFP4LayoutsAndPackedUint4(t *testing.T, b compute.Backend) {
+	const K, N, G = 32, 16, 16
+	nibIO := make([][]uint8, K)
+	wDeqIO := make([][]float32, K)
+	scalesIO := make([][]float32, K/G)
+	for kb := range K / G {
+		scalesIO[kb] = makeFloat32PositiveVec(N, 0.25, 0.05)
+	}
+	for k := range K {
+		nibIO[k] = make([]uint8, N)
+		wDeqIO[k] = make([]float32, N)
+		for n := range N {
+			code := uint8((k*3 + n*5 + 1) & 0x0F)
+			nibIO[k][n] = code
+			wDeqIO[k][n] = compute.FP4E2M1LookupTable[code] * scalesIO[k/G][n]
+		}
+	}
+	nibOI := transposeUint8Matrix(nibIO)
+	packedIO := pack4BitMatrix(nibIO)
+	packedOI := pack4BitMatrix(nibOI)
+	scalesOI := transposeFloat32Matrix(scalesIO)
+	bias := makeFloat32Vec(N, 0.15)
+
+	for _, M := range []int{1, 3} {
+		x := makeFloat32Matrix(M, K, 0.25)
+		dOut := makeFloat32Matrix(M, N, 0.2)
+		wantDx, wantDBias := refQuantizedDenseVJP2D(x, wDeqIO, bias, dOut, compute.ActivationRelu)
+
+		for _, layout := range []compute.DenseLayout{compute.DenseLayoutInputOutputs, compute.DenseLayoutOutputsInput} {
+			t.Run(layout.String()+"_M"+string(rune('0'+M)), func(t *testing.T) {
+				packed := packedIO
+				sc := scalesIO
+				blockAxis := 0
+				if layout == compute.DenseLayoutOutputsInput {
+					packed = packedOI
+					sc = scalesOI
+					blockAxis = 1
+				}
+				gotDx, gotDBias, err := testutil.Exec2(b, []any{x, packed, sc, bias, dOut},
+					func(f compute.Function, p []compute.Value) (compute.Value, compute.Value, error) {
+						cfg := compute.FusedQuantizedDenseConfig{
+							WeightQuantization: &compute.Quantization{
+								Scheme:      compute.QuantFP4,
+								Scale:       p[2],
+								BlockAxis:   blockAxis,
+								BlockSize:   G,
+								PackedDType: dtypes.Uint4,
+							},
+							Activation:   compute.ActivationConfig{Type: compute.ActivationRelu},
+							WeightLayout: layout,
+						}
+						y, err := f.FusedQuantizedDense(p[0], p[1], p[3], cfg)
+						if err != nil {
+							return nil, nil, err
+						}
+						return f.FusedQuantizedDenseVJP(nil, p[1], p[3], y, p[4], cfg)
+					})
+				skipIfQuantizedDenseVJPNotImplemented(t, b, err)
+				if err != nil {
+					t.Fatalf("FP4 VJP %s M=%d failed: %+v", layout, M, err)
+				}
+				if ok, diff := testutil.IsInDelta(wantDx, gotDx, quantizedDenseFloat32Tol); !ok {
+					t.Errorf("FP4 VJP %s M=%d dx mismatch:\n%s", layout, M, diff)
+				}
+				if ok, diff := testutil.IsInDelta(wantDBias, gotDBias, quantizedDenseFloat32Tol); !ok {
+					t.Errorf("FP4 VJP %s M=%d dBias mismatch:\n%s", layout, M, diff)
+				}
+			})
+		}
 	}
 }
 

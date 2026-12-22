@@ -821,9 +821,9 @@ func TestQuantizedFloatChunkedMatmul(t *testing.T) {
 			t.Fatalf("M=%d GGML single vs chunked mismatch:\n%s", M, diff)
 		}
 
-		// 2. QuantLinear (Int4, InputOutputs & OutputsInput) + QuantNF4 single vs multi-chunk
+		// 2. QuantLinear (Int4, InputOutputs & OutputsInput), QuantNF4, and QuantFP4 single vs multi-chunk
 		for _, layout := range []compute.DenseLayout{compute.DenseLayoutInputOutputs, compute.DenseLayoutOutputsInput} {
-			for _, scheme := range []compute.QuantizationScheme{compute.QuantLinear, compute.QuantNF4} {
+			for _, scheme := range []compute.QuantizationScheme{compute.QuantLinear, compute.QuantNF4, compute.QuantFP4} {
 				var d0, d1, blockAxis int
 				if layout == compute.DenseLayoutInputOutputs {
 					d0, d1, blockAxis = K, N, 0
@@ -832,7 +832,7 @@ func TestQuantizedFloatChunkedMatmul(t *testing.T) {
 				}
 				const G = 16
 				dt := dtypes.Int4
-				if scheme == compute.QuantNF4 {
+				if scheme == compute.QuantNF4 || scheme == compute.QuantFP4 {
 					dt = dtypes.Uint4
 				}
 				packedBytes := make([]byte, (d0*d1+1)/2)
@@ -883,16 +883,17 @@ func TestQuantizedFloatChunkedMatmul(t *testing.T) {
 				}
 				nd := &nodeFusedQuantizedDense{
 					weightScheme: scheme,
+					weightDType:  dt,
 					weightLayout: layout,
 					activation:   compute.ActivationConfig{Type: compute.ActivationGelu},
 					info:         info,
 				}
 				linSingle := make([]float32, M*N)
 				linChunked := make([]float32, M*N)
-				if _, err := execQuantizedDenseLinearOrNF4FloatMatmul(be, nd, xData, wBuf, scales, zps, biasData, linSingle, M, K, N, 0); err != nil {
+				if _, err := execQuantizedDenseLinearOrNF4FloatMatmul(be, nd, xData, wBuf, nil, scales, zps, biasData, linSingle, M, K, N, 0); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := execQuantizedDenseLinearOrNF4FloatMatmul(be, nd, xData, wBuf, scales, zps, biasData, linChunked, M, K, N, 256); err != nil {
+				if _, err := execQuantizedDenseLinearOrNF4FloatMatmul(be, nd, xData, wBuf, nil, scales, zps, biasData, linChunked, M, K, N, 256); err != nil {
 					t.Fatal(err)
 				}
 				if ok, diff := testutil.IsInDelta(linSingle, linChunked, 1e-3); !ok {
@@ -911,23 +912,23 @@ func TestQuantizedFloatChunkedMatmul(t *testing.T) {
 					zpL := info.WeightZeroPointLayout
 					if layout == compute.DenseLayoutInputOutputs {
 						if err := execQuantizedVJPInputOutputsMatmul(be, dZ, dxSingle, M, K, N, 0, func(k0, k1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, k0, k1, N, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, nil, scales, zps, k0, k1, N, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 						if err := execQuantizedVJPInputOutputsMatmul(be, dZ, dxChunked, M, K, N, 256, func(k0, k1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, k0, k1, N, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, nil, scales, zps, k0, k1, N, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 					} else {
 						if err := execQuantizedVJPOutputsInputMatmul(be, dZ, dxSingle, M, K, N, 0, func(n0, n1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, n0, n1, K, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, nil, scales, zps, n0, n1, K, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
 						if err := execQuantizedVJPOutputsInputMatmul(be, dZ, dxChunked, M, K, N, 256, func(n0, n1 int, dst []float32) {
-							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, scales, zps, n0, n1, K, sL, zpL, dst)
+							dequantLinearOrNF4RowsChunk(be, scheme, wBuf, wBuf.RawShape.DType, nil, scales, zps, n0, n1, K, sL, zpL, dst)
 						}); err != nil {
 							t.Fatal(err)
 						}
@@ -2691,4 +2692,179 @@ func TestFusedQuantizedDenseDecomposedSiLUFusion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQuantFP4InlineScalesAndM1GEMV(t *testing.T) {
+	bRaw, err := gobackend.New("quantized_cache=never")
+	if err != nil {
+		t.Fatalf("gobackend.New failed: %+v", err)
+	}
+	defer bRaw.Finalize()
+	be := bRaw.(*gobackend.Backend)
+
+	for _, tc := range []struct {
+		name      string
+		K, N, blk int
+		scaleDT   dtypes.DType
+		act       compute.ActivationConfig
+	}{
+		{"BF16_Block16_Silu", 64, 32, 16, dtypes.BFloat16, compute.ActivationConfig{Type: compute.ActivationSilu}},
+		{"F16_Block16_None", 48, 24, 16, dtypes.Float16, compute.ActivationConfig{Type: compute.ActivationNone}},
+		{"F32_Block16_Relu", 32, 16, 16, dtypes.Float32, compute.ActivationConfig{Type: compute.ActivationRelu}},
+		{"BF16_Block8_NonBlock16", 24, 12, 8, dtypes.BFloat16, compute.ActivationConfig{Type: compute.ActivationNone}},
+		{"BF16_Block16_TailK", 24, 10, 16, dtypes.BFloat16, compute.ActivationConfig{Type: compute.ActivationNone}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			numBlks := (tc.K + tc.blk - 1) / tc.blk
+			bytesPerRow := tc.K / 2
+			packed := make([]uint8, tc.N*bytesPerRow)
+			for i := range packed {
+				packed[i] = uint8((i*37 + 13) & 0xFF)
+			}
+			scalesF32 := make([]float32, tc.N*numBlks)
+			for i := range scalesF32 {
+				scalesF32[i] = 0.125 * float32(1+(i%7))
+			}
+			bias := make([]float32, tc.N)
+			for n := range tc.N {
+				bias[n] = float32((n%5)-2) * 0.05
+			}
+
+			var scaleBuf *gobackend.Buffer
+			var scaleActualF32 []float32
+			switch tc.scaleDT {
+			case dtypes.BFloat16:
+				bf := make([]bfloat16.BFloat16, len(scalesF32))
+				scaleActualF32 = make([]float32, len(scalesF32))
+				for i, v := range scalesF32 {
+					bf[i] = bfloat16.FromFloat32(v)
+					scaleActualF32[i] = bf[i].Float32()
+				}
+				scaleBuf = gobackend.NewBuffer(shapes.Make(dtypes.BFloat16, tc.N, numBlks))
+				copy(scaleBuf.Flat.([]bfloat16.BFloat16), bf)
+			case dtypes.Float16:
+				f16 := make([]float16.Float16, len(scalesF32))
+				scaleActualF32 = make([]float32, len(scalesF32))
+				for i, v := range scalesF32 {
+					f16[i] = float16.FromFloat32(v)
+					scaleActualF32[i] = f16[i].Float32()
+				}
+				scaleBuf = gobackend.NewBuffer(shapes.Make(dtypes.Float16, tc.N, numBlks))
+				copy(scaleBuf.Flat.([]float16.Float16), f16)
+			default:
+				scaleActualF32 = scalesF32
+				scaleBuf = gobackend.NewBuffer(shapes.Make(dtypes.Float32, tc.N, numBlks))
+				copy(scaleBuf.Flat.([]float32), scalesF32)
+			}
+
+			for _, M := range []int{1, 4} {
+				x := make([]float32, M*tc.K)
+				for i := range x {
+					x[i] = float32(((i*11+5)%19)-9) * 0.1
+				}
+				want := make([]float32, M*tc.N)
+				for m := range M {
+					for n := range tc.N {
+						var acc float32
+						for k := range tc.K {
+							b := packed[n*bytesPerRow+k/2]
+							nib := b & 0x0F
+							if k&1 == 1 {
+								nib = b >> 4
+							}
+							acc += x[m*tc.K+k] * compute.FP4E2M1LookupTable[nib] * scaleActualF32[n*numBlks+k/tc.blk]
+						}
+						v := acc + bias[n]
+						switch tc.act.Type {
+						case compute.ActivationSilu:
+							v = v / (1 + float32(math.Exp(float64(-v))))
+						case compute.ActivationRelu:
+							if v < 0 {
+								v = 0
+							}
+						}
+						want[m*tc.N+n] = v
+					}
+				}
+
+				builder := be.Builder(fmt.Sprintf("fp4_%s_M%d", tc.name, M))
+				fn := builder.Main()
+				xParam, err := fn.Parameter("x", shapes.Make(dtypes.Float32, M, tc.K), nil)
+				if err != nil {
+					t.Fatalf("Parameter x failed: %+v", err)
+				}
+				wConst, err := fn.Constant(packed, tc.N, bytesPerRow)
+				if err != nil {
+					t.Fatalf("Constant w failed: %+v", err)
+				}
+				scConst, err := fn.Constant(scaleBuf.Flat, tc.N, numBlks)
+				if err != nil {
+					t.Fatalf("Constant scale failed: %+v", err)
+				}
+				biasConst, err := fn.Constant(bias, tc.N)
+				if err != nil {
+					t.Fatalf("Constant bias failed: %+v", err)
+				}
+				outVal, err := fn.FusedQuantizedDense(xParam, wConst, biasConst, compute.FusedQuantizedDenseConfig{
+					WeightQuantization: &compute.Quantization{
+						Scheme:      compute.QuantFP4,
+						Scale:       scConst,
+						BlockAxis:   1,
+						BlockSize:   tc.blk,
+						PackedDType: dtypes.Uint4,
+					},
+					Activation:   tc.act,
+					WeightLayout: compute.DenseLayoutOutputsInput,
+				})
+				if err != nil {
+					t.Fatalf("FusedQuantizedDense failed: %+v", err)
+				}
+				qd := outVal.(*gobackend.Node).Data.(*nodeFusedQuantizedDense)
+				if qd.wScaleCacheKind != supportCacheNone {
+					t.Fatalf("QuantFP4 must not cache Float32 copy of scales, got wScaleCacheKind=%v", qd.wScaleCacheKind)
+				}
+				if err := fn.Return([]compute.Value{outVal}, nil); err != nil {
+					t.Fatalf("Return failed: %+v", err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile failed: %+v", err)
+				}
+				xBuf, err := be.BufferFromFlatData(0, x, shapes.Make(dtypes.Float32, M, tc.K))
+				if err != nil {
+					exec.Finalize()
+					t.Fatalf("BufferFromFlatData failed: %+v", err)
+				}
+				outs, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+				xBuf.Finalize()
+				exec.Finalize()
+				if err != nil {
+					t.Fatalf("Execute M=%d failed: %+v", M, err)
+				}
+				got := make([]float32, M*tc.N)
+				if err := outs[0].ToFlatData(got); err != nil {
+					outs[0].Finalize()
+					t.Fatalf("ToFlatData failed: %+v", err)
+				}
+				outs[0].Finalize()
+				if ok, diff := testutil.IsInDelta(want, got, 1e-4); !ok {
+					t.Errorf("M=%d mismatch:\n%s", M, diff)
+				}
+			}
+		})
+	}
+
+	t.Run("ZeroK_NoPanic", func(t *testing.T) {
+		wBuf := gobackend.NewBuffer(shapes.Make(dtypes.Uint8, 4, 0))
+		scBuf := gobackend.NewBuffer(shapes.Make(dtypes.BFloat16, 4, 0))
+		bias := []float32{1, 2, 3, 4}
+		out := make([]float32, 4)
+		execQuantizedDenseLUT4BitM1(
+			be, compute.QuantFP4, nil, wBuf, scBuf, bias, out, 0, 4,
+			shapeinference.BlockParamLayout{RowBlockSize: 1, ColBlockSize: 16, NumColBlocks: 0}, nil,
+		)
+		if ok, diff := testutil.IsEqual(bias, out); !ok {
+			t.Errorf("ZeroK output mismatch:\n%s", diff)
+		}
+	})
 }

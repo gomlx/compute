@@ -455,7 +455,7 @@ func execQuantizedDenseVJPGGML(
 	return nil
 }
 
-// execQuantizedDenseVJPLinearOrNF4 computes dx = dZ @ dequant(W)^T for QuantLinear and QuantNF4
+// execQuantizedDenseVJPLinearOrNF4 computes dx = dZ @ dequant(W)^T for QuantLinear, QuantNF4, and QuantFP4
 // without materializing the full [K, N] or [N, K] float weight matrix.
 func execQuantizedDenseVJPLinearOrNF4(
 	backend *gobackend.Backend,

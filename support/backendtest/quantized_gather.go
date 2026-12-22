@@ -369,6 +369,9 @@ func testQuantizedGather(t *testing.T, b compute.Backend) {
 						PackedDType: dtypes.Uint4,
 					})
 				})
+			if err != nil && compute.IsNotImplemented(err) {
+				t.Skipf("Skipping unsupported QuantizedGather FP4 on %q: %v", b.Name(), err)
+			}
 			if err != nil {
 				t.Fatalf("QuantizedGather FP4 failed: %+v", err)
 			}

@@ -497,7 +497,7 @@ func (t GGMLQuantType) String() string {
 //   - Scalar [] / [1] and 1D [N] Scale/ZeroPoint tensors can now be passed directly without
 //     broadcasting across K to [K, NumBlocks].
 type Quantization struct {
-	// Scheme selects QuantNone, QuantLinear, QuantNF4, or QuantGGML.
+	// Scheme selects QuantNone, QuantLinear, QuantNF4, QuantFP4, or QuantGGML.
 	Scheme QuantizationScheme
 
 	// Scale is the multiplicative scale factor (Float32, Float16, or BFloat16).
@@ -514,7 +514,7 @@ type Quantization struct {
 	// ZeroPoint is the pre-scale offset subtracted from quantized values (only for QuantLinear).
 	// May have integer dtype matching the quantized tensor (e.g. Int8, Uint8, Int4, Uint4) or float dtype
 	// matching Scale. Its shape must match Scale (or be broadcast-compatible with Scale).
-	// Unused (must be nil) for QuantNone, QuantNF4, and QuantGGML.
+	// Unused (must be nil) for QuantNone, QuantNF4, QuantFP4, and QuantGGML.
 	// Note: PackedDType does not apply to ZeroPoint; ZeroPoint uses its own DType (unpacked integer/float
 	// or native sub-byte when supported).
 	ZeroPoint Value
@@ -989,7 +989,7 @@ type FusedOps interface {
 	// Supported modes:
 	//   - xQuantization == nil or QuantNone: gathers rows from Int2/Uint2/Int4/Uint4 (or Int8/Uint8) x
 	//     and unpacks them losslessly into Int8 (for signed Int2/Int4/Int8) or Uint8 (for unsigned
-	//     Uint2/Uint4/Uint8) without scaling. When PackedDType is set on QuantNone/QuantLinear/QuantNF4,
+	//     Uint2/Uint4/Uint8) without scaling. When PackedDType is set on QuantNone/QuantLinear/QuantNF4/QuantFP4,
 	//     x may be stored bit-packed in Uint8 with shape [vocabSize, K / ValuesPerStorageUnit] and logical
 	//     element dtype PackedDType.
 	//   - QuantGGML: x is [vocabSize, bytesPerRow] Uint8 with native GGML block layout;
@@ -997,19 +997,19 @@ type FusedOps interface {
 	//   - QuantLinear: x is [vocabSize, K] Int2/Uint2/Int4/Uint4/Int8/Uint8 (or [vocabSize, K/vpb] Uint8
 	//     with PackedDType) with xQuantization.Scale (Float32/Float16/BFloat16; scalar, 1D [vocabSize], or
 	//     2D block-wise) and optional xQuantization.ZeroPoint; output matches Scale's DType.
-	//   - QuantNF4: x is [vocabSize, K] Int4/Uint4/Int8/Uint8 (or [vocabSize, K/2] Uint8 with PackedDType)
-	//     with xQuantization.Scale (Float32/Float16/BFloat16); output matches Scale's DType.
+	//   - QuantNF4 / QuantFP4: x is [vocabSize, K] Int4/Uint4/Int8/Uint8 (or [vocabSize, K/2] Uint8 with
+	//     PackedDType) with xQuantization.Scale (Float32/Float16/BFloat16); output matches Scale's DType.
 	//
 	// Inputs:
 	//   - x: [vocabSize, bytesPerRow] Uint8 (QuantGGML), [vocabSize, K/vpb] Uint8 (when PackedDType is set),
-	//     or [vocabSize, K] quantized integer (xQuantization == nil, QuantNone, QuantLinear, or QuantNF4).
+	//     or [vocabSize, K] quantized integer (xQuantization == nil, QuantNone, QuantLinear, QuantNF4, or QuantFP4).
 	//   - indices: integer tensor with last dimension = 1 (same as Gather convention).
 	//     For embeddings: [batch, seqLen, 1].
 	//   - xQuantization: describes how to unpack/dequantize the rows of x, or nil to gather and unpack
 	//     sub-byte/8-bit integer elements directly to Int8/Uint8.
 	//
 	// Output: tensor with shape [batch..., K] (Float32 for QuantGGML, Scale.DType for
-	// QuantLinear/QuantNF4, or Int8/Uint8 when xQuantization == nil or QuantNone).
+	// QuantLinear/QuantNF4/QuantFP4, or Int8/Uint8 when xQuantization == nil or QuantNone).
 	//   For embeddings with indices [batch, seqLen, 1]: output is [batch, seqLen, K].
 	QuantizedGather(x, indices Value,
 		xQuantization *Quantization) (Value, error)
@@ -1044,7 +1044,7 @@ type FusedOps interface {
 	//   - x: [batch..., K] floating-point (when XQuantization == nil) or quantized integer/block
 	//     tensor ([batch..., K] Int8/Uint8 for QuantLinear, [batch..., bytesPerRowX] Uint8 for QuantGGML).
 	//   - weight: [K, N] (DenseLayoutInputOutputs) or [N, K] (DenseLayoutOutputsInput) with DType
-	//     Int2/Uint2/Int4/Uint4/Int8/Uint8 for QuantLinear/QuantNF4; or [N, bytesPerRow] Uint8 for
+	//     Int2/Uint2/Int4/Uint4/Int8/Uint8 for QuantLinear/QuantNF4/QuantFP4; or [N, bytesPerRow] Uint8 for
 	//     QuantGGML (requires DenseLayoutOutputsInput, bytesPerRow = (K / valuesPerBlock) * bytesPerBlock).
 	//   - bias: optional [N] tensor (nil for no bias); floating-point (added after dequantization/rescaling)
 	//     or Int32 (added to the Int32 accumulator before xScale * wScale rescaling when XQuantization uses
