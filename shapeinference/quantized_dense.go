@@ -519,7 +519,7 @@ func validateQuantizedWeight(opName string, weight shapes.Shape, wq *Quantizatio
 		}
 		return K, N, scaleLayout, zpLayout, nil
 
-	case compute.QuantLinear, compute.QuantNF4:
+	case compute.QuantLinear, compute.QuantNF4, compute.QuantFP4:
 		if wq.Scheme == compute.QuantLinear {
 			if !isSupportedLinearWeightDType(weight.DType) {
 				return 0, 0, scaleLayout, zpLayout, errors.Errorf(
@@ -530,11 +530,11 @@ func validateQuantizedWeight(opName string, weight shapes.Shape, wq *Quantizatio
 			case dtypes.Int4, dtypes.Uint4, dtypes.Int8, dtypes.Uint8:
 			default:
 				return 0, 0, scaleLayout, zpLayout, errors.Errorf(
-					"%s: QuantNF4 weight must have DType Int4/Uint4/Int8/Uint8, got %s", opName, weight.DType)
+					"%s: %s weight must have DType Int4/Uint4/Int8/Uint8, got %s", opName, wq.Scheme, weight.DType)
 			}
 			if wq.ZeroPoint.Ok() {
 				return 0, 0, scaleLayout, zpLayout, errors.Errorf(
-					"%s: ZeroPoint must be nil/invalid for QuantNF4 scheme", opName)
+					"%s: ZeroPoint must be nil/invalid for %s scheme", opName, wq.Scheme)
 			}
 		}
 

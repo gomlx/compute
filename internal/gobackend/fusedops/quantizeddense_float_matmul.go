@@ -3,8 +3,12 @@
 package fusedops
 
 import (
+	"math"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/activations"
 	"github.com/gomlx/compute/internal/gobackend/dot"
@@ -315,13 +319,167 @@ func dequantGGMLRowsChunk(
 	}
 }
 
-// --- QuantLinear & QuantNF4 Mode A (Float Matmul) ---
+func quantSchemeLUT(scheme compute.QuantizationScheme) *[16]float32 {
+	switch scheme {
+	case compute.QuantNF4:
+		return &compute.NF4LookupTable
+	case compute.QuantFP4:
+		return &compute.FP4E2M1LookupTable
+	default:
+		return nil
+	}
+}
+
+// execQuantizedDenseLUT4BitM1 computes M=1 y[n] = act(sum_k x[k] * LUT[w[n,k]] * scale[n, k/blk] + bias[n])
+// directly from packed Uint8 4-bit weights and Float32/Float16/BFloat16 scales with zero intermediate
+// allocations or weight dequantization buffers.
+func execQuantizedDenseLUT4BitM1(
+	backend *gobackend.Backend,
+	scheme compute.QuantizationScheme,
+	xF32 []float32,
+	wBuf, wScaleBuf *gobackend.Buffer,
+	biasF32, outF32 []float32,
+	K, N int,
+	sLayout shapeinference.BlockParamLayout,
+	inTileAct activations.KernelFn[float32],
+) {
+	lut := *quantSchemeLUT(scheme)
+	wBytes := wBuf.Flat.([]uint8)
+	bytesPerRow := K >> 1
+	blkSize := sLayout.ColBlockSize
+	numColBlks := sLayout.NumColBlocks
+	var bf16Scales []bfloat16.BFloat16
+	var f16Scales []float16.Float16
+	var f32Scales []float32
+	switch wScaleBuf.RawShape.DType {
+	case dtypes.BFloat16:
+		bf16Scales = wScaleBuf.Flat.([]bfloat16.BFloat16)
+	case dtypes.Float16:
+		f16Scales = wScaleBuf.Flat.([]float16.Float16)
+	case dtypes.Float32:
+		f32Scales = wScaleBuf.Flat.([]float32)
+	}
+	scaleReader := makeFloat32ElemReader(wScaleBuf)
+
+	computeRows := func(n0, n1 int) {
+		if blkSize == 16 && K%16 == 0 && len(xF32) >= K {
+			_ = xF32[K-1]
+			for n := n0; n < n1; n++ {
+				wRow := wBytes[n*bytesPerRow : (n+1)*bytesPerRow]
+				sRowOff := n * numColBlks
+				var acc float32
+				if bf16Scales != nil {
+					sRow := bf16Scales[sRowOff : sRowOff+numColBlks]
+					for bIdx, rawS := range sRow {
+						sc := math.Float32frombits(uint32(rawS) << 16)
+						wb := wRow[bIdx<<3 : (bIdx<<3)+8]
+						xs := xF32[bIdx<<4 : (bIdx<<4)+16]
+						_ = wb[7]
+						_ = xs[15]
+						b0, b1, b2, b3 := wb[0], wb[1], wb[2], wb[3]
+						b4, b5, b6, b7 := wb[4], wb[5], wb[6], wb[7]
+						sub0 := lut[b0&0x0F]*xs[0] + lut[b0>>4]*xs[1] + lut[b1&0x0F]*xs[2] + lut[b1>>4]*xs[3]
+						sub1 := lut[b2&0x0F]*xs[4] + lut[b2>>4]*xs[5] + lut[b3&0x0F]*xs[6] + lut[b3>>4]*xs[7]
+						sub2 := lut[b4&0x0F]*xs[8] + lut[b4>>4]*xs[9] + lut[b5&0x0F]*xs[10] + lut[b5>>4]*xs[11]
+						sub3 := lut[b6&0x0F]*xs[12] + lut[b6>>4]*xs[13] + lut[b7&0x0F]*xs[14] + lut[b7>>4]*xs[15]
+						acc += ((sub0 + sub1) + (sub2 + sub3)) * sc
+					}
+				} else if f32Scales != nil {
+					sRow := f32Scales[sRowOff : sRowOff+numColBlks]
+					for bIdx, sc := range sRow {
+						wb := wRow[bIdx<<3 : (bIdx<<3)+8]
+						xs := xF32[bIdx<<4 : (bIdx<<4)+16]
+						_ = wb[7]
+						_ = xs[15]
+						b0, b1, b2, b3 := wb[0], wb[1], wb[2], wb[3]
+						b4, b5, b6, b7 := wb[4], wb[5], wb[6], wb[7]
+						sub0 := lut[b0&0x0F]*xs[0] + lut[b0>>4]*xs[1] + lut[b1&0x0F]*xs[2] + lut[b1>>4]*xs[3]
+						sub1 := lut[b2&0x0F]*xs[4] + lut[b2>>4]*xs[5] + lut[b3&0x0F]*xs[6] + lut[b3>>4]*xs[7]
+						sub2 := lut[b4&0x0F]*xs[8] + lut[b4>>4]*xs[9] + lut[b5&0x0F]*xs[10] + lut[b5>>4]*xs[11]
+						sub3 := lut[b6&0x0F]*xs[12] + lut[b6>>4]*xs[13] + lut[b7&0x0F]*xs[14] + lut[b7>>4]*xs[15]
+						acc += ((sub0 + sub1) + (sub2 + sub3)) * sc
+					}
+				} else if f16Scales != nil {
+					sRow := f16Scales[sRowOff : sRowOff+numColBlks]
+					for bIdx, rawS := range sRow {
+						sc := rawS.Float32()
+						wb := wRow[bIdx<<3 : (bIdx<<3)+8]
+						xs := xF32[bIdx<<4 : (bIdx<<4)+16]
+						_ = wb[7]
+						_ = xs[15]
+						b0, b1, b2, b3 := wb[0], wb[1], wb[2], wb[3]
+						b4, b5, b6, b7 := wb[4], wb[5], wb[6], wb[7]
+						sub0 := lut[b0&0x0F]*xs[0] + lut[b0>>4]*xs[1] + lut[b1&0x0F]*xs[2] + lut[b1>>4]*xs[3]
+						sub1 := lut[b2&0x0F]*xs[4] + lut[b2>>4]*xs[5] + lut[b3&0x0F]*xs[6] + lut[b3>>4]*xs[7]
+						sub2 := lut[b4&0x0F]*xs[8] + lut[b4>>4]*xs[9] + lut[b5&0x0F]*xs[10] + lut[b5>>4]*xs[11]
+						sub3 := lut[b6&0x0F]*xs[12] + lut[b6>>4]*xs[13] + lut[b7&0x0F]*xs[14] + lut[b7>>4]*xs[15]
+						acc += ((sub0 + sub1) + (sub2 + sub3)) * sc
+					}
+				} else {
+					for bIdx := range numColBlks {
+						sc := scaleReader(sRowOff + bIdx)
+						wb := wRow[bIdx<<3 : (bIdx<<3)+8]
+						xs := xF32[bIdx<<4 : (bIdx<<4)+16]
+						_ = wb[7]
+						_ = xs[15]
+						b0, b1, b2, b3 := wb[0], wb[1], wb[2], wb[3]
+						b4, b5, b6, b7 := wb[4], wb[5], wb[6], wb[7]
+						sub0 := lut[b0&0x0F]*xs[0] + lut[b0>>4]*xs[1] + lut[b1&0x0F]*xs[2] + lut[b1>>4]*xs[3]
+						sub1 := lut[b2&0x0F]*xs[4] + lut[b2>>4]*xs[5] + lut[b3&0x0F]*xs[6] + lut[b3>>4]*xs[7]
+						sub2 := lut[b4&0x0F]*xs[8] + lut[b4>>4]*xs[9] + lut[b5&0x0F]*xs[10] + lut[b5>>4]*xs[11]
+						sub3 := lut[b6&0x0F]*xs[12] + lut[b6>>4]*xs[13] + lut[b7&0x0F]*xs[14] + lut[b7>>4]*xs[15]
+						acc += ((sub0 + sub1) + (sub2 + sub3)) * sc
+					}
+				}
+				if biasF32 != nil {
+					acc += biasF32[n]
+				}
+				outF32[n] = acc
+			}
+		} else {
+			for n := n0; n < n1; n++ {
+				wRow := wBytes[n*bytesPerRow : (n+1)*bytesPerRow]
+				sRowOff := n * numColBlks
+				var acc float32
+				for k0, bIdx := 0, 0; k0 < K; k0, bIdx = k0+blkSize, bIdx+1 {
+					sc := scaleReader(sRowOff + bIdx)
+					bEnd := min((k0+blkSize)>>1, bytesPerRow)
+					var sub float32
+					xOff := k0
+					for bi := k0 >> 1; bi < bEnd; bi++ {
+						b := wRow[bi]
+						sub += lut[b&0x0F]*xF32[xOff] + lut[b>>4]*xF32[xOff+1]
+						xOff += 2
+					}
+					acc += sub * sc
+				}
+				if biasF32 != nil {
+					acc += biasF32[n]
+				}
+				outF32[n] = acc
+			}
+		}
+		if inTileAct != nil {
+			inTileAct(outF32[n0:n1], outF32[n0:n1])
+		}
+	}
+
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() &&
+		N > 1 && N*K >= quantizedDenseMinParallelizeChunk {
+		minChunk := max(1, quantizedDenseMinParallelizeChunk/max(1, K))
+		backend.Scheduler.ParallelizeChunks(N, minChunk, computeRows)
+		return
+	}
+	computeRows(0, N)
+}
+
+// --- QuantLinear, QuantNF4 & QuantFP4 Mode A (Float Matmul) ---
 
 func execQuantizedDenseLinearOrNF4FloatMatmul(
 	backend *gobackend.Backend,
 	data *nodeFusedQuantizedDense,
 	xF32 []float32,
-	wBuf *gobackend.Buffer,
+	wBuf, wScaleBuf *gobackend.Buffer,
 	wScales, wZPF32, biasF32, outF32 []float32,
 	M, K, N int,
 	maxScratchFloats int,
@@ -358,18 +516,19 @@ func execQuantizedDenseLinearOrNF4FloatMatmul(
 		data.floatDotNodeData,
 		maxScratchFloats,
 		func(nStart, nEnd int, dst []float32) {
-			dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScales, wZPF32, nStart, nEnd, K, sLayout, zpLayout, dst)
+			dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScaleBuf, wScales, wZPF32, nStart, nEnd, K, sLayout, zpLayout, dst)
 		},
 	)
 }
 
 // dequantLinearOrNF4RowsChunk dequantizes contiguous rows [rStart, rEnd) of a [TotalRows, RowLen]
-// QuantLinear or QuantNF4 weight tensor into dst of shape [rEnd-rStart, RowLen].
+// QuantLinear, QuantNF4, or QuantFP4 weight tensor into dst of shape [rEnd-rStart, RowLen].
 func dequantLinearOrNF4RowsChunk(
 	backend *gobackend.Backend,
 	scheme compute.QuantizationScheme,
 	wBuf *gobackend.Buffer,
 	wDT dtypes.DType,
+	wScaleBuf *gobackend.Buffer,
 	wScales, wZPs []float32,
 	rStart, rEnd, rowLen int,
 	sLayout, zpLayout shapeinference.BlockParamLayout,
@@ -379,6 +538,16 @@ func dequantLinearOrNF4RowsChunk(
 	if numRows <= 0 || rowLen <= 0 {
 		return
 	}
+	var bf16Scales []bfloat16.BFloat16
+	var scaleAt func(int) float32
+	if wScales != nil {
+		scaleAt = func(i int) float32 { return wScales[i] }
+	} else if wScaleBuf != nil && wScaleBuf.RawShape.DType == dtypes.BFloat16 {
+		bf16Scales = wScaleBuf.Flat.([]bfloat16.BFloat16)
+	} else {
+		scaleAt = makeFloat32ElemReader(wScaleBuf)
+	}
+	lut := quantSchemeLUT(scheme)
 	reader := makeWeightRowReaderWithDType(wBuf, wDT, rowLen)
 	colStep := sLayout.ColBlockSize
 	if wZPs != nil && zpLayout.ColBlockSize < colStep {
@@ -387,10 +556,11 @@ func dequantLinearOrNF4RowsChunk(
 	if colStep <= 0 {
 		colStep = rowLen
 	}
+	packed4BitDirect := lut != nil && (wDT == dtypes.Uint4 || wDT == dtypes.Int4) && rowLen%2 == 0 && colStep%2 == 0
 
 	dequantRange := func(c0, c1 int) {
 		var scratch []int8
-		if reader.needsScratch() {
+		if !packed4BitDirect && reader.needsScratch() {
 			scratch = make([]int8, rowLen)
 		}
 		for r := c0; r < c1; r++ {
@@ -402,13 +572,52 @@ func dequantLinearOrNF4RowsChunk(
 				zpRowOff = (row / zpLayout.RowBlockSize) * zpLayout.NumColBlocks
 			}
 
-			if scheme == compute.QuantNF4 {
-				lut := &compute.NF4LookupTable
+			if lut != nil {
+				if packed4BitDirect {
+					lutVal := *lut
+					bytesPerRow := rowLen >> 1
+					wRow := reader.u8Data[row*bytesPerRow : (row+1)*bytesPerRow]
+					if bf16Scales != nil {
+						for k0 := 0; k0 < rowLen; k0 += colStep {
+							k1 := min(k0+colStep, rowLen)
+							sc := math.Float32frombits(uint32(bf16Scales[sRowOff+k0/sLayout.ColBlockSize]) << 16)
+							bStart := k0 >> 1
+							bEnd := k1 >> 1
+							k := k0
+							for bi := bStart; bi < bEnd; bi++ {
+								b := wRow[bi]
+								dstRow[k] = lutVal[b&0x0F] * sc
+								dstRow[k+1] = lutVal[b>>4] * sc
+								k += 2
+							}
+						}
+					} else {
+						for k0 := 0; k0 < rowLen; k0 += colStep {
+							k1 := min(k0+colStep, rowLen)
+							sc := scaleAt(sRowOff + k0/sLayout.ColBlockSize)
+							bStart := k0 >> 1
+							bEnd := k1 >> 1
+							k := k0
+							for bi := bStart; bi < bEnd; bi++ {
+								b := wRow[bi]
+								dstRow[k] = lutVal[b&0x0F] * sc
+								dstRow[k+1] = lutVal[b>>4] * sc
+								k += 2
+							}
+						}
+					}
+					continue
+				}
 				if reader.isUint8 {
 					wRow := reader.rowUint8(row)
 					for k0 := 0; k0 < rowLen; k0 += colStep {
 						k1 := min(k0+colStep, rowLen)
-						sc := wScales[sRowOff+k0/sLayout.ColBlockSize]
+						var sc float32
+						if bf16Scales != nil {
+							sc = math.Float32frombits(uint32(bf16Scales[sRowOff+k0/sLayout.ColBlockSize]) << 16)
+						} else {
+							sc = scaleAt(sRowOff + k0/sLayout.ColBlockSize)
+						}
 						for k := k0; k < k1; k++ {
 							dstRow[k] = lut[wRow[k]&0x0F] * sc
 						}
@@ -417,7 +626,12 @@ func dequantLinearOrNF4RowsChunk(
 					wRow := reader.rowInt8(row, scratch)
 					for k0 := 0; k0 < rowLen; k0 += colStep {
 						k1 := min(k0+colStep, rowLen)
-						sc := wScales[sRowOff+k0/sLayout.ColBlockSize]
+						var sc float32
+						if bf16Scales != nil {
+							sc = math.Float32frombits(uint32(bf16Scales[sRowOff+k0/sLayout.ColBlockSize]) << 16)
+						} else {
+							sc = scaleAt(sRowOff + k0/sLayout.ColBlockSize)
+						}
 						for k := k0; k < k1; k++ {
 							dstRow[k] = lut[uint8(wRow[k])&0x0F] * sc
 						}
@@ -432,7 +646,7 @@ func dequantLinearOrNF4RowsChunk(
 				if wZPs != nil {
 					for k0 := 0; k0 < rowLen; k0 += colStep {
 						k1 := min(k0+colStep, rowLen)
-						sc := wScales[sRowOff+k0/sLayout.ColBlockSize]
+						sc := scaleAt(sRowOff + k0/sLayout.ColBlockSize)
 						zp := wZPs[zpRowOff+k0/zpLayout.ColBlockSize]
 						for k := k0; k < k1; k++ {
 							dstRow[k] = (float32(wRow[k]) - zp) * sc
@@ -441,7 +655,7 @@ func dequantLinearOrNF4RowsChunk(
 				} else {
 					for k0 := 0; k0 < rowLen; k0 += colStep {
 						k1 := min(k0+colStep, rowLen)
-						sc := wScales[sRowOff+k0/sLayout.ColBlockSize]
+						sc := scaleAt(sRowOff + k0/sLayout.ColBlockSize)
 						for k := k0; k < k1; k++ {
 							dstRow[k] = float32(wRow[k]) * sc
 						}
@@ -452,7 +666,7 @@ func dequantLinearOrNF4RowsChunk(
 				if wZPs != nil {
 					for k0 := 0; k0 < rowLen; k0 += colStep {
 						k1 := min(k0+colStep, rowLen)
-						sc := wScales[sRowOff+k0/sLayout.ColBlockSize]
+						sc := scaleAt(sRowOff + k0/sLayout.ColBlockSize)
 						zp := wZPs[zpRowOff+k0/zpLayout.ColBlockSize]
 						for k := k0; k < k1; k++ {
 							dstRow[k] = (float32(wRow[k]) - zp) * sc
@@ -461,7 +675,7 @@ func dequantLinearOrNF4RowsChunk(
 				} else {
 					for k0 := 0; k0 < rowLen; k0 += colStep {
 						k1 := min(k0+colStep, rowLen)
-						sc := wScales[sRowOff+k0/sLayout.ColBlockSize]
+						sc := scaleAt(sRowOff + k0/sLayout.ColBlockSize)
 						for k := k0; k < k1; k++ {
 							dstRow[k] = float32(wRow[k]) * sc
 						}
@@ -518,8 +732,7 @@ func dequantLinearOrNF4ColsChunk(
 				zpRowOff = (k / zpLayout.RowBlockSize) * zpLayout.NumColBlocks
 			}
 
-			if scheme == compute.QuantNF4 {
-				lut := &compute.NF4LookupTable
+			if lut := quantSchemeLUT(scheme); lut != nil {
 				if reader.isUint8 {
 					wSpan := reader.spanUint8(k, nStart, colLen)
 					for n := nStart; n < nEnd; {

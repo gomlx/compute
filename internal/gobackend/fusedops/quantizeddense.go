@@ -781,7 +781,11 @@ func configureQuantizedDenseCaching(
 	}
 
 	// Supporting constant tensors (scales, zero-points, bias) that require dtype conversion.
-	data.wScaleCacheKind, data.wScaleRawBytes, data.wScaleCachedBytes = configureSupportFloat32Cache(wScaleNode)
+	// QuantFP4 decodes BFloat16/Float16 scales inline per 16-element block without materializing
+	// a full Float32 copy of the scale tensor (which would double scale memory on 30B+ models).
+	if data.weightScheme != compute.QuantFP4 {
+		data.wScaleCacheKind, data.wScaleRawBytes, data.wScaleCachedBytes = configureSupportFloat32Cache(wScaleNode)
+	}
 	if wScaleNode != nil && !wScaleNode.Shape.IsDynamic() {
 		data.wScaleRawBytes = wScaleNode.Shape.ByteSize()
 	}
@@ -986,7 +990,7 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 	switch data.weightScheme {
 	case compute.QuantGGML:
 		appliedAct, err = execQuantizedDenseGGMLCore(backend, data, in, M, K, N, outF32, inTileAct)
-	case compute.QuantLinear, compute.QuantNF4:
+	case compute.QuantLinear, compute.QuantNF4, compute.QuantFP4:
 		appliedAct, err = execQuantizedDenseLinearOrNF4Core(backend, data, in, M, K, N, outF32, inTileAct)
 	default:
 		err = errors.Wrapf(compute.ErrNotImplemented, "FusedQuantizedDense: unsupported scheme %s", data.weightScheme)

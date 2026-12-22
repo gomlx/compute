@@ -103,7 +103,7 @@ func QuantizedGatherWithInfo(x, indices shapes.Shape, xQuantization *Quantizatio
 		}
 		outDType = dtypes.Float32
 
-	case xQuantization.Scheme == compute.QuantLinear || xQuantization.Scheme == compute.QuantNF4:
+	case xQuantization.Scheme == compute.QuantLinear || xQuantization.Scheme == compute.QuantNF4 || xQuantization.Scheme == compute.QuantFP4:
 		var err error
 		wqLogical := *xQuantization
 		wqLogical.PackedDType = dtypes.InvalidDType // logicalX is already expanded above.

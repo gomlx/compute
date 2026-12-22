@@ -322,7 +322,7 @@ func execFusedQuantizedDenseVJP(backend *gobackend.Backend, node *gobackend.Node
 	switch data.weightScheme {
 	case compute.QuantGGML:
 		err = execQuantizedDenseVJPGGML(backend, dZF32, wBuf, dxF32, M, K, N, data.weightGGMLType)
-	case compute.QuantLinear, compute.QuantNF4:
+	case compute.QuantLinear, compute.QuantNF4, compute.QuantFP4:
 		err = execQuantizedDenseVJPLinearOrNF4(backend, data, dZF32, wBuf, wScaleBuf, wZPBuf, dxF32, M, K, N)
 	default:
 		err = errors.Wrapf(compute.ErrNotImplemented, "FusedQuantizedDenseVJP: unsupported scheme %s", data.weightScheme)
@@ -491,7 +491,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 				backend, dZ, dx, M, K, N,
 				defaultQuantizedFloatMaxScratchFloats,
 				func(kStart, kEnd int, dst []float32) {
-					dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScales, wZPs, kStart, kEnd, N, sLayout, zpLayout, dst)
+					dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScaleBuf, wScales, wZPs, kStart, kEnd, N, sLayout, zpLayout, dst)
 				},
 			)
 		}
@@ -499,7 +499,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 			backend, dZ, dx, M, K, N,
 			defaultQuantizedFloatMaxScratchFloats,
 			func(nStart, nEnd int, dst []float32) {
-				dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScales, wZPs, nStart, nEnd, K, sLayout, zpLayout, dst)
+				dequantLinearOrNF4RowsChunk(backend, scheme, wBuf, data.weightDType, wScaleBuf, wScales, wZPs, nStart, nEnd, K, sLayout, zpLayout, dst)
 			},
 		)
 	}
@@ -535,7 +535,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 					zpRowOff = (k / zpLayout.RowBlockSize) * zpLayout.NumColBlocks
 				}
 				var dot float32
-				if scheme == compute.QuantNF4 {
+				if lut := quantSchemeLUT(scheme); lut != nil {
 					if reader.isUint8 {
 						wRow := reader.rowUint8(k)
 						for n0 := 0; n0 < N; n0 += nStep {
@@ -543,7 +543,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 							sc := wScales[sRowOff+n0/sLayout.ColBlockSize]
 							var sub float32
 							for n := n0; n < n1; n++ {
-								sub += dzRow[n] * compute.NF4LookupTable[wRow[n]&0x0F]
+								sub += dzRow[n] * lut[wRow[n]&0x0F]
 							}
 							dot += sub * sc
 						}
@@ -554,7 +554,7 @@ func execQuantizedDenseVJPLinearOrNF4(
 							sc := wScales[sRowOff+n0/sLayout.ColBlockSize]
 							var sub float32
 							for n := n0; n < n1; n++ {
-								sub += dzRow[n] * compute.NF4LookupTable[uint8(wRow[n])&0x0F]
+								sub += dzRow[n] * lut[uint8(wRow[n])&0x0F]
 							}
 							dot += sub * sc
 						}
@@ -629,18 +629,18 @@ func execQuantizedDenseVJPLinearOrNF4(
 				zpRowOff = (n / zpLayout.RowBlockSize) * zpLayout.NumColBlocks
 			}
 
-			if scheme == compute.QuantNF4 {
+			if lut := quantSchemeLUT(scheme); lut != nil {
 				if reader.isUint8 {
 					wRow := reader.rowUint8(n)
 					for k := kStart; k < kEnd; k++ {
 						sc := wScales[sRowOff+k/sLayout.ColBlockSize]
-						dxSlice[k-kStart] += dzVal * compute.NF4LookupTable[wRow[k]&0x0F] * sc
+						dxSlice[k-kStart] += dzVal * lut[wRow[k]&0x0F] * sc
 					}
 				} else {
 					wRow := reader.rowInt8(n, scratch)
 					for k := kStart; k < kEnd; k++ {
 						sc := wScales[sRowOff+k/sLayout.ColBlockSize]
-						dxSlice[k-kStart] += dzVal * compute.NF4LookupTable[uint8(wRow[k])&0x0F] * sc
+						dxSlice[k-kStart] += dzVal * lut[uint8(wRow[k])&0x0F] * sc
 					}
 				}
 				continue

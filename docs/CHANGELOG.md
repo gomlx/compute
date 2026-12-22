@@ -1,5 +1,10 @@
 ## Next
 
+- 2026-12-22:
+  - `compute`, `shapeinference`, `internal/gobackend/fusedops`, `support/backendtest`:
+    - Added `QuantFP4` (`FP4E2M1LookupTable`, 4-bit OCP FP4 E2M1 / NVIDIA NVFP4) to `QuantizationScheme`, `shapeinference.QuantizedGather`, `shapeinference.FusedQuantizedDense`, and `gobackend`'s `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` executors.
+    - Added fast zero-allocation streaming `M == 1` fused 4-bit LUT GEMV (`execQuantizedDenseLUT4BitM1`) and direct packed-byte chunk dequantization in `internal/gobackend/fusedops/quantizeddense_float_matmul.go` that decode `BFloat16`/`Float16`/`Float32` scales inline without materializing Float32 scale copies, plus `QuantFP4` compliance tests in `support/backendtest/{quantized_dense,quantized_gather}.go`.
+
 - 2026-12-20:
   - `internal/gobackend/ops`, `gobackend`:
     - Added a zero-copy `reshapeToShape` fast path in `broadcastToShape` (`internal/gobackend/ops/broadcastindim.go`, `gobackend/dynamic_test.go`) when `BroadcastInDim` or `DynamicBroadcastInDim` has `targetShape.Size() == operand.RawShape.Size() > 0` with strictly increasing non-unit `broadcastAxes` (identity or size-1 axis insertion), reusing donated buffers or returning zero-copy views instead of copying.

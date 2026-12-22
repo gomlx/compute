@@ -329,6 +329,14 @@ const (
 	// Weights must be [N, bytesPerRow] Uint8 with native GGML block layout;
 	// GGML activations must be [batch..., bytesPerRow] Uint8 (GGMLQ8_0 or GGMLQ8_K).
 	QuantGGML
+
+	// QuantFP4 is 4-bit floating-point E2M1 (OCP MXFP4 / NVIDIA NVFP4): 4-bit nibble
+	// indices are looked up in the fixed 16-entry FP4E2M1LookupTable, then multiplied
+	// by per-block/per-channel/per-tensor scale (ZeroPoint must be nil).
+	// For NVIDIA ModelOpt NVFP4 checkpoints, the per-tensor FP32 weight_scale_2 can be
+	// folded into the per-16-element FP8 weight_scale (stored as BFloat16/Float16/Float32)
+	// with BlockAxis=1, BlockSize=16, and PackedDType=Uint4.
+	QuantFP4
 )
 
 // String returns the name of the quantization scheme.
@@ -342,6 +350,8 @@ func (q QuantizationScheme) String() string {
 		return "NF4"
 	case QuantGGML:
 		return "GGML"
+	case QuantFP4:
+		return "FP4"
 	default:
 		return "unknown"
 	}
@@ -354,6 +364,14 @@ var NF4LookupTable = [16]float32{
 	-0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0,
 	0.07958029955625534, 0.16093020141124725, 0.24611230194568634, 0.33791524171829224,
 	0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0,
+}
+
+// FP4E2M1LookupTable contains the 16 fixed OCP FP4 E2M1 (NVFP4 / MXFP4) dequantization values,
+// indexed by the 4-bit code (bit 3 = sign, bits 2:1 = exponent with bias 1, bit 0 = mantissa).
+// Used by both the fused executor and the decomposed graph-level fallback.
+var FP4E2M1LookupTable = [16]float32{
+	0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+	-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 }
 
 // IQ4NLLookupTable contains the 16 fixed IQ4_NL non-linear dequantization values.
