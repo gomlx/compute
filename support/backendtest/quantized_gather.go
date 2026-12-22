@@ -339,6 +339,47 @@ func testQuantizedGather(t *testing.T, b compute.Backend) {
 			}
 		})
 
+		t.Run("FP4_PackedUint8_Uint4", func(t *testing.T) {
+			vals := [][]uint8{
+				{0, 7, 15, 3, 8, 12, 1, 5},
+				{2, 4, 6, 8, 10, 12, 14, 0},
+				{15, 14, 13, 12, 11, 10, 9, 8},
+			}
+			packedW := pack4BitMatrix(vals)
+			scales := [][]float32{{0.5, 1.0}, {2.0, 0.25}, {1.5, 0.5}}
+			want := make([][][]float32, 2)
+			for i := range 2 {
+				want[i] = make([][]float32, 2)
+				for j := range 2 {
+					r := indices[i][j][0]
+					want[i][j] = make([]float32, K)
+					for c := range K {
+						want[i][j][c] = compute.FP4E2M1LookupTable[vals[r][c]] * scales[r][c/blockSize]
+					}
+				}
+			}
+
+			got, err := testutil.Exec1(b, []any{packedW, indices, scales},
+				func(f compute.Function, p []compute.Value) (compute.Value, error) {
+					return f.QuantizedGather(p[0], p[1], &compute.Quantization{
+						Scheme:      compute.QuantFP4,
+						Scale:       p[2],
+						BlockAxis:   1,
+						BlockSize:   blockSize,
+						PackedDType: dtypes.Uint4,
+					})
+				})
+			if err != nil && compute.IsNotImplemented(err) {
+				t.Skipf("Skipping unsupported QuantizedGather FP4 on %q: %v", b.Name(), err)
+			}
+			if err != nil {
+				t.Fatalf("QuantizedGather FP4 failed: %+v", err)
+			}
+			if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+				t.Errorf("QuantizedGather FP4 mismatch:\n%s", diff)
+			}
+		})
+
 		t.Run("PackedUint8_QuantNone_Int2", func(t *testing.T) {
 			raw := [][]uint8{
 				{0, 1, 2, 3, 3, 2, 1, 0},

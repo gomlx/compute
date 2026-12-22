@@ -300,7 +300,13 @@ func execQuantizedGatherLinearOrNF4(
 	}
 	scaleLayout := nodeData.info.ScaleLayout
 	zpLayout := nodeData.info.ZeroPointLayout
-	isNF4 := nodeData.scheme == compute.QuantNF4
+	var lut *[16]float32
+	switch nodeData.scheme {
+	case compute.QuantNF4:
+		lut = &compute.NF4LookupTable
+	case compute.QuantFP4:
+		lut = &compute.FP4E2M1LookupTable
+	}
 	isUint8 := effectiveDType == dtypes.Uint8
 
 	outDType := output.RawShape.DType
@@ -342,10 +348,10 @@ func execQuantizedGatherLinearOrNF4(
 				}
 
 				switch {
-				case isNF4 && isUint8:
-					dequantNF4RowBlock(u8Row, colStart, colEnd, scale, outDType, outF32, outF16, outBF16, outBase)
-				case isNF4:
-					dequantNF4RowBlock(i8Row, colStart, colEnd, scale, outDType, outF32, outF16, outBF16, outBase)
+				case lut != nil && isUint8:
+					dequantLUTRowBlock(lut, u8Row, colStart, colEnd, scale, outDType, outF32, outF16, outBF16, outBase)
+				case lut != nil:
+					dequantLUTRowBlock(lut, i8Row, colStart, colEnd, scale, outDType, outF32, outF16, outBF16, outBase)
 				case isUint8:
 					dequantLinearRowBlock(u8Row, colStart, colEnd, scale, zp, outDType, outF32, outF16, outBF16, outBase)
 				default:
@@ -385,7 +391,8 @@ func dequantLinearRowBlock[T ~uint8 | ~int8](
 	}
 }
 
-func dequantNF4RowBlock[T ~uint8 | ~int8](
+func dequantLUTRowBlock[T ~uint8 | ~int8](
+	lut *[16]float32,
 	row []T, colStart, colEnd int, scale float32,
 	outDType dtypes.DType, outF32 []float32, outF16 []float16.Float16, outBF16 []bfloat16.BFloat16, outBase int,
 ) {
@@ -393,17 +400,17 @@ func dequantNF4RowBlock[T ~uint8 | ~int8](
 	case dtypes.Float32:
 		dst := outF32[outBase:]
 		for c := colStart; c < colEnd; c++ {
-			dst[c] = compute.NF4LookupTable[uint8(row[c])&0x0F] * scale
+			dst[c] = lut[uint8(row[c])&0x0F] * scale
 		}
 	case dtypes.Float16:
 		dst := outF16[outBase:]
 		for c := colStart; c < colEnd; c++ {
-			dst[c] = float16.FromFloat32(compute.NF4LookupTable[uint8(row[c])&0x0F] * scale)
+			dst[c] = float16.FromFloat32(lut[uint8(row[c])&0x0F] * scale)
 		}
 	case dtypes.BFloat16:
 		dst := outBF16[outBase:]
 		for c := colStart; c < colEnd; c++ {
-			dst[c] = bfloat16.FromFloat32(compute.NF4LookupTable[uint8(row[c])&0x0F] * scale)
+			dst[c] = bfloat16.FromFloat32(lut[uint8(row[c])&0x0F] * scale)
 		}
 	}
 }

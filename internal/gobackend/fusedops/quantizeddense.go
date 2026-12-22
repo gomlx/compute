@@ -489,6 +489,7 @@ func (d *nodeFusedQuantizedDense) EqualNodeData(other gobackend.NodeDataComparab
 	o := other.(*nodeFusedQuantizedDense)
 	return d.weightScheme == o.weightScheme &&
 		d.weightGGMLType == o.weightGGMLType &&
+		d.weightDType == o.weightDType &&
 		d.weightLayout == o.weightLayout &&
 		d.hasXQuant == o.hasXQuant &&
 		d.xScheme == o.xScheme &&
@@ -781,7 +782,11 @@ func configureQuantizedDenseCaching(
 	}
 
 	// Supporting constant tensors (scales, zero-points, bias) that require dtype conversion.
-	data.wScaleCacheKind, data.wScaleRawBytes, data.wScaleCachedBytes = configureSupportFloat32Cache(wScaleNode)
+	// QuantFP4 decodes BFloat16/Float16 scales inline per 16-element block without materializing
+	// a full Float32 copy of the scale tensor (which would double scale memory on 30B+ models).
+	if data.weightScheme != compute.QuantFP4 {
+		data.wScaleCacheKind, data.wScaleRawBytes, data.wScaleCachedBytes = configureSupportFloat32Cache(wScaleNode)
+	}
 	if wScaleNode != nil && !wScaleNode.Shape.IsDynamic() {
 		data.wScaleRawBytes = wScaleNode.Shape.ByteSize()
 	}
@@ -871,7 +876,7 @@ func configureQuantizedDenseCaching(
 		return
 	}
 
-	// Mode A: weight-only float32 matmul (QuantGGML, QuantLinear, or QuantNF4).
+	// Mode A: weight-only float32 matmul (QuantGGML, QuantLinear, QuantNF4, or QuantFP4).
 	if !data.quantizedMatmul && !data.hasXQuant {
 		sSig, zpSig, constOK := scaleAndZPSigs()
 		if !constOK {
@@ -986,7 +991,7 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 	switch data.weightScheme {
 	case compute.QuantGGML:
 		appliedAct, err = execQuantizedDenseGGMLCore(backend, data, in, M, K, N, outF32, inTileAct)
-	case compute.QuantLinear, compute.QuantNF4:
+	case compute.QuantLinear, compute.QuantNF4, compute.QuantFP4:
 		appliedAct, err = execQuantizedDenseLinearOrNF4Core(backend, data, in, M, K, N, outF32, inTileAct)
 	default:
 		err = errors.Wrapf(compute.ErrNotImplemented, "FusedQuantizedDense: unsupported scheme %s", data.weightScheme)

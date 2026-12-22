@@ -66,9 +66,39 @@ func execQuantizedDenseLinearOrNF4Core(
 	// Fast Mode A cached hit: weight + wScale + wZP are already packed into floatDotNodeData.RHSConstantData.
 	if !data.quantizedMatmul && data.floatDotNodeData != nil && data.floatDotNodeData.RHSConstantData.CachedForm() != nil {
 		return execQuantizedDenseLinearOrNF4FloatMatmul(
-			backend, data, xF32, nil, nil, nil, biasF32, outF32,
+			backend, data, xF32, nil, nil, nil, nil, biasF32, outF32,
 			M, K, N, defaultQuantizedFloatMaxScratchFloats,
 		)
+	}
+
+	// Fast fused M=1 streaming GEMV for packed 4-bit QuantFP4 / QuantNF4 in OutputsInput layout:
+	// avoids materializing Float32 scale copies or intermediate dequantized weight chunks.
+	if M == 1 && (data.weightScheme == compute.QuantFP4 || data.weightScheme == compute.QuantNF4) &&
+		data.weightLayout == compute.DenseLayoutOutputsInput &&
+		(data.weightDType == dtypes.Uint4 || data.weightDType == dtypes.Int4) &&
+		data.info.WeightScaleLayout.RowBlockSize == 1 &&
+		data.info.WeightScaleLayout.ColBlockSize > 0 &&
+		data.info.WeightScaleLayout.ColBlockSize%2 == 0 &&
+		K%2 == 0 && in.wScale != nil &&
+		(data.floatDotNodeData == nil || data.floatDotNodeData.RHSConstantData == nil) {
+		execQuantizedDenseLUT4BitM1(backend, data.weightScheme, xF32, in.weight, in.wScale, biasF32, outF32, K, N, data.info.WeightScaleLayout, inTileAct)
+		return inTileAct != nil, nil
+	}
+
+	// For QuantFP4 in OutputsInput layout, decode scales inline per chunk/block so multi-billion
+	// parameter checkpoints never allocate a full Float32 copy of BFloat16/Float16 scales.
+	if data.weightScheme == compute.QuantFP4 && data.weightLayout == compute.DenseLayoutOutputsInput && in.wScale != nil {
+		appliedAct, err := execQuantizedDenseLinearOrNF4FloatMatmul(
+			backend, data, xF32, in.weight, in.wScale, nil, nil, biasF32, outF32,
+			M, K, N, defaultQuantizedFloatMaxScratchFloats,
+		)
+		if err != nil {
+			return false, err
+		}
+		if data.floatDotNodeData != nil && data.floatDotNodeData.RHSConstantData.CachedForm() != nil {
+			data.markBakedWeightSupportConstants()
+		}
+		return appliedAct, nil
 	}
 
 	var wScaleCD *gobackend.ConstantData
@@ -86,7 +116,7 @@ func execQuantizedDenseLinearOrNF4Core(
 		return false, execQuantizedDenseLinearDynamicInt8(backend, data, xF32, in.weight, wScales, in.wZP, biasF32, M, K, N, outF32)
 	}
 
-	// Case 3: Weight-only float matmul (QuantLinear or QuantNF4, or non-integer float zero-points).
+	// Case 3: Weight-only float matmul (QuantLinear, QuantNF4, or QuantFP4, or non-integer float zero-points).
 	var wZPF32 []float32
 	if in.wZP != nil || (!data.wZPBaked && data.wZPConstantData != nil) {
 		var wZPCD *gobackend.ConstantData
@@ -102,7 +132,7 @@ func execQuantizedDenseLinearOrNF4Core(
 	}
 
 	appliedAct, err := execQuantizedDenseLinearOrNF4FloatMatmul(
-		backend, data, xF32, in.weight, wScales, wZPF32, biasF32, outF32,
+		backend, data, xF32, in.weight, in.wScale, wScales, wZPF32, biasF32, outF32,
 		M, K, N, defaultQuantizedFloatMaxScratchFloats,
 	)
 	if err != nil {

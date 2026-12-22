@@ -716,6 +716,96 @@ func testQDPackedDTypeSubByteUint8(t *testing.T, b compute.Backend) {
 			t.Errorf("QuantNF4 PackedDType=Uint4 mismatch:\n%s", diff)
 		}
 	})
+
+	t.Run("QuantFP4_Uint4_OutputsInput_Block16", func(t *testing.T) {
+		const fK, fN, fG = 32, 16, 16
+		nib := make([][]uint8, fN)
+		sc := make([][]float32, fN)
+		for n := range fN {
+			nib[n] = make([]uint8, fK)
+			sc[n] = make([]float32, fK/fG)
+			for k := range fK {
+				nib[n][k] = uint8((n*5 + k*3 + 1) & 0x0F)
+			}
+			for blk := range fK / fG {
+				sc[n][blk] = 0.25 * float32(1+(n+blk)%5)
+			}
+		}
+		packed := pack4BitMatrix(nib)
+		fBias := makeFloat32Vec(fN, 0.05)
+
+		for _, scaleDT := range []dtypes.DType{dtypes.Float32, dtypes.BFloat16, dtypes.Float16} {
+			t.Run(scaleDT.String(), func(t *testing.T) {
+				testutil.SkipIfMissingDType(t, b, scaleDT)
+				var scaleInput any
+				scEffective := make([][]float32, fN)
+				switch scaleDT {
+				case dtypes.BFloat16:
+					bf := make([][]bfloat16.BFloat16, fN)
+					for n := range fN {
+						bf[n] = make([]bfloat16.BFloat16, fK/fG)
+						scEffective[n] = make([]float32, fK/fG)
+						for blk := range fK / fG {
+							bf[n][blk] = bfloat16.FromFloat32(sc[n][blk])
+							scEffective[n][blk] = bf[n][blk].Float32()
+						}
+					}
+					scaleInput = bf
+				case dtypes.Float16:
+					f16 := make([][]float16.Float16, fN)
+					for n := range fN {
+						f16[n] = make([]float16.Float16, fK/fG)
+						scEffective[n] = make([]float32, fK/fG)
+						for blk := range fK / fG {
+							f16[n][blk] = float16.FromFloat32(sc[n][blk])
+							scEffective[n][blk] = f16[n][blk].Float32()
+						}
+					}
+					scaleInput = f16
+				default:
+					scaleInput = sc
+					scEffective = sc
+				}
+
+				for _, fM := range []int{1, 12} {
+					fX := makeFloat32Matrix(fM, fK, 0.2)
+					want := make([][]float32, fM)
+					for m := range fM {
+						want[m] = make([]float32, fN)
+						for n := range fN {
+							var sum float32
+							for k := range fK {
+								sum += fX[m][k] * compute.FP4E2M1LookupTable[nib[n][k]] * scEffective[n][k/fG]
+							}
+							v := sum + fBias[n]
+							want[m][n] = v / (1 + float32(math.Exp(float64(-v))))
+						}
+					}
+					got, err := testutil.Exec1(b, []any{fX, packed, scaleInput, fBias},
+						func(f compute.Function, p []compute.Value) (compute.Value, error) {
+							return f.FusedQuantizedDense(p[0], p[1], p[3], compute.FusedQuantizedDenseConfig{
+								WeightQuantization: &compute.Quantization{
+									Scheme:      compute.QuantFP4,
+									Scale:       p[2],
+									BlockAxis:   1,
+									BlockSize:   fG,
+									PackedDType: dtypes.Uint4,
+								},
+								Activation:   compute.ActivationConfig{Type: compute.ActivationSilu},
+								WeightLayout: compute.DenseLayoutOutputsInput,
+							})
+						})
+					skipIfQuantizedDenseNotImplemented(t, b, err)
+					if err != nil {
+						t.Fatalf("QuantFP4 M=%d scale=%s PackedDType=Uint4 failed: %+v", fM, scaleDT, err)
+					}
+					if ok, diff := testutil.IsInDelta(want, got, quantizedDenseFloat32Tol); !ok {
+						t.Errorf("QuantFP4 M=%d scale=%s PackedDType=Uint4 mismatch:\n%s", fM, scaleDT, diff)
+					}
+				}
+			})
+		}
+	})
 }
 
 // testQDNF4LayoutsAxesAndDTypes tests QuantNF4 across Uint4, Int4, Uint8, Int8 weights,

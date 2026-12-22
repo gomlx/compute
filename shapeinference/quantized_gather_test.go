@@ -169,4 +169,23 @@ func TestQuantizedGather(t *testing.T) {
 			t.Fatalf("expected F32[2, 32], got %s", out)
 		}
 	})
+
+	t.Run("FP4_PackedUint8_BFloat16Scale", func(t *testing.T) {
+		x := S(dtypes.Uint8, 64, 16) // logical [64, 32] Uint4
+		indices := S(dtypes.Int32, 2, 3, 1)
+		scale := S(dtypes.BFloat16, 64, 2)
+		out, err := QuantizedGather(x, indices, &QuantizationShapes{
+			Scheme:      compute.QuantFP4,
+			Scale:       scale,
+			BlockAxis:   1,
+			BlockSize:   16,
+			PackedDType: dtypes.Uint4,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %+v", err)
+		}
+		if !out.Equal(S(dtypes.BFloat16, 2, 3, 32)) {
+			t.Fatalf("expected BFloat16[2, 3, 32], got %s", out)
+		}
+	})
 }
