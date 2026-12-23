@@ -1308,6 +1308,16 @@ Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4
     - Decode: `3.81 tok/s` → **`3.83 tok/s` (`1m39s` vs Ollama `3.74 tok/s` / `1m42s`, `+2.4%` faster!)**
     - Total: `1m56s` → **`1m55s`**
 
+### Step 4: AVX2 Q4_K Super-Block Int32 `3x16` Prefill Kernel + Decode `PREFETCHNTA +1536 B`
+- **Bottleneck**: `quantizedPanelKernel3x16Q4KAVX2Asm` (`fusedops/avx2/quantizeddense_amd64.s`) still converted and scaled all 6 YMM accumulators (`48 VCVTDQ2PS + 32 VCVTPH2PS + 80 VMULPS`) 8 times per 256-K super-block, and `AVX2_1x16_U4_PAIR_STEP` prefetched only `+512 B` ahead.
+- **Changes**:
+  - Rewrote `quantizedPanelKernel3x16Q4KAVX2Asm` with bulk scale/min unpacking, super-block `int32` `VPMULLD`+`VPADDD` accumulation (`448 B` `NO_LOCAL_POINTERS` L1d frame), and once-per-256-K `d`/`dmin`/`dx` float scaling.
+  - Increased `AVX2_1x16_U4_PAIR_STEP` `PREFETCHNTA` lookahead from `+512 B` to `+1536 B` and added `BenchmarkQuantizedPanelQ4KAVX2`.
+- **Results (`BenchmarkQuantizedPanelQ4KAVX2`, `GOMLX_GO_SIMD_AVX512=0`, Ryzen 9 9950X3D)**:
+  - `Prefill_M166_K6656_N19968`: `13.21 ms` (`3,341 GOPS/s`) → **`12.01 ms` (`3,673 GOPS/s`, `+10.0%`)**
+  - `Prefill_M512_K6656_N19968`: `40.89 ms` (`3,328 GOPS/s`) → **`36.96 ms` (`3,682 GOPS/s`, `+10.6%`)**
+
+
 
 
 

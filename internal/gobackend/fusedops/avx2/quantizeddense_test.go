@@ -414,3 +414,57 @@ func TestQuantizedPanelGEMMAVX2_CompactFormats(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkQuantizedPanelQ4KAVX2(b *testing.B) {
+	if !gobackend.IsAVX2Allowed {
+		b.Skip("AVX2 is not supported or allowed on this machine")
+	}
+	beIface, err := gobackend.New("")
+	if err != nil {
+		b.Fatalf("gobackend.New: %v", err)
+	}
+	defer beIface.Finalize()
+	be := beIface.(*gobackend.Backend)
+
+	for _, tc := range []struct {
+		name    string
+		M, K, N int
+	}{
+		{"Prefill_M166_K6656_N19968", 166, 6656, 19968},
+		{"Prefill_M512_K6656_N19968", 512, 6656, 19968},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			numSubBlocks := tc.K / 32
+			numStrips := (tc.N + 15) / 16
+			stripBytes := gobackend.QuantizedPanelStripBytes(gobackend.QuantizedPanelQ4K, numSubBlocks, 8)
+			panel := make([]uint8, numStrips*stripBytes)
+			gobackend.AdviseHugePages(panel)
+			for i := range panel {
+				panel[i] = uint8(i*17 + 3)
+			}
+			qx := make([]int8, tc.M*tc.K)
+			for i := range qx {
+				qx[i] = int8((i*7)%251 - 125)
+			}
+			dxPairs := make([]float32, tc.M*numSubBlocks*2)
+			for i := range dxPairs {
+				dxPairs[i] = 0.01
+			}
+			out := make([]float32, tc.M*tc.N)
+			cfg := gobackend.QuantizedPanelGEMMConfig{
+				Backend: be, Qx: qx, DxPairs: dxPairs, Panel: panel, Out: out,
+				M: tc.M, N: tc.N, NStart: 0, ChunkCols: tc.N, KPadded: tc.K,
+				NumSubBlocks: numSubBlocks, QuadsPerSubBlk: 8,
+				Format: gobackend.QuantizedPanelQ4K,
+			}
+			DispatchQuantizedPanelGEMMAVX2(&cfg)
+			b.ResetTimer()
+			for b.Loop() {
+				DispatchQuantizedPanelGEMMAVX2(&cfg)
+			}
+			b.StopTimer()
+			gops := 2.0 * float64(tc.M) * float64(tc.K) * float64(tc.N) / 1e9
+			b.ReportMetric(gops/b.Elapsed().Seconds()*float64(b.N), "GOPS/s")
+		})
+	}
+}
