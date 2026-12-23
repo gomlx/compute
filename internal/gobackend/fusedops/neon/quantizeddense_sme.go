@@ -286,7 +286,7 @@ func DispatchQuantizedPanelGEMMSME(cfg *gobackend.QuantizedPanelGEMMConfig) {
 				if head >= nextTail {
 					allClaimed.Store(1)
 				}
-				runQuantizedRowRangeNEON(cfg, nextTail, tail, 0, numStrips, 1)
+				runQuantizedRowRangeNEON(cfg, nextTail, tail, 0, numStrips, 1, nil, nil)
 			}
 		}
 

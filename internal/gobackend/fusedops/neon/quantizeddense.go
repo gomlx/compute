@@ -219,7 +219,53 @@ func DispatchQuantizedPanelGEMMNEON(cfg *gobackend.QuantizedPanelGEMMConfig) {
 	dispatchQuantizedPanelGEMMNEONWithMode(cfg, useUSDOT)
 }
 
-func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeStart, mRangeEnd, sStart, sEnd, useUSDOT int) {
+func call3x16NEON(
+	format gobackend.QuantizedPanelFormat,
+	qxPtr unsafe.Pointer, qxRowBytes int,
+	dxPtr unsafe.Pointer, dxRowBytes int,
+	sPtr, bPtr, oPtr unsafe.Pointer, outStride int,
+	numSubBlocks, numPairs, numSuperBlocks, quads, numMBlocks, useUSDOT int,
+	symOffset, effSymOffset float32,
+) {
+	switch format {
+	case gobackend.QuantizedPanelUint4F16:
+		quantizedPanelKernel3x16Uint4F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
+	case gobackend.QuantizedPanelUint4F16Sym:
+		quantizedPanelKernel3x16Uint4F16SymNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, symOffset)
+	case gobackend.QuantizedPanelUint8F16:
+		quantizedPanelKernel3x16Uint8F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
+	case gobackend.QuantizedPanelUint8F16Sym:
+		quantizedPanelKernel3x16Uint8F16SymNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, useUSDOT, effSymOffset)
+	case gobackend.QuantizedPanelQ4K:
+		quantizedPanelKernel3x16Q4KNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSuperBlocks, numMBlocks)
+	default:
+		quantizedPanelKernel3x16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
+	}
+}
+
+func call1x16NEON(
+	format gobackend.QuantizedPanelFormat,
+	qxPtr, dxPtr, sPtr, bPtr, oPtr unsafe.Pointer,
+	numSubBlocks, numPairs, numSuperBlocks, quads, useUSDOT int,
+	symOffset, effSymOffset float32,
+) {
+	switch format {
+	case gobackend.QuantizedPanelUint4F16:
+		quantizedPanelKernel1x16Uint4F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads)
+	case gobackend.QuantizedPanelUint4F16Sym:
+		quantizedPanelKernel1x16Uint4F16SymNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, symOffset)
+	case gobackend.QuantizedPanelUint8F16:
+		quantizedPanelKernel1x16Uint8F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
+	case gobackend.QuantizedPanelUint8F16Sym:
+		quantizedPanelKernel1x16Uint8F16SymNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, useUSDOT, effSymOffset)
+	case gobackend.QuantizedPanelQ4K:
+		quantizedPanelKernel1x16Q4KNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSuperBlocks)
+	default:
+		quantizedPanelKernel1x16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
+	}
+}
+
+func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeStart, mRangeEnd, sStart, sEnd, useUSDOT int, remQxPtr, remDxPtr unsafe.Pointer) {
 	if mRangeStart >= mRangeEnd || sStart >= sEnd {
 		return
 	}
@@ -240,44 +286,11 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 	numPairs := numSubBlocks / 2
 	numSuperBlocks := numSubBlocks / 8
 	quads := cfg.QuadsPerSubBlk
-	effSymOffset := cfg.SymOffset
+	symOffset := cfg.SymOffset
+	effSymOffset := symOffset
 	if useUSDOT == 0 {
 		// SDOT XORs u_w with 0x80 (subtracting 128), so m_w_eff = (symOffset + 128) * d_w.
 		effSymOffset += 128.0
-	}
-
-	exec3x16 := func(qxPtr, dxPtr, sPtr, bPtr, oPtr unsafe.Pointer, outStride, numMBlocks int) {
-		switch format {
-		case gobackend.QuantizedPanelUint4F16:
-			quantizedPanelKernel3x16Uint4F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks)
-		case gobackend.QuantizedPanelUint4F16Sym:
-			quantizedPanelKernel3x16Uint4F16SymNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, cfg.SymOffset)
-		case gobackend.QuantizedPanelUint8F16:
-			quantizedPanelKernel3x16Uint8F16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
-		case gobackend.QuantizedPanelUint8F16Sym:
-			quantizedPanelKernel3x16Uint8F16SymNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numPairs, quads, numMBlocks, useUSDOT, effSymOffset)
-		case gobackend.QuantizedPanelQ4K:
-			quantizedPanelKernel3x16Q4KNEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSuperBlocks, numMBlocks)
-		default:
-			quantizedPanelKernel3x16NEONAsm(qxPtr, qxRowBytes, dxPtr, dxRowBytes, sPtr, bPtr, oPtr, outStride, numSubBlocks, quads, numMBlocks, useUSDOT)
-		}
-	}
-
-	exec1x16 := func(qxPtr, dxPtr, sPtr, bPtr, oPtr unsafe.Pointer) {
-		switch format {
-		case gobackend.QuantizedPanelUint4F16:
-			quantizedPanelKernel1x16Uint4F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads)
-		case gobackend.QuantizedPanelUint4F16Sym:
-			quantizedPanelKernel1x16Uint4F16SymNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, cfg.SymOffset)
-		case gobackend.QuantizedPanelUint8F16:
-			quantizedPanelKernel1x16Uint8F16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
-		case gobackend.QuantizedPanelUint8F16Sym:
-			quantizedPanelKernel1x16Uint8F16SymNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numPairs, quads, useUSDOT, effSymOffset)
-		case gobackend.QuantizedPanelQ4K:
-			quantizedPanelKernel1x16Q4KNEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSuperBlocks)
-		default:
-			quantizedPanelKernel1x16NEONAsm(qxPtr, dxPtr, sPtr, bPtr, oPtr, numSubBlocks, quads, useUSDOT)
-		}
 	}
 
 	var biasTail [nr]float32
@@ -312,13 +325,13 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 					qxBase := unsafe.Pointer(&cfg.Qx[mStart*qxRowBytes])
 					dxBase := unsafe.Pointer(&cfg.DxPairs[mStart*dxStride])
 					oPtr := unsafe.Pointer(&cfg.Out[mStart*N+nStart+colOff])
-					exec3x16(qxBase, dxBase, sPtr, bPtr, oPtr, outRowBytes, fullMB)
+					call3x16NEON(format, qxBase, qxRowBytes, dxBase, dxRowBytes, sPtr, bPtr, oPtr, outRowBytes, numSubBlocks, numPairs, numSuperBlocks, quads, fullMB, useUSDOT, symOffset, effSymOffset)
 				} else {
 					for mb := range fullMB {
 						m0 := mStart + mb*mr
 						qxBase := unsafe.Pointer(&cfg.Qx[m0*qxRowBytes])
 						dxBase := unsafe.Pointer(&cfg.DxPairs[m0*dxStride])
-						exec3x16(qxBase, dxBase, sPtr, bPtr, unsafe.Pointer(&outTail[0]), nr*4, 1)
+						call3x16NEON(format, qxBase, qxRowBytes, dxBase, dxRowBytes, sPtr, bPtr, unsafe.Pointer(&outTail[0]), nr*4, numSubBlocks, numPairs, numSuperBlocks, quads, 1, useUSDOT, symOffset, effSymOffset)
 						for r := range mr {
 							dstOff := (m0+r)*N + nStart + colOff
 							copy(cfg.Out[dstOff:dstOff+validCols], outTail[r*nr:r*nr+validCols])
@@ -327,7 +340,14 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 				}
 			}
 
-			if remRows > 0 {
+			if remRows == 2 && remQxPtr != nil {
+				mRemStart := mStart + fullMB*mr
+				call3x16NEON(format, remQxPtr, qxRowBytes, remDxPtr, dxRowBytes, sPtr, bPtr, unsafe.Pointer(&outTail[0]), nr*4, numSubBlocks, numPairs, numSuperBlocks, quads, 1, useUSDOT, symOffset, effSymOffset)
+				for r := range 2 {
+					dstOff := (mRemStart+r)*N + nStart + colOff
+					copy(cfg.Out[dstOff:dstOff+validCols], outTail[r*nr:r*nr+validCols])
+				}
+			} else if remRows > 0 {
 				mRemStart := mStart + fullMB*mr
 				for r := range remRows {
 					m := mRemStart + r
@@ -335,9 +355,9 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 					dxRowPtr := unsafe.Pointer(&cfg.DxPairs[m*dxStride])
 					if validCols == nr {
 						oPtr := unsafe.Pointer(&cfg.Out[m*N+nStart+colOff])
-						exec1x16(qxRowPtr, dxRowPtr, sPtr, bPtr, oPtr)
+						call1x16NEON(format, qxRowPtr, dxRowPtr, sPtr, bPtr, oPtr, numSubBlocks, numPairs, numSuperBlocks, quads, useUSDOT, symOffset, effSymOffset)
 					} else {
-						exec1x16(qxRowPtr, dxRowPtr, sPtr, bPtr, unsafe.Pointer(&outTail[0]))
+						call1x16NEON(format, qxRowPtr, dxRowPtr, sPtr, bPtr, unsafe.Pointer(&outTail[0]), numSubBlocks, numPairs, numSuperBlocks, quads, useUSDOT, symOffset, effSymOffset)
 						dstOff := m*N + nStart + colOff
 						copy(cfg.Out[dstOff:dstOff+validCols], outTail[:validCols])
 					}
@@ -374,11 +394,28 @@ func dispatchQuantizedPanelGEMMNEONWithMode(cfg *gobackend.QuantizedPanelGEMMCon
 	}
 
 	numStrips := (chunkCols + gobackend.QuantizedPanelStripCols - 1) / gobackend.QuantizedPanelStripCols
-	runTile := func(mbStart, mbEnd, sStart, sEnd int) {
-		runQuantizedRowRangeNEON(cfg, mbStart*mr, min(mbEnd*mr, M), sStart, sEnd, useUSDOT)
+	numMBlocks := (M + mr - 1) / mr
+
+	var remQxPtr, remDxPtr unsafe.Pointer
+	var remQxPad []int8
+	var remDxPad []float32
+	lastM0 := (numMBlocks - 1) * mr
+	if M-lastM0 == 2 {
+		qxRowBytes := cfg.KPadded
+		dxStride := cfg.NumSubBlocks * 2
+		if len(cfg.Qx) >= (lastM0+mr)*qxRowBytes && len(cfg.DxPairs) >= (lastM0+mr)*dxStride {
+			remQxPtr = unsafe.Pointer(&cfg.Qx[lastM0*qxRowBytes])
+			remDxPtr = unsafe.Pointer(&cfg.DxPairs[lastM0*dxStride])
+		} else {
+			remQxPad = make([]int8, mr*qxRowBytes)
+			copy(remQxPad[:2*qxRowBytes], cfg.Qx[lastM0*qxRowBytes:(lastM0+2)*qxRowBytes])
+			remDxPad = make([]float32, mr*dxStride)
+			copy(remDxPad[:2*dxStride], cfg.DxPairs[lastM0*dxStride:(lastM0+2)*dxStride])
+			remQxPtr = unsafe.Pointer(&remQxPad[0])
+			remDxPtr = unsafe.Pointer(&remDxPad[0])
+		}
 	}
 
-	numMBlocks := (M + mr - 1) / mr
 	totalWork := M * cfg.KPadded * chunkCols
 	if cfg.Backend != nil && cfg.Backend.Scheduler != nil && cfg.Backend.Scheduler.IsEnabled() && totalWork > 4096 {
 		numWorkers := cfg.Backend.Scheduler.EffectiveParallelism()
@@ -387,7 +424,7 @@ func dispatchQuantizedPanelGEMMNEONWithMode(cfg *gobackend.QuantizedPanelGEMMCon
 				stripBytes := gobackend.QuantizedPanelStripBytes(cfg.Format, cfg.NumSubBlocks, cfg.QuadsPerSubBlk)
 				maxWorkers := cfg.Backend.DRAMWorkers(numStrips * stripBytes)
 				cfg.Backend.Scheduler.ParallelizeChunksUpTo(numStrips, 1, maxWorkers, func(sStart, sEnd int) {
-					runTile(0, 1, sStart, sEnd)
+					runQuantizedRowRangeNEON(cfg, 0, M, sStart, sEnd, useUSDOT, remQxPtr, remDxPtr)
 				})
 				return
 			}
@@ -397,19 +434,19 @@ func dispatchQuantizedPanelGEMMNEONWithMode(cfg *gobackend.QuantizedPanelGEMMCon
 			// redundantly streaming the entire weight matrix.
 			if numStrips >= 2*numWorkers || (numStrips >= numWorkers && numMBlocks < 4*numWorkers) {
 				cfg.Backend.Scheduler.ParallelizeChunks(numStrips, 1, func(sStart, sEnd int) {
-					runTile(0, numMBlocks, sStart, sEnd)
+					runQuantizedRowRangeNEON(cfg, 0, M, sStart, sEnd, useUSDOT, remQxPtr, remDxPtr)
 				})
 				return
 			}
 			if numMBlocks >= numWorkers || numStrips <= 1 {
 				cfg.Backend.Scheduler.ParallelizeChunks(numMBlocks, 1, func(mbStart, mbEnd int) {
-					runTile(mbStart, mbEnd, 0, numStrips)
+					runQuantizedRowRangeNEON(cfg, mbStart*mr, min(mbEnd*mr, M), 0, numStrips, useUSDOT, remQxPtr, remDxPtr)
 				})
 				return
 			}
 			if numMBlocks == 1 {
 				cfg.Backend.Scheduler.ParallelizeChunks(numStrips, 1, func(sStart, sEnd int) {
-					runTile(0, 1, sStart, sEnd)
+					runQuantizedRowRangeNEON(cfg, 0, M, sStart, sEnd, useUSDOT, remQxPtr, remDxPtr)
 				})
 				return
 			}
@@ -421,14 +458,16 @@ func dispatchQuantizedPanelGEMMNEONWithMode(cfg *gobackend.QuantizedPanelGEMMCon
 					sNextTile := (s + 1) * numMBlocks
 					tGroupEnd := min(tEnd, sNextTile)
 					mbHi := mbLo + (tGroupEnd - t)
-					runTile(mbLo, mbHi, s, s+1)
+					runQuantizedRowRangeNEON(cfg, mbLo*mr, min(mbHi*mr, M), s, s+1, useUSDOT, remQxPtr, remDxPtr)
 					t = tGroupEnd
 				}
 			})
 			return
 		}
 	}
-	runTile(0, numMBlocks, 0, numStrips)
+	runQuantizedRowRangeNEON(cfg, 0, M, 0, numStrips, useUSDOT, remQxPtr, remDxPtr)
+	_ = remQxPad
+	_ = remDxPad
 }
 
 // QuantizeGGMLActivationsNEON quantizes float32 activation rows directly into canonical

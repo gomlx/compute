@@ -115,6 +115,10 @@ func execQuantizedDenseGGMLPanel(
 	stripBytes := gobackend.QuantizedPanelStripBytes(panelFmt, numSubBlocks, quadsPerSubBlk)
 	q8KSuperBlocks := wType.ValuesPerBlock() == 256
 
+	mPadded := M
+	if M > 1 && M%6 != 0 {
+		mPadded = ((M + 5) / 6) * 6
+	}
 	var (
 		qx         []int8
 		dxPairs    []float32
@@ -122,11 +126,11 @@ func execQuantizedDenseGGMLPanel(
 		err        error
 	)
 	if xBytes != nil {
-		qxBuf, qErr := backend.GetBuffer(shapes.Make(dtypes.Int8, M*K))
+		qxBuf, qErr := backend.GetBuffer(shapes.Make(dtypes.Int8, mPadded*K))
 		if qErr != nil {
 			return false, qErr
 		}
-		dxBuf, dErr := backend.GetBuffer(shapes.Make(dtypes.Float32, M*numSubBlocks*2))
+		dxBuf, dErr := backend.GetBuffer(shapes.Make(dtypes.Float32, mPadded*numSubBlocks*2))
 		if dErr != nil {
 			backend.PutBuffer(qxBuf)
 			return false, dErr
@@ -134,13 +138,17 @@ func execQuantizedDenseGGMLPanel(
 		qx = qxBuf.Flat.([]int8)
 		dxPairs = dxBuf.Flat.([]float32)
 		unpackGGMLQuantizedActivations(backend, xBytes, bytesPerRowX, qx, dxPairs, M, K, subBlockSize, q8KSuperBlocks)
+		if mPadded > M {
+			clear(qx[M*K : mPadded*K])
+			clear(dxPairs[M*numSubBlocks*2 : mPadded*numSubBlocks*2])
+		}
 		releaseAct = func() {
 			backend.PutBuffer(dxBuf)
 			backend.PutBuffer(qxBuf)
 		}
 	} else {
 		qx, dxPairs, releaseAct, err = actShareGroup.acquire(
-			backend, xBuf, M, M*K, M*numSubBlocks*2,
+			backend, xBuf, M, mPadded*K, mPadded*numSubBlocks*2,
 			func(qxDst []int8, dxDst []float32) error {
 				xF32, releaseX, convErr := bufferToFloat32Slice(backend, xBuf)
 				if convErr != nil {
@@ -148,6 +156,10 @@ func execQuantizedDenseGGMLPanel(
 				}
 				defer releaseX()
 				quantizeGGMLPanelActivations(backend, xF32, qxDst, dxDst, M, K, subBlockSize, q8KSuperBlocks)
+				if mPadded > M {
+					clear(qxDst[M*K : mPadded*K])
+					clear(dxDst[M*numSubBlocks*2 : mPadded*numSubBlocks*2])
+				}
 				return nil
 			},
 		)

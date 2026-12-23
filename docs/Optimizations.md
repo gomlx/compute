@@ -1343,6 +1343,41 @@ Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4
 
 At `3.83–3.84 tok/s` over `14.91 GB` of active `Q4_K` weights per token, GoMLX sustains **`57.1–57.3 GB/s`** end-to-end effective DRAM bandwidth (~`97.4%` of the host's `58.8 GB/s` dual-channel DDR5 streaming peak), beating Ollama (`llama.cpp`) on both prefill (`2.34×–2.40×` faster) and decode (`+0.8%–+1.9%` faster) across both datasets.
 
+---
+
+## 2026-12-23: Muse-Glimmer-1.5-30B (`Q4_K`) + DFlash-2 Speculative Decoding (`-dtype=f16`, `draft_block=5`)
+
+### Baseline Profiling (`-n=3`, 2 warm examples, AMD Ryzen 9 9950X3D AVX-512, `-dtype=f16`, `draft_block=5`)
+
+Running `benchmarks/generate` against the new DFlash-2 Ollama CPU teacher-forced baselines (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, 52-layer 30B `Q4_K` verifier + 5-layer 1.7 GiB `Q4_K` DFlash-2 drafter, `draft_block=5`, `-dtype=f16`):
+- **`dolly -n=3`**: Prefill `163.09 tok/s` (`2.0s` vs Ollama `70.00 tok/s` / `4.7s`), Decode **`6.42 tok/s`** (`26.6s`, `374.6 ms/step`, `CPUTime/tok = 2.2s`, `avg_cores = 14.19`, `2.42 tok/step`) vs Ollama **`6.66 tok/s`** (`26.0s`).
+- **`swebench -n=3`**: Prefill `171.91 tok/s` (`10.9s` vs Ollama `74.03 tok/s`), Decode **`7.98 tok/s`** (`31.8s`, `374.1 ms/step`, `CPUTime/tok = 1.8s`, `avg_cores = 14.14`, `3.00 tok/step`) vs Ollama **`7.72 tok/s`** (`33.2s`).
+
+CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottlenecks across the `~374 ms/step` speculative step:
+1. **`FusedQuantizedDense` `M < mr` fallback (`71.95%` of Dolly CPU, `66.27%` of SWE-bench CPU)**: `draft_block=5` has `M=5 < mr (6)` on AVX-512 (and `M=5 = 3+2` remainder `2` on AVX2/NEON), causing `DispatchQuantizedPanelGEMM*` to run `1x32` **5 separate times** per 32-column strip pair (5× weight loads/unpacking + 16-worker DDR5/CCD contention + closure/stack-buffer heap escapes generating `~14s` of `newobject`/`memclr`/`gcDrain` overhead).
+2. **`Add((Float16)[1, 1, 416, 16], (Float16)[1, 5, 416, 1])` (`9.1 ms/step`, `226.3 µs × 40` calls!)**: 4D broadcast Float16 `Add` (DFlash-2 grouped conv) falls back to scalar `ZipIterator` + `float16.FromFloat32`, plus contiguous Float16 `Add`/`Mul` (`~4.6 ms/step`).
+3. **`FusedScaledDotProductAttention` (`11.1 ms/step` on Dolly, higher on SWE-bench)**: Draft SDPA (`789 µs × 5 = 3.9 ms/step`) concatenates `[ctxKV (len 2048, mostly masked FALSE) | selfKV (len 10)]` so `sdpaBoolMaskActiveKV` scans all `2058` positions instead of skipping all-FALSE chunks; Target SDPA (`139 µs × 52 = 7.2 ms/step`) converts shared GQA `K`/`V` from Float16→Float32 redundantly per Q-head.
+4. **`FusedDense` Float16 (`7.1 ms/step`, `711 µs × 10` calls)**: DFlash-2 `[1, 5, 6656] × [1664, 6656]` Float16 matmul running at `~31 GB/s`.
+5. **`FusedTopK` Float16 (`1.9–7.1 ms/step`)**: Draft candidate selection `[1, 4, 202048]`, `k=16`.
+6. **`FusedRoPE` Float16 (`1.4–3.8 ms/step`) & `FusedLayerNorm` Float16 (`2.0–5.4 ms/step`)**: `ropeRowsF16F32Tables` calls scalar `float16.FromFloat32` / `.Float32()`.
+
+### Step 1: Small/Remainder-M Multi-Row `6x32`/`3x16` Dispatch, Zero-Alloc Helpers, `2×DRAMWorkers` Cap & `6x32` `PREFETCHNTA`
+- **Changes**:
+  - Refactored `DispatchQuantizedPanelGEMMAVX512VNNI` (`avx512/quantizeddense.go`), `DispatchQuantizedPanelGEMMAVX2` (`avx2/quantizeddense.go`), and `DispatchQuantizedPanelGEMMNEON` (`neon/quantizeddense.go`) to use top-level `//go:noescape`-preserving dispatch helpers (eliminating closure & `outTail`/`biasTail` heap escapes).
+  - Routed partial remainder blocks (`2 <= rows < mr`, e.g., `M = 2..5` speculative verify/draft and prefill tails) through the multi-row `6x32` (AVX-512) / `3x16` (AVX2/NEON) kernels using zero-padded extra rows (`mPadded = ((M+5)/6)*6` allocated in `quantizeddense_multi.go` and `quantizeddense_ggml_unpack.go`, with a once-per-dispatch padded fallback for unpadded callers).
+  - Capped AVX-512 VNNI single-M-block (`2 <= M <= 6`) worker count to `min(eff, 2*DRAMWorkers)` (`8` on Ryzen 9950X3D) in both single and multi-sibling quantized dense dispatch. *(Negative sub-experiment recorded: capping `M = 6` to `1*DRAMWorkers = 4` without prefetching regressed `Verify_M6_DRAM` from `57.00 → 47.66 GB/s` due to insufficient latency-hiding/ALU headroom on `6x32`; `2*DRAMWorkers = 8` restored full bandwidth at half CPU.)*
+  - Added `PREFETCHNTA +1536..+1728 B` to `quantizedPanelKernel6x32Q4KAVX512VNNIAsm` (`avx512/quantizeddense_amd64.s`).
+  - Added `Verify_M{2..6}_DRAM_K6656_N39936` microbenchmarks to `BenchmarkQuantizedPanelQ4KAVX512VNNI`.
+- **Microbenchmark Results (`BenchmarkQuantizedPanelQ4KAVX512VNNI`, Ryzen 9 9950X3D)**:
+  - `Verify_M5_DRAM_K6656_N39936` (1.2 GiB ring): `2.592 ms` (`57.69 GB/s`, 16w `5× 1x32`) → `2.668 ms` (`56.04 GB/s`, 8w `6x32` no-prefetch) → **`2.570 ms` (`58.17 GB/s`, 8w `6x32` + `PREFETCHNTA`)**.
+  - `Verify_M6_DRAM_K6656_N39936`: `2.623 ms` (`57.00 GB/s`, 16w) → **`2.563 ms` (`58.34 GB/s`, 8w + `PREFETCHNTA`)**.
+  - `Prefill_M512_K6656_N19968`: `10,953 GOPS/s` → **`10,983–11,223 GOPS/s`** (`Prefill_M166_K6656_N19968`: `10,869 → 10,899–11,051 GOPS/s`).
+  - AVX2 `BenchmarkQuantizedPanelQ4KAVX2` (`GOMLX_GO_SIMD_AVX512=0`): `Prefill_M166` `3,697 GOPS/s`, `Prefill_M512` `3,723 GOPS/s`.
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Decode**: `6.42 tok/s` (`26.6s`, `374.6 ms/step`) → **`7.04 tok/s` (`24.3s`, `342.3 ms/step`, `+9.7%` faster, already `+5.7%` faster than Ollama `6.66 tok/s`)**.
+  - **CPU Efficiency**: `CPUTime/tok` dropped **`2.2s → 1.1s` (`2.0×` less CPU)** (`avg_cores: 14.19 → 7.68`), total CPU samples dropped **`526.8s → 292.8s` (`-44.4%`)**, `1x32Q4K` dropped from **`71.95% → 0.00%`**, and `runtime.memclrNoHeapPointers` dropped `3.1×`.
+
+
 
 
 

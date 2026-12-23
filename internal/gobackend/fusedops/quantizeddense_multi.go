@@ -359,14 +359,21 @@ func execFusedMultiQuantizedDense(
 	numSubBlocks := data.numSubBlocks
 	quadsPerSubBlk := data.quadsPerSubBlk
 
+	// Pad Qx/DxPairs rows to a multiple of 6 when M > 1 so AVX-512 6x32 and AVX2/NEON 3x16
+	// can execute remainder rows (e.g. M=5 speculative verify) zero-copy in a single pass.
+	mPadded := M
+	if M > 1 && M%6 != 0 {
+		mPadded = ((M + 5) / 6) * 6
+	}
+
 	// Quantize shared activation input x ONCE into canonical (qx, dxPairs).
-	qxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Int8, M, kPadded))
+	qxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Int8, mPadded, kPadded))
 	if err != nil {
 		releaseOutputs(numOuts)
 		return nil, err
 	}
 	defer backend.PutBuffer(qxBuf)
-	dxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, M, numSubBlocks*2))
+	dxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, mPadded, numSubBlocks*2))
 	if err != nil {
 		releaseOutputs(numOuts)
 		return nil, err
@@ -387,6 +394,10 @@ func execFusedMultiQuantizedDense(
 		quantizeSymmetricInt8PanelRows(backend, xF32, qx, dxPairs, M, K, subBlockSize, kPadded, numSubBlocks)
 	}
 	releaseX()
+	if mPadded > M {
+		clear(qx[M*kPadded : mPadded*kPadded])
+		clear(dxPairs[M*numSubBlocks*2 : mPadded*numSubBlocks*2])
+	}
 
 	// Prepare per-sibling Float32 outputs, biases, activations, and cached panels.
 	var (
@@ -678,6 +689,8 @@ func execFusedMultiQuantizedDense(
 			maxWorkers := 0
 			if M == 1 {
 				maxWorkers = backend.DRAMWorkers(len(cachedPanels[0]) + len(cachedPanels[1]))
+			} else if gobackend.IsAVX512VNNIAllowed {
+				maxWorkers = min(backend.Scheduler.EffectiveParallelism(), backend.DRAMWorkers(len(cachedPanels[0])+len(cachedPanels[1]))*2)
 			}
 			backend.Scheduler.ParallelizeChunksUpTo(numGroups, 1, maxWorkers, func(gStart, gEnd int) {
 				strip0 := gStart * 2
@@ -764,12 +777,15 @@ func execFusedMultiQuantizedDense(
 		// For M == 1 (purely DRAM-bound decode), cap workers to DRAMWorkers so extra cores do not
 		// add barrier/CCD contention past memory saturation.
 		maxWorkers := 0
-		if M == 1 {
+		if M == 1 || gobackend.IsAVX512VNNIAllowed {
 			totalPanelBytes := 0
 			for i := range numSibs {
 				totalPanelBytes += len(cachedPanels[i])
 			}
 			maxWorkers = backend.DRAMWorkers(totalPanelBytes)
+			if M > 1 {
+				maxWorkers = min(backend.Scheduler.EffectiveParallelism(), maxWorkers*2)
+			}
 		}
 		canConvertInWave := true
 		for i := range numSibs {

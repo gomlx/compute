@@ -469,19 +469,18 @@ func BenchmarkQuantizedPanelQ4KAVX512VNNI(b *testing.B) {
 		})
 	}
 
-	// Decode (DRAM-bound, M=1): stream across a 600 MiB rotating ring of Q4_K panels
-	// (> 4.5x L3 cache) with realistic non-zero Q4_K headers & nibbles so every iteration
-	// measures true DRAM streaming throughput.
-	b.Run("Decode_M1_DRAM_K6656_N39936", func(b *testing.B) {
-		const M, K, N = 1, 6656, 39936 // 2 * 19968 = 149.5 MiB per panel
-		const ring = 8                 // 1.196 GiB total (> 9x 128 MiB L3)
+	// Decode & Speculative Verify (DRAM-bound, M=1..6): stream across a 1.2 GiB rotating ring of
+	// Q4_K panels (> 9x 128 MiB L3 cache) with realistic non-zero Q4_K headers & nibbles so every
+	// iteration measures true DRAM streaming throughput.
+	{
+		const K, N = 6656, 39936 // 2 * 19968 = 149.5 MiB per panel
+		const ring = 8           // 1.196 GiB total (> 9x 128 MiB L3)
 		numSubBlocks := K / 32
 		numStrips := (N + 15) / 16
 		stripBytes := gobackend.QuantizedPanelStripBytes(gobackend.QuantizedPanelQ4K, numSubBlocks, 8)
 		panelBytes := numStrips * stripBytes
 		dBits := float16.FromFloat32(0.015).Bits()
 		dmBits := float16.FromFloat32(0.008).Bits()
-		// Build one realistic 2304 B super-block template and tile it into all panels.
 		var sbTmpl [2304]uint8
 		for c := range 16 {
 			binary.LittleEndian.PutUint16(sbTmpl[2*c:], dBits)
@@ -490,43 +489,64 @@ func BenchmarkQuantizedPanelQ4KAVX512VNNI(b *testing.B) {
 		for i := 64; i < 2304; i++ {
 			sbTmpl[i] = uint8(i*37 + 13)
 		}
-		panels := make([][]uint8, ring)
-		for r := range ring {
-			p := make([]uint8, panelBytes)
-			gobackend.AdviseHugePages(p)
-			for off := 0; off+2304 <= len(p); off += 2304 {
-				copy(p[off:off+2304], sbTmpl[:])
+		var panels [][]uint8
+		initPanels := func() {
+			if panels != nil {
+				return
 			}
-			panels[r] = p
+			panels = make([][]uint8, ring)
+			for r := range ring {
+				p := make([]uint8, panelBytes)
+				gobackend.AdviseHugePages(p)
+				for off := 0; off+2304 <= len(p); off += 2304 {
+					copy(p[off:off+2304], sbTmpl[:])
+				}
+				panels[r] = p
+			}
 		}
-		qx := make([]int8, K)
-		for i := range qx {
-			qx[i] = int8((i*7)%251 - 125)
+		for _, tc := range []struct {
+			name string
+			M    int
+		}{
+			{"Decode_M1_DRAM_K6656_N39936", 1},
+			{"Verify_M2_DRAM_K6656_N39936", 2},
+			{"Verify_M3_DRAM_K6656_N39936", 3},
+			{"Verify_M4_DRAM_K6656_N39936", 4},
+			{"Verify_M5_DRAM_K6656_N39936", 5},
+			{"Verify_M6_DRAM_K6656_N39936", 6},
+		} {
+			b.Run(tc.name, func(b *testing.B) {
+				initPanels()
+				qx := make([]int8, tc.M*K)
+				for i := range qx {
+					qx[i] = int8((i*7)%251 - 125)
+				}
+				dxPairs := make([]float32, tc.M*numSubBlocks*2)
+				for i := range dxPairs {
+					dxPairs[i] = 0.01
+				}
+				out := make([]float32, tc.M*N)
+				cfg := gobackend.QuantizedPanelGEMMConfig{
+					Backend: be, Qx: qx, DxPairs: dxPairs, Panel: panels[0], Out: out,
+					M: tc.M, N: N, NStart: 0, ChunkCols: N, KPadded: K,
+					NumSubBlocks: numSubBlocks, QuadsPerSubBlk: 8,
+					Format: gobackend.QuantizedPanelQ4K,
+				}
+				for r := range ring {
+					cfg.Panel = panels[r]
+					DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
+				}
+				idx := 0
+				b.ResetTimer()
+				for b.Loop() {
+					cfg.Panel = panels[idx%ring]
+					idx++
+					DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
+				}
+				b.StopTimer()
+				gb := float64(panelBytes) / 1e9
+				b.ReportMetric(gb/b.Elapsed().Seconds()*float64(b.N), "GB/s")
+			})
 		}
-		dxPairs := make([]float32, numSubBlocks*2)
-		for i := range dxPairs {
-			dxPairs[i] = 0.01
-		}
-		out := make([]float32, N)
-		cfg := gobackend.QuantizedPanelGEMMConfig{
-			Backend: be, Qx: qx, DxPairs: dxPairs, Panel: panels[0], Out: out,
-			M: M, N: N, NStart: 0, ChunkCols: N, KPadded: K,
-			NumSubBlocks: numSubBlocks, QuadsPerSubBlk: 8,
-			Format: gobackend.QuantizedPanelQ4K,
-		}
-		for r := range ring {
-			cfg.Panel = panels[r]
-			DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
-		}
-		idx := 0
-		b.ResetTimer()
-		for b.Loop() {
-			cfg.Panel = panels[idx%ring]
-			idx++
-			DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
-		}
-		b.StopTimer()
-		gb := float64(panelBytes) / 1e9
-		b.ReportMetric(gb/b.Elapsed().Seconds()*float64(b.N), "GB/s")
-	})
+	}
 }
