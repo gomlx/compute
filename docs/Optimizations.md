@@ -1457,6 +1457,19 @@ CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottleneck
   - `FusedDense((Float16)[1, 5, 6656], (Float16)[1664, 6656])`: Initial `GOMLX_OP_PROFILE=5` showed `552.5 µs` (`40.1 GB/s`), but `pprof` + a 709 MiB cold-DRAM ring benchmark (`32 × 22.15 MB`) showed steady-state cached execution is already **`381 µs` (`58.10 GB/s`, 98% of DDR5 peak)** — the higher `552.5 µs` average was due to the one-time `avx512PrepackRHSFloat16` on the first run of the 5-run window plus inter-op overlap.
   - `go:ops_sequential` vs default `go` (`ops_parallel`): Tested on `dolly -n=3` (`7.35 tok/s` / `23.3s` vs `7.43 tok/s` / `23.0s`), confirming default inter-op parallelism is slightly faster.
 
+### Final End-to-End `-n=11` Results (10 Warm Examples, Ryzen 9 9950X3D, `-dtype=f16`, DFlash-2 `draft_block=5`)
+
+| Benchmark (`-n=11`) | Metric | Ollama CPU (saved) | GoMLX `"go"` (Optimized) | Speedup vs Ollama |
+| :--- | :--- | ---: | ---: | ---: |
+| **Dolly** (`-prompt_tokens=1024`) | Prefill | `73.90 tok/s` (`39.3s`) | **`179.15 tok/s`** (`16.2s`) | **`2.42×`** |
+| **Dolly** (`2.86 tok/step`, `46.6%` acc) | Decode | `7.85 tok/s` (`1m40s`) | **`8.99 tok/s`** (`1m26s`, `885.9 ms` CPU/tok, `7.97` cores) | **`1.15×` (`+14.5%`)** |
+| **Dolly** | Total Wall | `2m19s` (`139.6s`) | **`1m42s`** (`102s`) | **`1.37×`** |
+| **SWE-bench** (default `-prompt_tokens=1024`; Ollama saved at `8192`) | Prefill | `73.74 tok/s` (`4m20s`) | **`182.21 tok/s`** (`51.6s`) | **`2.47×`** |
+| **SWE-bench** (`2.65 tok/step`, `41.3%` acc) | Decode | `7.50 tok/s` (`2m50s`) | **`8.12 tok/s`** (`2m36s`, `984.4 ms` CPU/tok, `7.99` cores) | **`1.08×` (`+8.3%`)** |
+| **SWE-bench** | Total Wall | `7m11s` (`8192` prompt) | **`3m28s`** (`1024` prompt) | — |
+
+Verification: `GOEXPERIMENT=simd go test ./...`, `GOEXPERIMENT=none go test ./gobackend ./internal/gobackend/fusedops/... ./internal/gobackend/ops/...`, `GOEXPERIMENT=simd go test -race ./internal/gobackend/fusedops/... ./internal/gobackend/ops/...`, and `GOOS=darwin GOARCH=arm64` / `GOOS=linux GOARCH=arm64` builds all pass.
+
 
 
 
