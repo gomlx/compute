@@ -1930,11 +1930,14 @@ func TestFusedQuantizedDenseReshapeActivationFusion(t *testing.T) {
 	bytesPerRow := (K / compute.GGMLQ4_K.ValuesPerBlock()) * compute.GGMLQ4_K.BytesPerBlock()
 
 	cases := []struct {
-		name string
-		cfg  compute.ActivationConfig
+		name      string
+		cfg       compute.ActivationConfig
+		unaryOp   compute.OpType // if non-zero, emit unary Logistic/Tanh instead of FusedActivation
 	}{
 		{name: "SiluThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSilu}},
 		{name: "SigmoidThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSigmoid}},
+		{name: "LogisticOpThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSigmoid}, unaryOp: compute.OpTypeLogistic},
+		{name: "TanhOpThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationTanh}, unaryOp: compute.OpTypeTanh},
 		{name: "SoftplusDefaultThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSoftplus}},
 		{name: "SoftplusBeta2_5ThroughReshape", cfg: compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: 2.5}},
 	}
@@ -1971,7 +1974,15 @@ func TestFusedQuantizedDenseReshapeActivationFusion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			activated, err := fn.FusedActivation(reshaped, tc.cfg)
+			var activated compute.Value
+			switch tc.unaryOp {
+			case compute.OpTypeLogistic:
+				activated, err = fn.Logistic(reshaped)
+			case compute.OpTypeTanh:
+				activated, err = fn.Tanh(reshaped)
+			default:
+				activated, err = fn.FusedActivation(reshaped, tc.cfg)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

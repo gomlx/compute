@@ -92,3 +92,40 @@ func rebuildSDPAArchFn() {
 func GetSDPAArchDispatcher() SDPAFloat32ArchFn {
 	return sdpaFloat32ArchFn
 }
+
+// SDPADecodeSplitBlockFn computes Q@K^T, unnormalized exp(scores*scale - max), and P@V over
+// a single Split-KV FlashDecoding chunk for all groupSize query heads sharing one KV head.
+// scores must have length >= 4*chunkLen.
+type SDPADecodeSplitBlockFn func(
+	qGroup []float32,
+	kChunk, vChunk []float32,
+	kRowStride, vRowStride int,
+	chunkLen, headDim, groupSize int,
+	scale float32,
+	scores []float32,
+	outBlock []float32,
+	maxBlock, sumBlock []float32,
+)
+
+var (
+	sdpaDecodeSplitBlockArchPriority RegisterPriority = -1
+	sdpaDecodeSplitBlockArchFn       SDPADecodeSplitBlockFn
+)
+
+// SetSDPADecodeSplitBlockArchDispatcher registers an architecture-specific Split-KV decode
+// SDPA block kernel with priority (higher wins).
+func SetSDPADecodeSplitBlockArchDispatcher(priority RegisterPriority, fn SDPADecodeSplitBlockFn) {
+	if priority < 0 || fn == nil {
+		return
+	}
+	if priority >= sdpaDecodeSplitBlockArchPriority {
+		sdpaDecodeSplitBlockArchPriority = priority
+		sdpaDecodeSplitBlockArchFn = fn
+	}
+}
+
+// GetSDPADecodeSplitBlockArchDispatcher returns the highest-priority registered Split-KV decode
+// SDPA block kernel, or nil if none is registered.
+func GetSDPADecodeSplitBlockArchDispatcher() SDPADecodeSplitBlockFn {
+	return sdpaDecodeSplitBlockArchFn
+}

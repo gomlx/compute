@@ -1261,6 +1261,27 @@ Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4
     - Decode: `3.74 tok/s` (`46.0s`) → **`3.78 tok/s` (`45.5s` vs Ollama `45.9s` / `3.81 tok/s`)**
     - Exact match: `192/200 (96.0%)` → **`195/200 (97.5%)`**
 
+### Step 2: AVX-512/AVX2 Assembly Split-KV SDPA Decode + Unary `Logistic`/`Tanh` Fusion into Dense/QuantizedDense
+- **Bottlenecks**:
+  1. Profiling `BenchmarkSDPADecodeSplitKV` (`H=32, KV=2, D=128`) revealed that Split-KV FlashDecoding bypassed the handwritten AVX-512/AVX2 SDPA assembly kernels and fell back to `sdpa_decode_split_simd.go`, where `reduceSumFloat32s` stored each ZMM to a stack array and ran a 16-element scalar loop (**34.9% of total CPU / 55% of compute time**!). In addition, `trySDPADecodeSplitFloat32` called `backend.GetBuffer`/`PutBuffer` inside every parallel worker task.
+  2. `fuseSingleConsumerDenseActivations` (`executable.go`) only matched `OpTypeFusedActivation` and decomposed SiLU (`Mul(x, Logistic(x))`), leaving standalone `OpTypeLogistic` (`attn_gate` on Muse-Glimmer: 52 calls/step, `150.8 µs` decode, `~5.5 ms` dolly prefill, `~33 ms` swebench prefill) and `OpTypeTanh` unfused.
+- **Attempted / Discarded Experiments (Recorded)**:
+  - **8-head portable Go `simd` SDPA Split-KV + uncapped 16 workers**: `L=270` improved only slightly (`34.9 → 32.9 µs`), while `L=1024` **regressed `57.4 → 68.5 µs`** (`-19%`) due to `reduceSumFloat32s` scalar overhead + 16-worker cross-CCD barrier spin (`27.4%` `xsync.CPUPause`). Replaced with handwritten 4-row AVX-512/AVX2 assembly dispatch + MAC-scaled worker cap (`512K MACs/worker`).
+- **Changes**:
+  - Added `SDPADecodeSplitBlockFn` arch-dispatcher hook (`internal/gobackend/sdpa_arch.go`) and registered `DispatchSDPADecodeSplitBlockAVX512` (`fusedops/avx512/sdpa.go`) and `DispatchSDPADecodeSplitBlockAVX2` (`fusedops/avx2/sdpa.go`) reusing `sdpaQKT4Rows*Asm`, `sdpaQKT1Row*Asm`, `sdpaValueAccum4Rows*Asm`, and `sdpaValueAccum1Row*Asm` plus vectorized `archsimd` scale/max/exp/sum.
+  - Pre-sliced per-task `scores` from `sharedBuf` in `trySDPADecodeSplitFloat32` (eliminating per-worker buffer pool lock acquisitions) and scaled Split-KV worker count by MACs (`512K MACs/worker`, capping to `DRAMWorkers` only for low-GQA `groupSize < 4` with `>= 4 MiB` KV caches).
+  - Extended `fuseSingleConsumerDenseActivations` (`internal/gobackend/executable.go`) to fuse single-consumer `OpTypeLogistic` (`ActivationSigmoid`) and `OpTypeTanh` (`ActivationTanh`) into `FusedDense` and `FusedQuantizedDense` (through `Reshape`/`DynamicReshape`), dead-eliminating the unary node.
+  - Added `BenchmarkSDPADecodeSplitKV` + GQA-16 unit tests (`sdpa_decode_split_test.go`) and `LogisticOpThroughReshape`/`TanhOpThroughReshape` tests (`quantizeddense_test.go`).
+- **Results**:
+  - **Microbenchmarks (`BenchmarkSDPADecodeSplitKV`)**:
+    - `H32_KV2_D128_L270_BSHD_F32`: `34.9 µs` → **`16.4 µs`** (**`2.13×`** faster; AVX2: `20.2 µs`)
+    - `H32_KV2_D128_L1024_BSHD_F32`: `57.4 µs` → **`31.4 µs`** (**`1.83×`** faster; AVX2: `38.6 µs`)
+  - **End-to-End `dolly` (`-n=4`, 3 warm examples)**:
+    - Prefill: `172.56 tok/s` → **`174.21 tok/s`** (`2.9s`, **`2.42×` faster than Ollama `71.88 tok/s`**)
+    - Decode: `3.78 tok/s` (`45.5s`) → **`3.82 tok/s` (`45.1s`, beating Ollama `3.81 tok/s` / `45.9s`!)**
+    - Total: `48.5s` → **`48.0s`** (vs Ollama `53.0s`)
+
+
 
 
 

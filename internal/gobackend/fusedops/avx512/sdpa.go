@@ -5,14 +5,18 @@
 package avx512
 
 import (
+	"math"
+	"simd/archsimd"
 	"unsafe"
 
+	"github.com/gomlx/compute/internal/fastmath"
 	"github.com/gomlx/compute/internal/gobackend"
 )
 
 func init() {
 	if gobackend.IsAVX512Allowed {
 		gobackend.SetSDPAArchDispatcher(gobackend.PriorityArch+1, DispatchSDPAAVX512)
+		gobackend.SetSDPADecodeSplitBlockArchDispatcher(gobackend.PriorityArch+1, DispatchSDPADecodeSplitBlockAVX512)
 	}
 }
 
@@ -440,4 +444,168 @@ func sdpaAVX512BlockFloat32(
 		blockKVLen, kvByteStride, headDim,
 		outRow0, outRow1, outRow2, outRow3,
 	)
+}
+
+func reduceSumFloat32x16(v archsimd.Float32x16) float32 {
+	s8 := v.GetLo().Add(v.GetHi())
+	s4 := s8.GetLo().Add(s8.GetHi())
+	var buf [4]float32
+	s4.StoreArray(&buf)
+	return (buf[0] + buf[1]) + (buf[2] + buf[3])
+}
+
+// sdpaScaleExpSumRowAVX512 scales scores[0:n] by scale, finds rowMax, overwrites scores[j]
+// with exp(scores[j]*scale - rowMax), and returns (rowMax, sumExp).
+func sdpaScaleExpSumRowAVX512(scores []float32, n int, scale float32) (float32, float32) {
+	const (
+		maxLogF = 88.02969187150841
+		minLogF = -88.02969187150841
+		log2E   = 1.44269504088896341
+		magicF  = 12582912.0
+		ln2Hi   = 0.693359375
+		ln2Lo   = -2.12194440e-4
+
+		p7 = 1.9875691500e-4
+		p6 = 1.3981999507e-3
+		p5 = 8.3334519073e-3
+		p4 = 4.1665795894e-2
+		p3 = 1.6666665459e-1
+		p2 = 5.0000001201e-1
+	)
+	vScale := archsimd.BroadcastFloat32x16(scale)
+	rowMax := float32(math.Inf(-1))
+	k := 0
+	if n >= 16 {
+		vMax := archsimd.LoadFloat32x16(scores[0:16]).Mul(vScale)
+		vMax.Store(scores[0:16])
+		for k = 16; k+16 <= n; k += 16 {
+			v := archsimd.LoadFloat32x16(scores[k : k+16]).Mul(vScale)
+			v.Store(scores[k : k+16])
+			vMax = vMax.Max(v)
+		}
+		rowMax = reduceMaxFloat32x16(vMax)
+	}
+	for ; k < n; k++ {
+		v := scores[k] * scale
+		scores[k] = v
+		if v > rowMax {
+			rowMax = v
+		}
+	}
+
+	vRowMax := archsimd.BroadcastFloat32x16(rowMax)
+	vMaxLog := archsimd.BroadcastFloat32x16(maxLogF)
+	vMinLog := archsimd.BroadcastFloat32x16(minLogF)
+	vLog2E := archsimd.BroadcastFloat32x16(log2E)
+	vMagic := archsimd.BroadcastFloat32x16(magicF)
+	vLn2Hi := archsimd.BroadcastFloat32x16(ln2Hi)
+	vLn2Lo := archsimd.BroadcastFloat32x16(ln2Lo)
+	vP7 := archsimd.BroadcastFloat32x16(p7)
+	vP6 := archsimd.BroadcastFloat32x16(p6)
+	vP5 := archsimd.BroadcastFloat32x16(p5)
+	vP4 := archsimd.BroadcastFloat32x16(p4)
+	vP3 := archsimd.BroadcastFloat32x16(p3)
+	vP2 := archsimd.BroadcastFloat32x16(p2)
+	vOne := archsimd.BroadcastFloat32x16(1.0)
+	vBias127 := archsimd.BroadcastInt32x16(127 << 23)
+	vSum := archsimd.BroadcastFloat32x16(0)
+
+	k = 0
+	for ; k+16 <= n; k += 16 {
+		x := archsimd.LoadFloat32x16(scores[k : k+16]).Sub(vRowMax).Max(vMinLog).Min(vMaxLog)
+		zRound := x.MulAdd(vLog2E, vMagic)
+		z := zRound.Sub(vMagic)
+		g := x.Sub(z.Mul(vLn2Hi)).Sub(z.Mul(vLn2Lo))
+
+		g2 := g.Mul(g)
+		g4 := g2.Mul(g2)
+		q67 := g.MulAdd(vP7, vP6)
+		q45 := g.MulAdd(vP5, vP4)
+		q23 := g.MulAdd(vP3, vP2)
+		q01 := g.Add(vOne)
+		poly := g4.MulAdd(g2.MulAdd(q67, q45), g2.MulAdd(q23, q01))
+
+		pow2 := zRound.AsInt32x16().ShiftAllLeft(23).Add(vBias127).AsFloat32x16()
+		expV := poly.Mul(pow2)
+		expV.Store(scores[k : k+16])
+		vSum = vSum.Add(expV)
+	}
+	var sum float32
+	if k > 0 {
+		sum = reduceSumFloat32x16(vSum)
+	}
+	for ; k < n; k++ {
+		e := fastmath.Exp32(scores[k] - rowMax)
+		scores[k] = e
+		sum += e
+	}
+	return rowMax, sum
+}
+
+// DispatchSDPADecodeSplitBlockAVX512 executes Split-KV FlashDecoding for one KV chunk
+// using the handwritten AVX-512 4-row Q@K^T and P@V assembly microkernels.
+func DispatchSDPADecodeSplitBlockAVX512(
+	qGroup []float32,
+	kChunk, vChunk []float32,
+	kRowStride, vRowStride int,
+	chunkLen, headDim, groupSize int,
+	scale float32,
+	scores []float32,
+	outBlock []float32,
+	maxBlock, sumBlock []float32,
+) {
+	if chunkLen <= 0 || headDim <= 0 || groupSize <= 0 {
+		return
+	}
+	kPtr := unsafe.Pointer(&kChunk[0])
+	vPtr := unsafe.Pointer(&vChunk[0])
+	kByteStride := kRowStride * 4
+	vByteStride := vRowStride * 4
+
+	s0 := scores[0:chunkLen]
+	s1 := scores[chunkLen : 2*chunkLen]
+	s2 := scores[2*chunkLen : 3*chunkLen]
+	s3 := scores[3*chunkLen : 4*chunkLen]
+	s0Ptr := unsafe.Pointer(&s0[0])
+	s1Ptr := unsafe.Pointer(&s1[0])
+	s2Ptr := unsafe.Pointer(&s2[0])
+	s3Ptr := unsafe.Pointer(&s3[0])
+
+	g := 0
+	for ; g+4 <= groupSize; g += 4 {
+		q0Ptr := unsafe.Pointer(&qGroup[(g+0)*headDim])
+		q1Ptr := unsafe.Pointer(&qGroup[(g+1)*headDim])
+		q2Ptr := unsafe.Pointer(&qGroup[(g+2)*headDim])
+		q3Ptr := unsafe.Pointer(&qGroup[(g+3)*headDim])
+
+		sdpaQKT4RowsAVX512Asm(
+			q0Ptr, q1Ptr, q2Ptr, q3Ptr,
+			kPtr, kByteStride, chunkLen, headDim,
+			s0Ptr, s1Ptr, s2Ptr, s3Ptr,
+		)
+
+		maxBlock[g+0], sumBlock[g+0] = sdpaScaleExpSumRowAVX512(s0, chunkLen, scale)
+		maxBlock[g+1], sumBlock[g+1] = sdpaScaleExpSumRowAVX512(s1, chunkLen, scale)
+		maxBlock[g+2], sumBlock[g+2] = sdpaScaleExpSumRowAVX512(s2, chunkLen, scale)
+		maxBlock[g+3], sumBlock[g+3] = sdpaScaleExpSumRowAVX512(s3, chunkLen, scale)
+
+		out0Ptr := unsafe.Pointer(&outBlock[(g+0)*headDim])
+		out1Ptr := unsafe.Pointer(&outBlock[(g+1)*headDim])
+		out2Ptr := unsafe.Pointer(&outBlock[(g+2)*headDim])
+		out3Ptr := unsafe.Pointer(&outBlock[(g+3)*headDim])
+
+		sdpaValueAccum4RowsAVX512Asm(
+			s0Ptr, s1Ptr, s2Ptr, s3Ptr,
+			vPtr, chunkLen, vByteStride, headDim,
+			out0Ptr, out1Ptr, out2Ptr, out3Ptr,
+		)
+	}
+
+	for ; g < groupSize; g++ {
+		qPtr := unsafe.Pointer(&qGroup[g*headDim])
+		sdpaQKT1RowAVX512Asm(qPtr, kPtr, kByteStride, chunkLen, headDim, s0Ptr)
+		maxBlock[g], sumBlock[g] = sdpaScaleExpSumRowAVX512(s0, chunkLen, scale)
+		outPtr := unsafe.Pointer(&outBlock[g*headDim])
+		sdpaValueAccum1RowAVX512Asm(s0Ptr, vPtr, chunkLen, vByteStride, headDim, outPtr)
+	}
 }

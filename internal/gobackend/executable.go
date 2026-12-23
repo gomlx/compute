@@ -391,13 +391,42 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 		}
 		node := f.Nodes[nodeIdx]
 
-		// Pattern 1: FusedDense/FusedQuantizedDense -> [Reshape*] -> FusedActivation(cfg)
-		if node.OpType == compute.OpTypeFusedActivation && len(node.Inputs) == 1 {
-			actSource, ok1 := node.Data.(FusedActivationSource)
-			if !ok1 {
-				continue
+		// Pattern 1: FusedDense/FusedQuantizedDense -> [Reshape*] -> FusedActivation(cfg) | Logistic | Tanh
+		if (node.OpType == compute.OpTypeFusedActivation ||
+			node.OpType == compute.OpTypeLogistic ||
+			node.OpType == compute.OpTypeTanh) && len(node.Inputs) == 1 {
+			var (
+				actSource FusedActivationSource
+				cfg       compute.ActivationConfig
+			)
+			switch node.OpType {
+			case compute.OpTypeFusedActivation:
+				var ok1 bool
+				actSource, ok1 = node.Data.(FusedActivationSource)
+				if !ok1 {
+					continue
+				}
+				cfg = actSource.ActivationConfig()
+			case compute.OpTypeLogistic:
+				cfg = compute.ActivationConfig{Type: compute.ActivationSigmoid}
+			case compute.OpTypeTanh:
+				cfg = compute.ActivationConfig{Type: compute.ActivationTanh}
 			}
-			cfg := actSource.ActivationConfig()
+
+			// For standalone Logistic/Tanh we rewire consumers directly to node.Inputs[0],
+			// so ensure node is not captured by a closure.
+			if actSource == nil {
+				outCount := 0
+				for _, out := range f.Outputs {
+					if out == node {
+						outCount++
+					}
+				}
+				if fe.NumUses[nodeIdx] != len(fe.Dependents[nodeIdx])+outCount {
+					continue
+				}
+			}
+
 			consumerIdx := nodeIdx
 			denseNode := node.Inputs[0]
 			// Elementwise activations commute with shape-only views (Reshape / DynamicReshape).
@@ -413,6 +442,9 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 			if denseNode.OpType != compute.OpTypeFusedDense && denseNode.OpType != compute.OpTypeFusedQuantizedDense {
 				continue
 			}
+			if denseNode.Shape.DType != node.Shape.DType {
+				continue
+			}
 			// Ensure consumerIdx is the sole consumer of denseNode (and denseNode is not in fe.OutputNodes).
 			if fe.NumUses[denseNode.Index] != 1 || len(fe.Dependents[denseNode.Index]) != 1 || fe.Dependents[denseNode.Index][0] != consumerIdx {
 				continue
@@ -422,8 +454,29 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 				continue
 			}
 			if denseTarget.TryFuseActivation(cfg) {
-				actSource.MarkFusedIntoInput()
-				denseNode.MergeAnnotationsFrom(node, compute.OpTypeFusedActivation)
+				if actSource != nil {
+					actSource.MarkFusedIntoInput()
+				} else {
+					src := node.Inputs[0]
+					for _, depIdx := range fe.Dependents[nodeIdx] {
+						depNode := f.Nodes[depIdx]
+						if depNode == nil {
+							continue
+						}
+						for k, in := range depNode.Inputs {
+							if in == node {
+								depNode.Inputs[k] = src
+							}
+						}
+					}
+					for i, out := range f.Outputs {
+						if out == node {
+							f.Outputs[i] = src
+						}
+					}
+					rewired = true
+				}
+				denseNode.MergeAnnotationsFrom(node, node.OpType)
 			}
 			continue
 		}
