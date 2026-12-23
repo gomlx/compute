@@ -1,6 +1,8 @@
 ## Next
 
 - 2026-12-23:
+  - `support/backendtest`:
+    - Added `BenchmarkQuantizedDenseGGML` (`support/backendtest/bench_quantized_dense_ggml.go`, wired into `RunAllBenchmarks` in `benchmarks.go`) to benchmark small-`M` (`M = 1, 2, 4, 5, 8, 16`) GGML quantized matrix multiplications across `Q4_K`/`Q5_K`/`Q8_0`/`Q4_0`, `Float32`/`Float16`/`BFloat16` activations, SwiGLU `GatedMLP`, and multi-output `QKV` projections using donated `ConstantFromBuffer` weights and reporting both duration/op and effective weight bandwidth (`GB/s`).
   - `internal/gobackend`, `internal/gobackend/fusedops`, `internal/gobackend/fusedops/{avx512,avx2,neon}`:
     - Rewrote Q4_K prefill GEMM microkernels with super-block `int32` scale accumulation (bulk-unpacking scales/mins and applying `d`/`dmin`/`dx` float scaling once per 256-K super-block instead of 8×) across AVX-512 (`quantizedPanelKernel6x32Q4KAVX512VNNIAsm`, `+49%–+66%`, `10.3–10.9 TOPS/s`), AVX2 (`quantizedPanelKernel3x16Q4KAVX2Asm`, `+10%`), and ARM64 NEON (`quantizedPanelKernel3x16Q4KNEONAsm`, `+16%–+19%` on Apple M6). Added column strip-group (`N`-split) prefill partitioning across AVX-512/AVX2/NEON and increased `1x16` contiguous decode `PREFETCHNTA` lookahead from `+512 B` to `+1536 B`.
     - Added AVX-512 and AVX2 assembly Split-KV SDPA decode dispatchers (`sdpa_arch.go`, `{avx512,avx2}/sdpa.go`, `sdpa_decode_split.go`) with pre-sliced per-task scratch and MAC-scaled worker selection (`1.83×–2.13×` faster on GQA-16 `H32/KV2/D128`).

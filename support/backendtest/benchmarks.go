@@ -46,6 +46,9 @@ func RunAllBenchmarks(b *testing.B, backend compute.Backend) {
 	b.Run("QuantizedDense", func(b *testing.B) {
 		BenchmarkQuantizedDense(b, backend)
 	})
+	b.Run("QuantizedDenseGGML", func(b *testing.B) {
+		BenchmarkQuantizedDenseGGML(b, backend)
+	})
 	b.Run("DotGeneral", func(b *testing.B) {
 		BenchmarkDotGeneral(b, backend)
 	})
