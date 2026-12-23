@@ -1280,6 +1280,34 @@ Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4
     - Prefill: `172.56 tok/s` → **`174.21 tok/s`** (`2.9s`, **`2.42×` faster than Ollama `71.88 tok/s`**)
     - Decode: `3.78 tok/s` (`45.5s`) → **`3.82 tok/s` (`45.1s`, beating Ollama `3.81 tok/s` / `45.9s`!)**
     - Total: `48.5s` → **`48.0s`** (vs Ollama `53.0s`)
+  - **End-to-End `swebench` (`-n=4`, 3 warm examples)**:
+    - Prefill: `126.04 tok/s` (`23.0s`) → **`177.92 tok/s` (`16.3s`, `+41.2%`, `2.36×` faster than Ollama `75.35 tok/s`)**
+    - Decode: `3.70 tok/s` (`1m43s`) → **`3.81 tok/s` (`1m39s`, beating Ollama `3.74 tok/s` / `1m42s`!)**
+    - Total: `2m6s` → **`1m56s`** (`-10s`)
+
+### Step 3: Fused Gated-FFN `Mul(act(gate_proj), up_proj)` into `FusedMultiQuantizedDense` + `TilePostFn` L2-Hot Epilogue
+- **Bottleneck**:
+  - After Step 2, `binaryMidMulFloat32AVX512` became the #1 non-GEMM hotspot on `swebench` (`10.89s` CPU): SwiGLU/GeGLU FFN layers computed `gate_proj` (with fused `SiLU`), `up_proj`, and then a standalone `Mul(gate, up)` that read both `[M, 19968]` tensors back from DRAM (`12.5 GB` traffic across 52 layers at `M=1024`) plus 52 separate `Mul` op dispatches and 52 pass-through `FusedActivation` dispatches per decode token.
+  - Additionally, in `M == 1` decode, `gate_proj` and `up_proj` were split across separate workers (only the `gate_proj` workers ran `SiLU`).
+- **Attempted / Discarded Designs (Recorded)**:
+  - **Prefill `g`-outer interleaved 96-row slabs (`gate[g]` + `up[g]` per 32-col group)**: Decode jumped to `3.85 tok/s` (`44.6s`), but `dolly` prefill regressed `174.2 → 161.3 tok/s` (`-7.4%`) because alternating between `gate_proj` and `up_proj` every 32 columns broke L2 hardware prefetching and doubled active working set.
+  - **Prefill `m0`-outer interleaved slabs (Pass 1 `gate[gStart..gEnd]` + Pass 2 `up[gStart..gEnd]` per 96-row slab)**: `dolly` prefill recovered only to `164.7 tok/s` because streaming both `75 MiB` matrices inside each `m0` slab exceeded the `128 MiB` L3 cache (`150 MiB > 128 MiB`), evicting both weight matrices on every M-slab.
+  - **Prefill two-pass per-strip-group `upScratch` (`12 KiB`)**: `dolly` prefill was `163.3 tok/s` due to per-32-col dispatch overhead and `80 KiB`-stride TLB thrashing on `gateF32` writes.
+  - **Final kept design (`TilePostFn`)**: Pass 1 runs full `gate_proj` (100% L3-resident across all `M`), Pass 2 runs full `up_proj` via `DispatchQuantizedPanelGEMM` with a generic `TilePostFn` callback multiplying `upRow` into `gateF32` (and converting F16/BF16) right inside the L2-hot `mcBlocks` tile epilogue (1 linear pass per worker, zero extra dispatch/barrier); for `M <= 6` decode, each worker streams its contiguous `gate_proj` strips, then `up_proj` strips, and multiplies in-place in L1d cache in a single wave.
+- **Changes**:
+  - Rewired non-SwiGLU single-consumer `OpTypeFusedActivation` nodes in `fuseSingleConsumerDenseActivations` (`internal/gobackend/executable.go`) to dead-eliminate pass-through activation nodes when not captured by closures.
+  - Added `FusedMultiQuantizedDenseGatedMulTarget` and `fuseGatedMultiQuantizedDenseMul` (`internal/gobackend/executable.go`) folding `Mul(sib0, sib1)` of a 2-sibling `FusedQuantizedDense` into a single-output gated leader node.
+  - Added generic `TilePostFn` hook to `QuantizedPanelGEMMConfig` (`quantizeddense_arch.go`, `avx512`, `avx2`, `neon`, `neon_sme`), implemented SIMD `mulFloat32SlicesSIMD` (`quantizeddense_multi_simd.go`), and wired both `M > 6` (`TilePostFn`) and `M <= 6` (single-wave L1d multiply) gated-FFN paths in `quantizeddense_multi.go`.
+  - Added `TestFusedMultiQuantizedDenseGatedMul` covering `M ∈ {1, 3, 17, 130}`, non-32-multiple `N`, and `Float32`/`BFloat16`.
+- **Results**:
+  - **End-to-End `dolly` (`-n=4`, 3 warm examples)**:
+    - Decode: `3.82 tok/s` (`45.1s`) → **`3.84 tok/s` (`44.8s` vs Ollama `3.81 tok/s` / `45.9s`, `-1.1s` faster decode!)**
+    - Prefill: `168.79 tok/s` (`3.0s`, **`2.35×` faster than Ollama `71.88 tok/s`**), Total: **`47.8s`** (vs Ollama `53.0s`)
+  - **End-to-End `swebench` (`-n=4`, 3 warm examples)**:
+    - Prefill: `177.92 tok/s` (`16.3s`) → **`179.52 tok/s` (`16.1s`, `2.38×` faster than Ollama `75.35 tok/s`)**
+    - Decode: `3.81 tok/s` → **`3.83 tok/s` (`1m39s` vs Ollama `3.74 tok/s` / `1m42s`, `+2.4%` faster!)**
+    - Total: `1m56s` → **`1m55s`**
+
 
 
 

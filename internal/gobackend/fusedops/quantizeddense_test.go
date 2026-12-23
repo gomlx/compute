@@ -2879,3 +2879,157 @@ func TestQuantFP4InlineScalesAndM1GEMV(t *testing.T) {
 		}
 	})
 }
+
+func TestFusedMultiQuantizedDenseGatedMul(t *testing.T) {
+	bPar, err := gobackend.New("")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	defer bPar.Finalize()
+
+	bSeq, err := gobackend.New("parallelism=1")
+	if err != nil {
+		t.Fatalf("gobackend.New(parallelism=1): %+v", err)
+	}
+	defer bSeq.Finalize()
+
+	const K = 256
+	bytesPerRow := (K / compute.GGMLQ4_K.ValuesPerBlock()) * compute.GGMLQ4_K.BytesPerBlock()
+
+	cases := []struct {
+		name  string
+		M, N  int
+		dtype dtypes.DType
+	}{
+		{"M1_N256_F32", 1, 256, dtypes.Float32},
+		{"M1_N100_BF16", 1, 100, dtypes.BFloat16},
+		{"M3_N192_F32", 3, 192, dtypes.Float32},
+		{"M17_N256_F32", 17, 256, dtypes.Float32},
+		{"M130_N100_F32", 130, 100, dtypes.Float32},
+		{"M130_N128_BF16", 130, 128, dtypes.BFloat16},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wGate := makeTestGGMLWeightMatrix(tc.N, K, compute.GGMLQ4_K, 101+tc.N)
+			wUp := makeTestGGMLWeightMatrix(tc.N, K, compute.GGMLQ4_K, 202+tc.N)
+
+			xF32 := make([]float32, tc.M*K)
+			for i := range xF32 {
+				xF32[i] = float32(math.Sin(float64(i)*0.11+0.3) * 0.5)
+			}
+
+			buildAndRun := func(b compute.Backend, fuse bool) []float32 {
+				builder := b.Builder(tc.name)
+				fn := builder.Main()
+				xParam, err := fn.Parameter("x", shapes.Make(tc.dtype, tc.M, K), nil)
+				if err != nil {
+					t.Fatalf("Parameter: %+v", err)
+				}
+				wgBuf, _ := b.BufferFromFlatData(0, append([]uint8(nil), wGate...), shapes.Make(dtypes.Uint8, tc.N, bytesPerRow))
+				wuBuf, _ := b.BufferFromFlatData(0, append([]uint8(nil), wUp...), shapes.Make(dtypes.Uint8, tc.N, bytesPerRow))
+				wgConst, _ := fn.ConstantFromBuffer(wgBuf, true)
+				wuConst, _ := fn.ConstantFromBuffer(wuBuf, true)
+
+				cfg := compute.FusedQuantizedDenseConfig{
+					WeightQuantization: &compute.Quantization{
+						Scheme:   compute.QuantGGML,
+						GGMLType: compute.GGMLQ4_K,
+					},
+					WeightLayout:    compute.DenseLayoutOutputsInput,
+					QuantizedMatmul: true,
+				}
+				gate, err := fn.FusedQuantizedDense(xParam, wgConst, nil, cfg)
+				if err != nil {
+					t.Fatalf("gate dense: %+v", err)
+				}
+				gateAct, err := fn.FusedActivation(gate, compute.ActivationConfig{Type: compute.ActivationSilu})
+				if err != nil {
+					t.Fatalf("FusedActivation: %+v", err)
+				}
+				up, err := fn.FusedQuantizedDense(xParam, wuConst, nil, cfg)
+				if err != nil {
+					t.Fatalf("up dense: %+v", err)
+				}
+				prod, err := fn.Mul(gateAct, up)
+				if err != nil {
+					t.Fatalf("Mul: %+v", err)
+				}
+				var retVals []compute.Value
+				if fuse {
+					retVals = []compute.Value{prod}
+				} else {
+					// Return up as a second output to prevent gatedMul fusion (reference).
+					retVals = []compute.Value{prod, up}
+				}
+				if err := fn.Return(retVals, nil); err != nil {
+					t.Fatalf("Return: %+v", err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer exec.Finalize()
+
+				if fuse {
+					foundGated := false
+					for _, n := range fn.(*gobackend.Function).Nodes {
+						if md, ok := n.Data.(*nodeFusedMultiQuantizedDense); ok && md.gatedMul {
+							foundGated = true
+						}
+					}
+					if !foundGated {
+						t.Fatalf("expected Mul(SiLU(gate), up) to fuse into nodeFusedMultiQuantizedDense.gatedMul")
+					}
+				}
+
+				var xBuf compute.Buffer
+				if tc.dtype == dtypes.Float32 {
+					xBuf, _ = b.BufferFromFlatData(0, xF32, shapes.Make(tc.dtype, tc.M, K))
+				} else {
+					xBF := make([]bfloat16.BFloat16, len(xF32))
+					for i, v := range xF32 {
+						xBF[i] = bfloat16.FromFloat32(v)
+					}
+					xBuf, _ = b.BufferFromFlatData(0, xBF, shapes.Make(tc.dtype, tc.M, K))
+				}
+				outs, err := exec.Execute([]compute.Buffer{xBuf}, []bool{true}, 0)
+				if err != nil {
+					t.Fatalf("Execute: %+v", err)
+				}
+				for _, o := range outs[1:] {
+					o.Finalize()
+				}
+				defer outs[0].Finalize()
+				if tc.dtype == dtypes.Float32 {
+					res := make([]float32, tc.M*tc.N)
+					_ = outs[0].ToFlatData(res)
+					return res
+				}
+				raw := make([]bfloat16.BFloat16, tc.M*tc.N)
+				_ = outs[0].ToFlatData(raw)
+				res := make([]float32, len(raw))
+				for i, v := range raw {
+					res[i] = v.Float32()
+				}
+				return res
+			}
+
+			got := buildAndRun(bPar, true)
+			gotSeq := buildAndRun(bSeq, true)
+			want := buildAndRun(bPar, false)
+			for i := range want {
+				tol := 1e-4 + 1e-5*math.Abs(float64(want[i]))
+				if tc.dtype == dtypes.BFloat16 {
+					tol = 2e-2 + 2e-2*math.Abs(float64(want[i]))
+				}
+				if math.Abs(float64(got[i]-want[i])) > tol {
+					t.Fatalf("parallel gatedMul mismatch at %d: got=%v want=%v (tol=%v)", i, got[i], want[i], tol)
+				}
+				if math.Abs(float64(gotSeq[i]-want[i])) > tol {
+					t.Fatalf("sequential gatedMul mismatch at %d: got=%v want=%v (tol=%v)", i, gotSeq[i], want[i], tol)
+				}
+			}
+		})
+	}
+}

@@ -292,6 +292,33 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 		}
 	}
 
+	// Fuse gated-FFN patterns Mul(sib0, sib1) (e.g. SwiGLU/GeGLU: Mul(act(gate_proj), up_proj))
+	// where both operands are the sole-use outputs of a 2-sibling FusedMultiQuantizedDense node.
+	if fusedQDense && fe.fuseGatedMultiQuantizedDenseMul() {
+		if err := f.DAGSort(); err != nil {
+			return nil, errors.WithMessage(err, "DAG sorting after gated FusedMultiQuantizedDense Mul fusion failed")
+		}
+		numNodesToProcess = 0
+		for _, output := range f.Outputs {
+			numNodesToProcess = max(numNodesToProcess, output.Index+1)
+		}
+		fe.NumNodesToProcess = numNodesToProcess
+		fe.NumUses = make([]int, numNodesToProcess)
+		fe.Dependents = make([][]int, numNodesToProcess)
+		fe.MaxInputs = 0
+		for nodeIdx := range numNodesToProcess {
+			node := f.Nodes[nodeIdx]
+			totalCaptured := 0
+			for _, closureCaptures := range node.CapturedInputs {
+				totalCaptured += len(closureCaptures)
+			}
+			fe.MaxInputs = max(fe.MaxInputs, len(node.Inputs)+totalCaptured)
+		}
+		for _, output := range f.Outputs {
+			fe.countNodeUsesAndDependents(output)
+		}
+	}
+
 	if err := fe.setupConstantSubgraphCaching(); err != nil {
 		return nil, err
 	}
@@ -413,18 +440,19 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 				cfg = compute.ActivationConfig{Type: compute.ActivationTanh}
 			}
 
-			// For standalone Logistic/Tanh we rewire consumers directly to node.Inputs[0],
-			// so ensure node is not captured by a closure.
-			if actSource == nil {
-				outCount := 0
-				for _, out := range f.Outputs {
-					if out == node {
-						outCount++
-					}
+			outCount := 0
+			for _, out := range f.Outputs {
+				if out == node {
+					outCount++
 				}
-				if fe.NumUses[nodeIdx] != len(fe.Dependents[nodeIdx])+outCount {
-					continue
-				}
+			}
+			canRewireNode := fe.NumUses[nodeIdx] == len(fe.Dependents[nodeIdx])+outCount &&
+				cfg.Type != compute.ActivationSwiGLU &&
+				node.Shape.EqualDimensions(node.Inputs[0].Shape)
+			// For standalone Logistic/Tanh we must rewire consumers directly to node.Inputs[0],
+			// so skip if node is captured by a closure.
+			if actSource == nil && !canRewireNode {
+				continue
 			}
 
 			consumerIdx := nodeIdx
@@ -454,9 +482,7 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 				continue
 			}
 			if denseTarget.TryFuseActivation(cfg) {
-				if actSource != nil {
-					actSource.MarkFusedIntoInput()
-				} else {
+				if canRewireNode {
 					src := node.Inputs[0]
 					for _, depIdx := range fe.Dependents[nodeIdx] {
 						depNode := f.Nodes[depIdx]
@@ -475,6 +501,8 @@ func (fe *FunctionExecutable) fuseSingleConsumerDenseActivations() bool {
 						}
 					}
 					rewired = true
+				} else if actSource != nil {
+					actSource.MarkFusedIntoInput()
 				}
 				denseNode.MergeAnnotationsFrom(node, node.OpType)
 			}
@@ -747,6 +775,95 @@ func (fe *FunctionExecutable) fuseSiblingFusedDenseNodes() bool {
 // or qkv+z+a+b) into a single multi-output OpTypeFusedQuantizedDense node.
 type FusedQuantizedDenseMultiSibling interface {
 	MultiQuantizedDenseShareKey() (key string, ok bool)
+}
+
+// FusedMultiQuantizedDenseGatedMulTarget is implemented by nodeFusedMultiQuantizedDense
+// so compile-time graph optimization can fuse gated-FFN patterns Mul(sib0, sib1)
+// (such as SwiGLU/GeGLU: Mul(act(gate_proj), up_proj)) directly into the 2-sibling
+// quantized dense node, eliminating intermediate full-tensor buffers and DRAM round-trips.
+type FusedMultiQuantizedDenseGatedMulTarget interface {
+	TryFuseGatedMul() bool
+}
+
+// fuseGatedMultiQuantizedDenseMul matches Mul(s0, s1) where s0 and s1 are the two
+// sole-use select outputs of the same 2-sibling FusedQuantizedDense leader node with
+// identical shapes, folding the elementwise multiply into the leader node and reducing
+// it to a single output.
+func (fe *FunctionExecutable) fuseGatedMultiQuantizedDenseMul() bool {
+	f := fe.Function
+	rewired := false
+	for nodeIdx := range fe.NumNodesToProcess {
+		if fe.NumUses[nodeIdx] == 0 {
+			continue
+		}
+		mulNode := f.Nodes[nodeIdx]
+		if mulNode == nil || mulNode.OpType != compute.OpTypeMul || len(mulNode.Inputs) != 2 {
+			continue
+		}
+		in0, in1 := mulNode.Inputs[0], mulNode.Inputs[1]
+		if in0 == nil || in1 == nil || in0 == in1 || !in0.IsNodeSelectOutput || !in1.IsNodeSelectOutput {
+			continue
+		}
+		if len(in0.Inputs) != 1 || len(in1.Inputs) != 1 {
+			continue
+		}
+		leader := in0.Inputs[0]
+		if leader == nil || in1.Inputs[0] != leader || leader.OpType != compute.OpTypeFusedQuantizedDense || len(leader.MultiOutputsNodes) != 2 {
+			continue
+		}
+		if in0.SelectOutputIdx == in1.SelectOutputIdx {
+			continue
+		}
+		// Both siblings must be exclusively consumed by this Mul (not function outputs or closures).
+		if fe.NumUses[in0.Index] != 1 || fe.NumUses[in1.Index] != 1 {
+			continue
+		}
+		if len(fe.Dependents[in0.Index]) != 1 || fe.Dependents[in0.Index][0] != nodeIdx ||
+			len(fe.Dependents[in1.Index]) != 1 || fe.Dependents[in1.Index][0] != nodeIdx {
+			continue
+		}
+		if !in0.Shape.Equal(in1.Shape) || !in0.Shape.Equal(mulNode.Shape) {
+			continue
+		}
+		// Ensure mulNode is not captured by a closure.
+		outCount := 0
+		for _, out := range f.Outputs {
+			if out == mulNode {
+				outCount++
+			}
+		}
+		if fe.NumUses[nodeIdx] != len(fe.Dependents[nodeIdx])+outCount {
+			continue
+		}
+		target, ok := leader.Data.(FusedMultiQuantizedDenseGatedMulTarget)
+		if !ok || !target.TryFuseGatedMul() {
+			continue
+		}
+
+		keep := leader.MultiOutputsNodes[0]
+		leader.MultiOutputsNodes = []*Node{keep}
+		leader.MultiOutputsShapes = []shapes.Shape{keep.Shape}
+		leader.MergeAnnotationsFrom(mulNode, compute.OpTypeMul)
+
+		for _, depIdx := range fe.Dependents[nodeIdx] {
+			depNode := f.Nodes[depIdx]
+			if depNode == nil {
+				continue
+			}
+			for k, in := range depNode.Inputs {
+				if in == mulNode {
+					depNode.Inputs[k] = keep
+				}
+			}
+		}
+		for i, out := range f.Outputs {
+			if out == mulNode {
+				f.Outputs[i] = keep
+			}
+		}
+		rewired = true
+	}
+	return rewired
 }
 
 // BuildFusedMultiQuantizedDenseDataFn constructs the multi-output Node.Data for a fused

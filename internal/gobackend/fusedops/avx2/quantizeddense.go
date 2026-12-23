@@ -328,12 +328,17 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 				}
 			}
 
-			if cfg.ActFn != nil && colRangeStart < colRangeEnd {
+			if (cfg.ActFn != nil || cfg.TilePostFn != nil) && colRangeStart < colRangeEnd {
 				mStart := mb0 * mr
 				mLimit := min(mb1*mr, M)
 				for m := mStart; m < mLimit; m++ {
 					rowSlice := cfg.Out[m*N+nStart+colRangeStart : m*N+nStart+colRangeEnd]
-					cfg.ActFn(rowSlice, rowSlice)
+					if cfg.ActFn != nil {
+						cfg.ActFn(rowSlice, rowSlice)
+					}
+					if cfg.TilePostFn != nil {
+						cfg.TilePostFn(rowSlice, m, nStart+colRangeStart)
+					}
 				}
 			}
 		}

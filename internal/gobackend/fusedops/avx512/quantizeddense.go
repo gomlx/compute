@@ -410,9 +410,14 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 				)
 				copy(cfg.Out[nStart+colOff:nStart+colOff+validCols], outTail[:validCols])
 			}
-			if cfg.ActFn != nil && colRangeStart < colRangeEnd {
+			if (cfg.ActFn != nil || cfg.TilePostFn != nil) && colRangeStart < colRangeEnd {
 				rowSlice := cfg.Out[nStart+colRangeStart : nStart+colRangeEnd]
-				cfg.ActFn(rowSlice, rowSlice)
+				if cfg.ActFn != nil {
+					cfg.ActFn(rowSlice, rowSlice)
+				}
+				if cfg.TilePostFn != nil {
+					cfg.TilePostFn(rowSlice, 0, nStart+colRangeStart)
+				}
 			}
 			return
 		}
@@ -496,13 +501,18 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 				}
 			}
 
-			// Apply elementwise fused activation while Out[mb0*mr..mb1*mr, colRangeStart..colRangeEnd] is hot in L2.
-			if cfg.ActFn != nil && colRangeStart < colRangeEnd {
+			// Apply elementwise fused activation / post-op while Out[mb0*mr..mb1*mr, colRangeStart..colRangeEnd] is hot in L2.
+			if (cfg.ActFn != nil || cfg.TilePostFn != nil) && colRangeStart < colRangeEnd {
 				mStart := mb0 * mr
 				mLimit := min(mb1*mr, M)
 				for m := mStart; m < mLimit; m++ {
 					rowSlice := cfg.Out[m*N+nStart+colRangeStart : m*N+nStart+colRangeEnd]
-					cfg.ActFn(rowSlice, rowSlice)
+					if cfg.ActFn != nil {
+						cfg.ActFn(rowSlice, rowSlice)
+					}
+					if cfg.TilePostFn != nil {
+						cfg.TilePostFn(rowSlice, m, nStart+colRangeStart)
+					}
 				}
 			}
 		}

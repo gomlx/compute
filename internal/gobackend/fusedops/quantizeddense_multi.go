@@ -99,14 +99,42 @@ type nodeFusedMultiQuantizedDense struct {
 	quadsPerSubBlk int
 	q8KSuperBlocks bool
 	floatDType     dtypes.DType
+	gatedMul       bool // true when fused with Mul(sib0, sib1) -> single output
 	siblings       []multiQDSibling
 	slotToTarget   map[int]multiQDSlotTarget
 }
 
 var (
-	_ gobackend.ConditionalConstantCacheNodeData = (*nodeFusedMultiQuantizedDense)(nil)
-	_ gobackend.RecomputableNodeData             = (*nodeFusedMultiQuantizedDense)(nil)
+	_ gobackend.ConditionalConstantCacheNodeData        = (*nodeFusedMultiQuantizedDense)(nil)
+	_ gobackend.RecomputableNodeData                    = (*nodeFusedMultiQuantizedDense)(nil)
+	_ gobackend.FusedMultiQuantizedDenseGatedMulTarget  = (*nodeFusedMultiQuantizedDense)(nil)
 )
+
+// TryFuseGatedMul implements gobackend.FusedMultiQuantizedDenseGatedMulTarget to fold
+// Mul(sib0, sib1) (e.g. SwiGLU/GeGLU) into a 2-sibling FusedMultiQuantizedDense node.
+func (d *nodeFusedMultiQuantizedDense) TryFuseGatedMul() bool {
+	if d == nil || d.gatedMul || len(d.siblings) != 2 {
+		return false
+	}
+	if d.siblings[0].N != d.siblings[1].N || d.siblings[0].N <= 0 {
+		return false
+	}
+	switch d.floatDType {
+	case dtypes.Float32, dtypes.Float16, dtypes.BFloat16:
+	default:
+		return false
+	}
+	d.gatedMul = true
+	return true
+}
+
+var mulFloat32SlicesFn = mulFloat32SlicesScalar
+
+func mulFloat32SlicesScalar(dst, a, b []float32) {
+	for i := range dst {
+		dst[i] = a[i] * b[i]
+	}
+}
 
 func buildFusedMultiQuantizedDenseData(siblings []*gobackend.Node, sibInputBases []int) any {
 	if len(siblings) < 2 || len(sibInputBases) != len(siblings) {
@@ -284,7 +312,11 @@ func execFusedMultiQuantizedDense(
 	data := node.Data.(*nodeFusedMultiQuantizedDense)
 	xBuf := inputs[0]
 	numSibs := len(data.siblings)
-	outputs := make([]*gobackend.Buffer, numSibs)
+	numOuts := numSibs
+	if data.gatedMul {
+		numOuts = 1
+	}
+	outputs := make([]*gobackend.Buffer, numOuts)
 
 	releaseOutputs := func(count int) {
 		for i := range count {
@@ -296,7 +328,8 @@ func execFusedMultiQuantizedDense(
 
 	allEmpty := true
 	xShape := xBuf.RawShape
-	for i, sib := range data.siblings {
+	for i := range numOuts {
+		sib := data.siblings[i]
 		outShape := node.MultiOutputsShapes[i]
 		if outShape.IsDynamic() {
 			dims := make([]int, len(xShape.Dimensions))
@@ -329,13 +362,13 @@ func execFusedMultiQuantizedDense(
 	// Quantize shared activation input x ONCE into canonical (qx, dxPairs).
 	qxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Int8, M, kPadded))
 	if err != nil {
-		releaseOutputs(numSibs)
+		releaseOutputs(numOuts)
 		return nil, err
 	}
 	defer backend.PutBuffer(qxBuf)
 	dxBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, M, numSubBlocks*2))
 	if err != nil {
-		releaseOutputs(numSibs)
+		releaseOutputs(numOuts)
 		return nil, err
 	}
 	defer backend.PutBuffer(dxBuf)
@@ -345,7 +378,7 @@ func execFusedMultiQuantizedDense(
 
 	xF32, releaseX, err := bufferToFloat32Slice(backend, xBuf)
 	if err != nil {
-		releaseOutputs(numSibs)
+		releaseOutputs(numOuts)
 		return nil, err
 	}
 	if data.scheme == compute.QuantGGML {
@@ -409,16 +442,18 @@ func execFusedMultiQuantizedDense(
 	groupOffsets[0] = 0
 	for i := range numSibs {
 		sib := &data.siblings[i]
-		if outputs[i].RawShape.DType == dtypes.Float32 {
-			outF32s[i] = outputs[i].Flat.([]float32)
-		} else {
-			tmpBuf, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, M, sib.N))
-			if bErr != nil {
-				releaseOutputs(numSibs)
-				return nil, bErr
+		if !data.gatedMul {
+			if outputs[i].RawShape.DType == dtypes.Float32 {
+				outF32s[i] = outputs[i].Flat.([]float32)
+			} else {
+				tmpBuf, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, M, sib.N))
+				if bErr != nil {
+					releaseOutputs(numOuts)
+					return nil, bErr
+				}
+				tmpOutBufs[i] = tmpBuf
+				outF32s[i] = tmpBuf.Flat.([]float32)
 			}
-			tmpOutBufs[i] = tmpBuf
-			outF32s[i] = tmpBuf.Flat.([]float32)
 		}
 
 		var bBuf *gobackend.Buffer
@@ -428,7 +463,7 @@ func execFusedMultiQuantizedDense(
 		if bBuf != nil || sib.origData.biasConstantData != nil {
 			bf, rel, bErr := resolveCachedFloat32Slice(backend, bBuf, sib.origData.biasConstantData)
 			if bErr != nil {
-				releaseOutputs(numSibs)
+				releaseOutputs(numOuts)
 				return nil, bErr
 			}
 			biasF32s[i] = bf
@@ -480,7 +515,7 @@ func execFusedMultiQuantizedDense(
 					return p
 				})
 				if buildErr != nil {
-					releaseOutputs(numSibs)
+					releaseOutputs(numOuts)
 					return nil, buildErr
 				}
 				if cachedPanels[i] != nil {
@@ -493,10 +528,238 @@ func execFusedMultiQuantizedDense(
 		groupOffsets[i+1] = groupOffsets[i] + sib.numGroups
 	}
 
-	totalGroups := groupOffsets[numSibs]
 	halfConv := gobackend.ActiveHalfSliceConverters()
+
+	// Fused gated-FFN path: Mul(sib0, sib1) -> single output outputs[0].
+	// Eliminates intermediate [M, N] allocation and DRAM round-trips for SwiGLU/GeGLU.
+	if data.gatedMul {
+		sib0 := &data.siblings[0]
+		sib1 := &data.siblings[1]
+		N := sib0.N
+		numGroups := sib0.numGroups
+		outDType := outputs[0].RawShape.DType
+		canFuseInWave := (actFns[0] != nil || sib0.activation.Type == compute.ActivationNone) &&
+			(actFns[1] != nil || sib1.activation.Type == compute.ActivationNone)
+
+		// Fast L3-friendly fused path for cached prefill (M > 6):
+		//   1. Compute ALL M rows of gate_proj (with fused activation) first so its entire weight
+		//      matrix stays L3-resident across all M-slabs without colliding with up_proj.
+		//   2. Compute ALL M rows of up_proj via full DispatchQuantizedPanelGEMM with TilePostFn
+		//      multiplying upRow into gateF32 (and converting to F16/BF16) right inside the L2-hot
+		//      mcBlocks tile epilogue — zero standalone Mul op, zero extra barrier, zero TLB thrash.
+		if allCached && canFuseInWave && M > 6 && numGroups > 1 && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			var gateF32 []float32
+			if outDType == dtypes.Float32 {
+				gateF32 = outputs[0].Flat.([]float32)
+			} else {
+				tmpBuf, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, M, N))
+				if bErr != nil {
+					releaseOutputs(numOuts)
+					return nil, bErr
+				}
+				tmpOutBufs[0] = tmpBuf
+				gateF32 = tmpBuf.Flat.([]float32)
+			}
+			tmpUpBuf, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, M, N))
+			if bErr != nil {
+				releaseOutputs(numOuts)
+				return nil, bErr
+			}
+			tmpOutBufs[1] = tmpUpBuf
+			upF32 := tmpUpBuf.Flat.([]float32)
+
+			// Pass 1: full gate_proj with fused activation (100% L3-resident).
+			var bias0, bias1 []float32
+			if biasF32s[0] != nil {
+				bias0 = biasF32s[0][:N]
+			}
+			if biasF32s[1] != nil {
+				bias1 = biasF32s[1][:N]
+			}
+			cfg0 := QuantizedPanelGEMMConfig{
+				Backend:        backend,
+				Qx:             qx,
+				DxPairs:        dxPairs,
+				Panel:          cachedPanels[0],
+				Bias:           bias0,
+				Out:            gateF32,
+				M:              M,
+				N:              N,
+				NStart:         0,
+				ChunkCols:      N,
+				KPadded:        kPadded,
+				NumSubBlocks:   numSubBlocks,
+				QuadsPerSubBlk: quadsPerSubBlk,
+				Format:         sib0.panelFmt,
+				SymOffset:      sib0.symOffset,
+				WideUnsigned:   sib0.wideUnsigned,
+				ActFn:          actFns[0],
+			}
+			dispatchQuantizedPanelGEMM(&cfg0)
+
+			// Pass 2: full up_proj with L2-hot TilePostFn multiplying into gateF32.
+			var postFn func(upRow []float32, m, colStart int)
+			switch outDType {
+			case dtypes.Float32:
+				postFn = func(upRow []float32, m, colStart int) {
+					off := m*N + colStart
+					gRow := gateF32[off : off+len(upRow)]
+					mulFloat32SlicesFn(gRow, gRow, upRow)
+				}
+			case dtypes.Float16:
+				outF16 := outputs[0].Flat.([]float16.Float16)
+				postFn = func(upRow []float32, m, colStart int) {
+					off := m*N + colStart
+					gRow := gateF32[off : off+len(upRow)]
+					mulFloat32SlicesFn(gRow, gRow, upRow)
+					halfConv.Float32ToFloat16(outF16[off:off+len(upRow)], gRow)
+				}
+			case dtypes.BFloat16:
+				outBF16 := outputs[0].Flat.([]bfloat16.BFloat16)
+				postFn = func(upRow []float32, m, colStart int) {
+					off := m*N + colStart
+					gRow := gateF32[off : off+len(upRow)]
+					mulFloat32SlicesFn(gRow, gRow, upRow)
+					halfConv.Float32ToBFloat16(outBF16[off:off+len(upRow)], gRow)
+				}
+			default:
+				releaseOutputs(numOuts)
+				return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedMultiQuantizedDense: unsupported output DType %s", outDType)
+			}
+
+			cfg1 := QuantizedPanelGEMMConfig{
+				Backend:        backend,
+				Qx:             qx,
+				DxPairs:        dxPairs,
+				Panel:          cachedPanels[1],
+				Bias:           bias1,
+				Out:            upF32,
+				M:              M,
+				N:              N,
+				NStart:         0,
+				ChunkCols:      N,
+				KPadded:        kPadded,
+				NumSubBlocks:   numSubBlocks,
+				QuadsPerSubBlk: quadsPerSubBlk,
+				Format:         sib1.panelFmt,
+				SymOffset:      sib1.symOffset,
+				WideUnsigned:   sib1.wideUnsigned,
+				ActFn:          actFns[1],
+				TilePostFn:     postFn,
+			}
+			dispatchQuantizedPanelGEMM(&cfg1)
+			return outputs, nil
+		}
+
+		// Allocate Float32 staging buffers for decode (M <= 6) or fallback paths.
+		if outDType == dtypes.Float32 {
+			outF32s[0] = outputs[0].Flat.([]float32)
+		} else {
+			tmpBuf, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, M, N))
+			if bErr != nil {
+				releaseOutputs(numOuts)
+				return nil, bErr
+			}
+			tmpOutBufs[0] = tmpBuf
+			outF32s[0] = tmpBuf.Flat.([]float32)
+		}
+		tmpUpBuf, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, M, N))
+		if bErr != nil {
+			releaseOutputs(numOuts)
+			return nil, bErr
+		}
+		tmpOutBufs[1] = tmpUpBuf
+		outF32s[1] = tmpUpBuf.Flat.([]float32)
+
+		// Decode M <= 6 fast path: single unified parallel wave where each worker streams
+		// its contiguous [strip0, strip1) range of gate_proj, then up_proj, then multiplies
+		// in-place while L1d-hot (zero extra barrier, zero worker asymmetry).
+		if allCached && canFuseInWave && M <= 6 && numGroups > 1 && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+			maxWorkers := 0
+			if M == 1 {
+				maxWorkers = backend.DRAMWorkers(len(cachedPanels[0]) + len(cachedPanels[1]))
+			}
+			backend.Scheduler.ParallelizeChunksUpTo(numGroups, 1, maxWorkers, func(gStart, gEnd int) {
+				strip0 := gStart * 2
+				strip1 := min(gEnd*2, sib0.numStrips)
+				colStart := strip0 * QuantizedPanelStripCols
+				cols := min(strip1*QuantizedPanelStripCols, N) - colStart
+
+				var bias0, bias1 []float32
+				if biasF32s[0] != nil {
+					bias0 = biasF32s[0][colStart : colStart+cols]
+				}
+				if biasF32s[1] != nil {
+					bias1 = biasF32s[1][colStart : colStart+cols]
+				}
+				cfg0 := QuantizedPanelGEMMConfig{
+					Backend:        nil,
+					Qx:             qx,
+					DxPairs:        dxPairs,
+					Panel:          cachedPanels[0][strip0*sib0.stripBytes : strip1*sib0.stripBytes],
+					Bias:           bias0,
+					Out:            outF32s[0],
+					M:              M,
+					N:              N,
+					NStart:         colStart,
+					ChunkCols:      cols,
+					KPadded:        kPadded,
+					NumSubBlocks:   numSubBlocks,
+					QuadsPerSubBlk: quadsPerSubBlk,
+					Format:         sib0.panelFmt,
+					SymOffset:      sib0.symOffset,
+					WideUnsigned:   sib0.wideUnsigned,
+					ActFn:          actFns[0],
+				}
+				dispatchQuantizedPanelGEMM(&cfg0)
+
+				cfg1 := QuantizedPanelGEMMConfig{
+					Backend:        nil,
+					Qx:             qx,
+					DxPairs:        dxPairs,
+					Panel:          cachedPanels[1][strip0*sib1.stripBytes : strip1*sib1.stripBytes],
+					Bias:           bias1,
+					Out:            outF32s[1],
+					M:              M,
+					N:              N,
+					NStart:         colStart,
+					ChunkCols:      cols,
+					KPadded:        kPadded,
+					NumSubBlocks:   numSubBlocks,
+					QuadsPerSubBlk: quadsPerSubBlk,
+					Format:         sib1.panelFmt,
+					SymOffset:      sib1.symOffset,
+					WideUnsigned:   sib1.wideUnsigned,
+					ActFn:          actFns[1],
+				}
+				dispatchQuantizedPanelGEMM(&cfg1)
+
+				for m := range M {
+					off := m*N + colStart
+					mulFloat32SlicesFn(outF32s[0][off:off+cols], outF32s[0][off:off+cols], outF32s[1][off:off+cols])
+				}
+				switch outDType {
+				case dtypes.Float16:
+					dst := outputs[0].Flat.([]float16.Float16)
+					for m := range M {
+						off := m*N + colStart
+						halfConv.Float32ToFloat16(dst[off:off+cols], outF32s[0][off:off+cols])
+					}
+				case dtypes.BFloat16:
+					dst := outputs[0].Flat.([]bfloat16.BFloat16)
+					for m := range M {
+						off := m*N + colStart
+						halfConv.Float32ToBFloat16(dst[off:off+cols], outF32s[0][off:off+cols])
+					}
+				}
+			})
+			return outputs, nil
+		}
+	}
+
+	totalGroups := groupOffsets[numSibs]
 	convertedInWave := false
-	if allCached && M <= 6 && totalGroups > 1 && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+	if !data.gatedMul && allCached && M <= 6 && totalGroups > 1 && backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
 		// Single unified parallel wave across all siblings' 32-column strip groups (1 barrier total!).
 		// For M == 1 (purely DRAM-bound decode), cap workers to DRAMWorkers so extra cores do not
 		// add barrier/CCD contention past memory saturation.
@@ -614,7 +877,7 @@ func execFusedMultiQuantizedDense(
 			maxStrips := (colChunk + QuantizedPanelStripCols - 1) / QuantizedPanelStripCols
 			panelBuf, pErr := backend.GetBuffer(shapes.Make(dtypes.Uint8, maxStrips*sib.stripBytes))
 			if pErr != nil {
-				releaseOutputs(numSibs)
+				releaseOutputs(numOuts)
 				return nil, pErr
 			}
 			panel := panelBuf.Flat.([]uint8)
@@ -661,7 +924,7 @@ func execFusedMultiQuantizedDense(
 				wScales, releaseWScale, sErr := resolveCachedFloat32Slice(backend, wScaleBuf, sib.origData.wScaleConstantData)
 				if sErr != nil {
 					backend.PutBuffer(panelBuf)
-					releaseOutputs(numSibs)
+					releaseOutputs(numOuts)
 					return nil, sErr
 				}
 				var wZPF32 []float32
@@ -676,7 +939,7 @@ func execFusedMultiQuantizedDense(
 					if zErr != nil {
 						releaseWScale()
 						backend.PutBuffer(panelBuf)
-						releaseOutputs(numSibs)
+						releaseOutputs(numOuts)
 						return nil, zErr
 					}
 				}
@@ -724,12 +987,17 @@ func execFusedMultiQuantizedDense(
 		}
 	}
 
-	// Post-process any non-tile-fused activations and half-precision output conversions.
+	// Post-process any non-tile-fused activations, fallback gated multiply, and half-precision conversions.
 	for i := range numSibs {
 		sib := &data.siblings[i]
 		if actFns[i] == nil && sib.activation.Type != compute.ActivationNone {
 			applyActivationConfigFloat32(backend, sib.activation, outF32s[i])
 		}
+	}
+	if data.gatedMul {
+		mulFloat32SlicesFn(outF32s[0], outF32s[0], outF32s[1])
+	}
+	for i := range numOuts {
 		if convertedInWave {
 			continue
 		}
@@ -740,7 +1008,7 @@ func execFusedMultiQuantizedDense(
 		case dtypes.BFloat16:
 			convertFloat32SliceToBFloat16(backend, outF32s[i], outputs[i].Flat.([]bfloat16.BFloat16))
 		default:
-			releaseOutputs(numSibs)
+			releaseOutputs(numOuts)
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedMultiQuantizedDense: unsupported output DType %s", outputs[i].RawShape.DType)
 		}
 	}

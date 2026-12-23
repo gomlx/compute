@@ -345,14 +345,19 @@ func runQuantizedRowRangeNEON(cfg *gobackend.QuantizedPanelGEMMConfig, mRangeSta
 			}
 		}
 
-		if cfg.ActFn != nil && colRangeStart < colRangeEnd {
-			if nStart == 0 && colRangeStart == 0 && colRangeEnd == N {
+		if (cfg.ActFn != nil || cfg.TilePostFn != nil) && colRangeStart < colRangeEnd {
+			if cfg.TilePostFn == nil && nStart == 0 && colRangeStart == 0 && colRangeEnd == N {
 				span := cfg.Out[mStart*N : mLimit*N]
 				cfg.ActFn(span, span)
 			} else {
 				for m := mStart; m < mLimit; m++ {
 					rowSlice := cfg.Out[m*N+nStart+colRangeStart : m*N+nStart+colRangeEnd]
-					cfg.ActFn(rowSlice, rowSlice)
+					if cfg.ActFn != nil {
+						cfg.ActFn(rowSlice, rowSlice)
+					}
+					if cfg.TilePostFn != nil {
+						cfg.TilePostFn(rowSlice, m, nStart+colRangeStart)
+					}
 				}
 			}
 		}
