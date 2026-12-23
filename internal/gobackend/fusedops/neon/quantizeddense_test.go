@@ -524,3 +524,65 @@ func TestQuantizedPanelGEMMNEON_CompactFormats(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkQuantizedPanelQ4KNEON(b *testing.B) {
+	if !gobackend.IsNEONAllowed || !gobackend.IsARM64DotProdAllowed {
+		b.Skip("ARM64 NEON DotProd not supported or allowed on this host")
+	}
+	beIface, err := gobackend.New("")
+	if err != nil {
+		b.Fatalf("gobackend.New: %+v", err)
+	}
+	be := beIface.(*gobackend.Backend)
+	defer be.Finalize()
+
+	makeBenchData := func(M, K, N int) (qx []int8, dxPairs []float32, panel []uint8, out []float32) {
+		numSubBlocks := K / 32
+		numSuperBlocks := K / 256
+		qx = make([]int8, M*K)
+		for i := range qx {
+			qx[i] = int8((i*17+3)%251 - 125)
+		}
+		dxPairs = make([]float32, M*numSubBlocks*2)
+		for i := range M * numSubBlocks {
+			dxPairs[2*i] = 0.02
+			dxPairs[2*i+1] = 0.15
+		}
+		numStrips := (N + 15) / 16
+		stripBytes := numSuperBlocks * 2304
+		panel = make([]uint8, numStrips*stripBytes)
+		for i := range panel {
+			panel[i] = uint8((i*31 + 7) & 0xFF)
+		}
+		out = make([]float32, M*N)
+		return
+	}
+
+	prefillCases := []struct {
+		name    string
+		M, K, N int
+	}{
+		{"Prefill_M166_K6656_N19968", 166, 6656, 19968},
+		{"Prefill_M166_K19968_N6656", 166, 19968, 6656},
+		{"Prefill_M512_K6656_N19968", 512, 6656, 19968},
+	}
+	for _, tc := range prefillCases {
+		b.Run(tc.name, func(b *testing.B) {
+			qx, dxPairs, panel, out := makeBenchData(tc.M, tc.K, tc.N)
+			cfg := gobackend.QuantizedPanelGEMMConfig{
+				Backend: be, Qx: qx, DxPairs: dxPairs, Panel: panel, Out: out,
+				M: tc.M, N: tc.N, NStart: 0, ChunkCols: tc.N, KPadded: tc.K,
+				NumSubBlocks: tc.K / 32, QuadsPerSubBlk: 8,
+				Format: gobackend.QuantizedPanelQ4K,
+			}
+			DispatchQuantizedPanelGEMMNEON(&cfg)
+			b.ResetTimer()
+			for b.Loop() {
+				DispatchQuantizedPanelGEMMNEON(&cfg)
+			}
+			elapsed := b.Elapsed().Seconds()
+			ops := 2.0 * float64(tc.M) * float64(tc.K) * float64(tc.N) * float64(b.N)
+			b.ReportMetric(ops/elapsed/1e9, "GOPS/s")
+		})
+	}
+}

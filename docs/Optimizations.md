@@ -1316,6 +1316,20 @@ Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4
 - **Results (`BenchmarkQuantizedPanelQ4KAVX2`, `GOMLX_GO_SIMD_AVX512=0`, Ryzen 9 9950X3D)**:
   - `Prefill_M166_K6656_N19968`: `13.21 ms` (`3,341 GOPS/s`) → **`12.01 ms` (`3,673 GOPS/s`, `+10.0%`)**
   - `Prefill_M512_K6656_N19968`: `40.89 ms` (`3,328 GOPS/s`) → **`36.96 ms` (`3,682 GOPS/s`, `+10.6%`)**
+  - Verified on native AVX2 Intel Core i9-12900K (`wallabi`): `Prefill_M166_K6656_N19968` **`1,926 GOPS/s`**, `Prefill_M512_K6656_N19968` **`1,968 GOPS/s`**.
+
+### Step 5: ARM64 NEON Q4_K Super-Block Int32 `3x16` Prefill Kernel (+ AVX2 Header Prefetch Consistency & Weight Unpacking Analysis)
+- **Bottleneck**:
+  - `quantizedPanelKernel3x16Q4KNEONAsm` (`fusedops/neon/quantizeddense_arm64.s`) still converted all 12 `int32` sub-block dot accumulators (`SCVTF_4S`), loaded FP16 `d`/`dmin` (`LOAD_F16x16_28`), and scaled by `dx` 8 times per 256-K super-block (even though `quantizedPanelKernel1x16Q4KNEONAsm` already used `MLA_4S` super-block `int32` accumulation).
+  - Also investigated cold-start `writeStripSuperBlockQ4K` (`24.08s` CPU in `swebench` Example 1): benchmarking `unpackGGMLWeightStrips` on `[19968, 3744]` Q4_K (`74.76 MB`) measured **`41.6–42.4 GB/s`** (`1.77 ms` per matrix, `~0.35–0.75s` one-time cold start across all `14.91 GB` weights including page faults, zero impact on warm examples). Left unchanged as it is already memory-bandwidth bound.
+- **Changes**:
+  - Rewrote `quantizedPanelKernel3x16Q4KNEONAsm` (`$192-80` `NO_LOCAL_POINTERS` L1d frame for the 3×16 float32 output accumulators): `V4..V15` stay live in registers holding the 3×16 `int32` `sumScDot` accumulators across all 8 sub-blocks via `MLA_4S`, with zero stack traffic inside the 8 sub-blocks. After all 8 sub-blocks, `sumScDot` is converted and scaled by `dx*d` once, then `V4..V15` are reused to accumulate `sumM` (loading 2 `dxPair`s per row at once via `VLD1.P 16`) and subtracted once with `dmin`.
+  - Updated `quantizedPanelKernel1x16Q4KAVX2Asm` super-block header `PREFETCHNTA` offsets from `+0/+512..+704 B` to `+1536..+1728 B` for consistency with `AVX2_1x16_U4_PAIR_STEP` and AVX-512.
+  - Added `BenchmarkQuantizedPanelQ4KNEON` (`fusedops/neon/quantizeddense_test.go`).
+- **Results (`BenchmarkQuantizedPanelQ4KNEON`, `GOMLX_GO_SIMD_SME=0`, Apple M6 Mini `pea`, median of 3×1s sustained runs)**:
+  - `Prefill_M166_K6656_N19968`: `40.20 ms` (`1,098 GOPS/s`) → **`33.87 ms` (`1,303 GOPS/s`, `+18.7%`)**
+  - `Prefill_M166_K19968_N6656`: `41.21 ms` (`1,071 GOPS/s`) → **`35.54 ms` (`1,241 GOPS/s`, `+15.9%`)**
+  - `Prefill_M512_K6656_N19968`: `123.39 ms` (`1,103 GOPS/s`) → **`104.42 ms` (`1,303 GOPS/s`, `+18.1%`)**
 
 
 
