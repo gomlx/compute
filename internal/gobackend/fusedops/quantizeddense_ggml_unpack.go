@@ -5,14 +5,17 @@ package fusedops
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 	"unsafe"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/activations"
 	"github.com/gomlx/compute/shapes"
+	"github.com/pkg/errors"
 )
 
 const (
@@ -101,6 +104,7 @@ func execQuantizedDenseGGMLPanel(
 	M, K, N int,
 	wType compute.GGMLQuantType,
 	inTileAct activations.KernelFn[float32],
+	tilePostFn func(tileRow []float32, m, colStart int),
 ) (bool, error) {
 	if M < quantizedPanelMinM || K == 0 || N == 0 {
 		return false, nil
@@ -150,12 +154,9 @@ func execQuantizedDenseGGMLPanel(
 		qx, dxPairs, releaseAct, err = actShareGroup.acquire(
 			backend, xBuf, M, mPadded*K, mPadded*numSubBlocks*2,
 			func(qxDst []int8, dxDst []float32) error {
-				xF32, releaseX, convErr := bufferToFloat32Slice(backend, xBuf)
-				if convErr != nil {
-					return convErr
+				if err := quantizeGGMLPanelActivationsFromBuffer(backend, xBuf, qxDst, dxDst, M, K, subBlockSize, q8KSuperBlocks); err != nil {
+					return err
 				}
-				defer releaseX()
-				quantizeGGMLPanelActivations(backend, xF32, qxDst, dxDst, M, K, subBlockSize, q8KSuperBlocks)
 				if mPadded > M {
 					clear(qxDst[M*K : mPadded*K])
 					clear(dxDst[M*numSubBlocks*2 : mPadded*numSubBlocks*2])
@@ -206,6 +207,7 @@ func execQuantizedDenseGGMLPanel(
 			SymOffset:      symOffset,
 			WideUnsigned:   wideUnsigned,
 			ActFn:          inTileAct,
+			TilePostFn:     tilePostFn,
 		}
 		dispatchQuantizedPanelGEMM(&cfg)
 		return true, nil
@@ -254,10 +256,84 @@ func execQuantizedDenseGGMLPanel(
 			SymOffset:      symOffset,
 			WideUnsigned:   wideUnsigned,
 			ActFn:          inTileAct,
+			TilePostFn:     tilePostFn,
 		}
 		dispatchQuantizedPanelGEMM(&cfg)
 	}
 	return true, nil
+}
+
+const (
+	quantActHalfChunkElems       = 4096  // 16 KiB float32 chunk (multiple of 256 and 32); 100% L1D-resident.
+	quantActHalfMinParallelElems = 65536 // Avoid waking worker threads for tiny decode inputs (e.g. 5×6656).
+)
+
+var quantActHalfChunkPool = sync.Pool{
+	New: func() any {
+		return new([quantActHalfChunkElems]float32)
+	},
+}
+
+// quantizeGGMLPanelActivationsFromBuffer quantizes Float32, Float16, or BFloat16 activations directly
+// into canonical (qx, dxPairs). For Float16/BFloat16 inputs, each worker converts and quantizes rows
+// in L1D-resident 16 KiB chunks in a single parallel wave, eliminating the full [M, K] Float32 temp
+// buffer allocation, DRAM round-trip, and extra scheduler barrier.
+func quantizeGGMLPanelActivationsFromBuffer(
+	backend *gobackend.Backend,
+	xBuf *gobackend.Buffer,
+	qx []int8,
+	dxPairs []float32,
+	M, K, subBlockSize int,
+	q8KSuperBlocks bool,
+) error {
+	switch xBuf.RawShape.DType {
+	case dtypes.Float32:
+		quantizeGGMLPanelActivations(backend, xBuf.Flat.([]float32), qx, dxPairs, M, K, subBlockSize, q8KSuperBlocks)
+		return nil
+	case dtypes.Float16:
+		return quantizeGGMLPanelHalfActivations(backend, xBuf.Flat.([]float16.Float16), gobackend.ActiveHalfSliceConverters().Float16ToFloat32, qx, dxPairs, M, K, subBlockSize, q8KSuperBlocks)
+	case dtypes.BFloat16:
+		return quantizeGGMLPanelHalfActivations(backend, xBuf.Flat.([]bfloat16.BFloat16), gobackend.ActiveHalfSliceConverters().BFloat16ToFloat32, qx, dxPairs, M, K, subBlockSize, q8KSuperBlocks)
+	default:
+		return errors.Errorf("expected float buffer (Float32/Float16/BFloat16), got %s", xBuf.RawShape.DType)
+	}
+}
+
+func quantizeGGMLPanelHalfActivations[T float16.Float16 | bfloat16.BFloat16](
+	backend *gobackend.Backend,
+	src []T,
+	toF32 func([]float32, []T),
+	qx []int8,
+	dxPairs []float32,
+	M, K, subBlockSize int,
+	q8KSuperBlocks bool,
+) error {
+	fn := quantizeGGMLPanelActivationsScalar
+	if archFn := gobackend.GetQuantizeGGMLActivationsArchDispatcher(); archFn != nil {
+		fn = archFn
+	}
+	numSubBlocks := K / subBlockSize
+	runRows := func(mStart, mEnd int) {
+		chunkArr := quantActHalfChunkPool.Get().(*[quantActHalfChunkElems]float32)
+		defer quantActHalfChunkPool.Put(chunkArr)
+		chunkF32 := chunkArr[:]
+		for m := mStart; m < mEnd; m++ {
+			rowOff := m * K
+			dRowOff := m * numSubBlocks * 2
+			for k0 := 0; k0 < K; k0 += quantActHalfChunkElems {
+				ck := min(quantActHalfChunkElems, K-k0)
+				toF32(chunkF32[:ck], src[rowOff+k0:rowOff+k0+ck])
+				fn(chunkF32[:ck], qx[rowOff+k0:rowOff+k0+ck], dxPairs[dRowOff+(k0/subBlockSize)*2:], 0, 1, ck, subBlockSize, q8KSuperBlocks)
+			}
+		}
+	}
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() &&
+		M*K >= quantActHalfMinParallelElems && M > 1 {
+		backend.Scheduler.ParallelizeChunks(M, 1, runRows)
+	} else {
+		runRows(0, M)
+	}
+	return nil
 }
 
 func quantizeGGMLPanelActivations(

@@ -1437,6 +1437,26 @@ CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottleneck
 - **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
   - **Decode**: `7.27 tok/s` (`23.5s`) → **`7.43 tok/s` (`23.0s`, `+2.2%` step gain, `+15.7%` cumulative over baseline `6.42 tok/s`, `+11.6%` faster than Ollama `6.66 tok/s`, Total Wall `25.0s` vs Ollama `30.7s`)**.
 
+### Step 6: L1-Hot Streaming Half-Precision → Q8_K/Q8_0 Activation Quantization & In-Tile Half Output Conversion in `FusedQuantizedDense`
+- **Bottleneck**:
+  - Post-Step-5 profiling of `swebench -n=3` showed `FusedQuantizedDense` (`Float16` in/out) spent **`11.14s` CPU in `float16ToFloat32AVX512Asm`** (`7.85s` in `ParallelConvertSlice[F16→F32]`) and **`4.78s` CPU in `float32ToFloat16AVX512Asm`** (`3.62s` in `ParallelConvertSlice[F32→F16]`).
+  - Both `execQuantizedDenseGGMLPanel` and `execFusedMultiQuantizedDense` allocated a full `[M, K]` Float32 buffer (up to `80 MB` for `[1024, 19968]` `down_proj` prefill), ran a separate `ParallelConvertSlice` pass across DRAM, and then ran a second parallel wave reading that Float32 buffer back from DRAM to quantize into `(qx, dxPairs)`.
+  - Single `execFusedQuantizedDense` (`down_proj`, `O_proj`, `lm_head`, `fc`) and the `M > 6` prefill branch of `execFusedMultiQuantizedDense` (`QKV+gate`) wrote full `[M, N]` Float32 outputs to DRAM and then ran a separate trailing `ParallelConvertSlice[F32→F16/BF16]` pass instead of converting tiles inline while L1/L2-hot via `QuantizedPanelGEMMConfig.TilePostFn`.
+- **Changes**:
+  - Added `quantizeGGMLPanelActivationsFromBuffer` + `quantizeGGMLPanelHalfActivations` in `internal/gobackend/fusedops/quantizeddense_ggml_unpack.go` using pooled L1D-resident `4096`-float (`16 KiB`) chunks (`quantActHalfChunkPool`, `sync.Pool`) to convert (`ActiveHalfSliceConverters()`) and quantize (`GetQuantizeGGMLActivationsArchDispatcher()` / scalar) `Float16`/`BFloat16` rows directly into `(qx, dxPairs)` in a single wave (parallelizing for `M*K >= 65536 && M > 1` so tiny decode inputs like `5×6656` avoid worker wakeups). Wired into both `execQuantizedDenseGGMLPanel` and `execFusedMultiQuantizedDense`.
+  - Added `makeHalfTilePostFn` in `internal/gobackend/fusedops/quantizeddense.go` and wired `TilePostFn` through `execQuantizedDenseGGMLCore` / `execQuantizedDenseGGMLPanel` and the `M > 6` non-gated prefill branch of `execFusedMultiQuantizedDense` (`quantizeddense_multi.go`), converting each L1/L2-hot Float32 output tile directly to `Float16`/`BFloat16` across AVX-512, AVX2, ARM64 NEON/SME, and scalar fallback without a trailing DRAM pass.
+  - Added bit-exact unit tests (`TestFusedQuantizedDenseHalfFusedActAndOut`, covering `F16`/`BF16`, `Q4_K`/`Q8_0`, single/multi, bias/SiLU) and `BenchmarkFusedQuantizedDenseHalfFused` in `quantizeddense_half_test.go`.
+- **Microbenchmark Results (`BenchmarkFusedQuantizedDenseHalfFused`, Ryzen 9 9950X3D)**:
+  - `Prefill_F16_Q4K_M1024_K19968_N6656`: `34.97 ms` → **`31.36 ms`** (`+11.5%` faster; `29.33–31.36 ms`, `56 → 40 allocs`).
+  - `Prefill_F16_Q4K_M1024_K6656_N4096`: `7.67 ms` → **`7.27 ms`** (`+5.5%` faster; `6.85–7.27 ms`, `57 → 42 allocs`).
+  - `Decode_F16_Q4K_M5_K6656_N6656`: `158.3 µs` (`36 allocs`) → **`142.8 µs` (`26 allocs`, `+10.8%` faster)**.
+- **End-to-End Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **`swebench -n=3`**: Prefill `171.87 →` **`179.31 tok/s`** (`10.9s → 10.4s`, `+4.3%`, **`2.42×` faster than Ollama `74.03 tok/s`**), Decode `8.66 →` **`8.78 tok/s`** (`29.3s → 28.9s`, `CPUTime/tok=899.7 ms`, `+10.0%` over baseline `7.98 tok/s`, **`+13.7%` faster than Ollama `7.72 tok/s`**), Total `39.4s`.
+  - **`dolly -n=3`**: Prefill `165.33 →` **`176.69 tok/s`** (`1.9s`, **`2.52×` faster than Ollama `70.00 tok/s`**), Decode `7.43 →` **`7.52 tok/s`** (`23.0s → 22.7s`, `+17.1%` over baseline `6.42 tok/s`, **`+12.9%` faster than Ollama `6.66 tok/s`**), Total **`24.6s`** vs Ollama **`30.7s`**.
+- **Also Analyzed (No Change Needed)**:
+  - `FusedDense((Float16)[1, 5, 6656], (Float16)[1664, 6656])`: Initial `GOMLX_OP_PROFILE=5` showed `552.5 µs` (`40.1 GB/s`), but `pprof` + a 709 MiB cold-DRAM ring benchmark (`32 × 22.15 MB`) showed steady-state cached execution is already **`381 µs` (`58.10 GB/s`, 98% of DDR5 peak)** — the higher `552.5 µs` average was due to the one-time `avx512PrepackRHSFloat16` on the first run of the 5-run window plus inter-op overlap.
+  - `go:ops_sequential` vs default `go` (`ops_parallel`): Tested on `dolly -n=3` (`7.35 tok/s` / `23.3s` vs `7.43 tok/s` / `23.0s`), confirming default inter-op parallelism is slightly faster.
+
 
 
 

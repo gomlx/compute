@@ -383,17 +383,20 @@ func execFusedMultiQuantizedDense(
 	qx := qxBuf.Flat.([]int8)
 	dxPairs := dxBuf.Flat.([]float32)
 
-	xF32, releaseX, err := bufferToFloat32Slice(backend, xBuf)
-	if err != nil {
-		releaseOutputs(numOuts)
-		return nil, err
-	}
 	if data.scheme == compute.QuantGGML {
-		quantizeGGMLPanelActivations(backend, xF32, qx, dxPairs, M, K, subBlockSize, data.q8KSuperBlocks)
+		if err := quantizeGGMLPanelActivationsFromBuffer(backend, xBuf, qx, dxPairs, M, K, subBlockSize, data.q8KSuperBlocks); err != nil {
+			releaseOutputs(numOuts)
+			return nil, err
+		}
 	} else {
+		xF32, releaseX, err := bufferToFloat32Slice(backend, xBuf)
+		if err != nil {
+			releaseOutputs(numOuts)
+			return nil, err
+		}
 		quantizeSymmetricInt8PanelRows(backend, xF32, qx, dxPairs, M, K, subBlockSize, kPadded, numSubBlocks)
+		releaseX()
 	}
-	releaseX()
 	if mPadded > M {
 		clear(qx[M*kPadded : mPadded*kPadded])
 		clear(dxPairs[M*numSubBlocks*2 : mPadded*numSubBlocks*2])
@@ -858,8 +861,16 @@ func execFusedMultiQuantizedDense(
 	} else {
 		// Prefill (M > 6), uncached weights, or single-threaded mode: execute siblings sequentially
 		// while reusing the already-quantized (qx, dxPairs) and keeping one weight matrix L3-hot.
+		canFuseHalfAll := !data.gatedMul
 		for i := range numSibs {
 			sib := &data.siblings[i]
+			var tilePostFn func(tileRow []float32, m, colStart int)
+			if !data.gatedMul && (actFns[i] != nil || sib.activation.Type == compute.ActivationNone) {
+				tilePostFn = makeHalfTilePostFn(outputs[i], sib.N)
+			}
+			if tilePostFn == nil && outputs[i].RawShape.DType != dtypes.Float32 {
+				canFuseHalfAll = false
+			}
 			if cachedPanels[i] != nil {
 				var chunkBias []float32
 				if biasF32s[i] != nil {
@@ -883,6 +894,7 @@ func execFusedMultiQuantizedDense(
 					SymOffset:      sib.symOffset,
 					WideUnsigned:   sib.wideUnsigned,
 					ActFn:          actFns[i],
+					TilePostFn:     tilePostFn,
 				}
 				dispatchQuantizedPanelGEMM(&cfg)
 				continue
@@ -929,6 +941,7 @@ func execFusedMultiQuantizedDense(
 						SymOffset:      sib.symOffset,
 						WideUnsigned:   sib.wideUnsigned,
 						ActFn:          actFns[i],
+						TilePostFn:     tilePostFn,
 					}
 					dispatchQuantizedPanelGEMM(&cfg)
 				}
@@ -991,6 +1004,7 @@ func execFusedMultiQuantizedDense(
 						SymOffset:      sib.symOffset,
 						WideUnsigned:   sib.wideUnsigned,
 						ActFn:          actFns[i],
+						TilePostFn:     tilePostFn,
 					}
 					dispatchQuantizedPanelGEMM(&cfg)
 				}
@@ -1000,6 +1014,9 @@ func execFusedMultiQuantizedDense(
 				releaseWScale()
 			}
 			backend.PutBuffer(panelBuf)
+		}
+		if canFuseHalfAll {
+			convertedInWave = true
 		}
 	}
 
