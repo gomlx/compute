@@ -1419,6 +1419,24 @@ CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottleneck
   - `DFlash2_F32_4x202048_k16`: `205.1 µs` → **`14.0 µs` (`14.7×` faster)**.
 - **End-to-End `dolly -n=3` Results**: Prefill `174.41 tok/s` (`1.9s`), Decode `7.27 tok/s` (`23.5s`, Total Wall `25.4s`).
 
+### Step 5: SIMD Interleaved `FusedRoPE` (AVX-512 & AVX2), Pooled Half-Precision Scratch & Parallelization Threshold
+- **Bottleneck**:
+  1. `ropeRowsFloat32`, `ropeRowsF16`, `ropeRowsF16F32Tables`, `ropeRowsBF16`, and `ropeRowsBF16F32Tables` in `internal/gobackend/fusedops/rope.go` guarded their fast `ActiveHalfSliceConverters()` + SIMD rotation path with `if !interleaved`, forcing Muse-Glimmer's interleaved RoPE (`interleaved=true`, `[1, 5, 32, 128]` Float16 with Float32 cos/sin tables) through scalar `.Float32()` / `float16.FromFloat32` loops (`38.0 µs` microbenchmark, `~1.5 ms/step` across 41 calls).
+  2. In the existing half-precision fast path (split-half), local `var xBuf [2*512]float32` (and `cosBuf`/`sinBuf`) escaped to the heap on every parallel chunk (`20.9 KB/op` for 5 chunks) because `conv.Float16ToFloat32` and `rotFn` are indirect calls.
+  3. Parallelizing `totalRows >= 64` spawned 5 worker chunks even for tiny `40 KB` verify/draft tensors (`1x5x32x128` = `20,480` elements), where single-threaded SIMD takes `< 2.5 µs`.
+- **Changes**:
+  - Added `ropeInterleavedFloat32AVX512` and `ropeInterleavedFloat32AVX2` in `internal/gobackend/fusedops/rope_simd_amd64.go` using `VPERMPS` pair duplication (`[c0,c0,c1,c1,...]`), single-instruction adjacent pair swap (`VSHUFPS $0xB1` via `ConcatPermuteScalarsGrouped(1, 0, 3, 2, vx)`), sign-bit `VPXORD` mask (`±s` on even/odd lanes — intentionally avoiding Go 1.27 `archsimd`'s `MulAddOddSubEven`/`MulAddEvenSubOdd` whose x86 `VFMSUBADD`/`VFMADDSUB` mapping is inverted), and `VFMADD213PS` with `LoadFloat32x16Array`/`LoadFloat32x8Array` + `unsafe.Add` (zero per-iteration bounds checks).
+  - Removed the `!interleaved` restriction across all 5 `ropeRows*` helpers in `internal/gobackend/fusedops/rope.go` (benefiting AVX-512, AVX2, and ARM64 NEON via `ActiveHalfSliceConverters()`), pooled `ropeHalfScratch` in `sync.Pool` (eliminating per-chunk 4–8 KB heap allocations for both interleaved and split-half), and gated parallel dispatch on `totalRows >= 64 && totalElems >= 65536`.
+  - Added `TestExecFusedRoPEInterleavedMatchesScalar`, `TestRoPEInterleavedAMD64Kernels` (testing both AVX-512 and AVX2 kernels directly across odd/tail sizes), and `BenchmarkFusedRoPEInterleaved` in `rope_test.go` / `rope_simd_amd64_test.go`.
+- **Microbenchmark Results (`BenchmarkFusedRoPEInterleaved`, Ryzen 9 9950X3D)**:
+  - `MuseVerify_F16_F32Tab_Interleaved_1x5x32x128`: `37.97 µs` (`10 allocs`) → **`2.36 µs` (`3 allocs`, `16.1×` faster)**.
+  - `MuseVerify_F16_F32Tab_SplitHalf_1x5x32x128`: `6.55 µs` (`20.9 KB/op`) → **`3.29 µs` (`248 B/op`, `2.0×` faster, `84×` less alloc)**.
+  - `MusePrefill_F16_F32Tab_Interleaved_1x166x32x128`: `140.51 µs` → **`21.16 µs` (`6.6×` faster)**.
+  - `MuseVerify_F32_Interleaved_1x5x32x128`: `8.79 µs` → **`1.55 µs` (`5.7×` faster)**.
+  - `MuseVerify_BF16_F32Tab_Interleaved_1x5x32x128`: `19.44 µs` → **`4.13 µs` (`4.7×` faster)**.
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Decode**: `7.27 tok/s` (`23.5s`) → **`7.43 tok/s` (`23.0s`, `+2.2%` step gain, `+15.7%` cumulative over baseline `6.42 tok/s`, `+11.6%` faster than Ollama `6.66 tok/s`, Total Wall `25.0s` vs Ollama `30.7s`)**.
+
 
 
 

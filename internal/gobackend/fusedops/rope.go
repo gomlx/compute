@@ -3,6 +3,8 @@
 package fusedops
 
 import (
+	"sync"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/dtypes/bfloat16"
@@ -104,10 +106,41 @@ func computeRoPECosRowStrides(xDims, cosDims []int, seqAxis int) ([]int, error) 
 	return xToCos, nil
 }
 
-// ropeSplitHalfFloat32Fn is overridden by rope_simd.go when built with Go SIMD.
-var ropeSplitHalfFloat32Fn func(x, cos, sin, out []float32, halfDim int, inverse bool)
+// ropeSplitHalfFloat32Fn and ropeInterleavedFloat32Fn are overridden by rope_simd*.go when built with Go SIMD.
+var (
+	ropeSplitHalfFloat32Fn   func(x, cos, sin, out []float32, halfDim int, inverse bool)
+	ropeInterleavedFloat32Fn func(x, cos, sin, out []float32, halfDim int, inverse bool)
+)
 
 const ropeStackHalfDim = 512
+
+type ropeHalfScratch struct {
+	xBuf   [2 * ropeStackHalfDim]float32
+	cosBuf [ropeStackHalfDim]float32
+	sinBuf [ropeStackHalfDim]float32
+}
+
+// ropeHalfScratchPool pools per-chunk float32 scratch buffers used by half-precision
+// RoPE row workers so indirect calls into ActiveHalfSliceConverters and SIMD rotation
+// kernels do not heap-allocate 4–8 KB per chunk.
+var ropeHalfScratchPool = sync.Pool{
+	New: func() any {
+		return new(ropeHalfScratch)
+	},
+}
+
+func ropeFloat32Fn(interleaved bool) func(x, cos, sin, out []float32, halfDim int, inverse bool) {
+	if interleaved {
+		if ropeInterleavedFloat32Fn != nil {
+			return ropeInterleavedFloat32Fn
+		}
+		return ropeInterleavedFloat32Scalar
+	}
+	if ropeSplitHalfFloat32Fn != nil {
+		return ropeSplitHalfFloat32Fn
+	}
+	return ropeSplitHalfFloat32Scalar
+}
 
 // ropeCosIndexer maps a flat row index of x to the flat row index into cos/sin,
 // with fast paths for constant (decode S=1) and single-active-axis (standard BSHD/BHSD) layouts.
@@ -202,6 +235,24 @@ func ropeSplitHalfFloat32Scalar(x, cos, sin, out []float32, halfDim int, inverse
 	}
 }
 
+func ropeInterleavedFloat32Scalar(x, cos, sin, out []float32, halfDim int, inverse bool) {
+	if !inverse {
+		for i := range halfDim {
+			a, b := x[2*i], x[2*i+1]
+			c, s := cos[i], sin[i]
+			out[2*i] = a*c - b*s
+			out[2*i+1] = a*s + b*c
+		}
+		return
+	}
+	for i := range halfDim {
+		a, b := x[2*i], x[2*i+1]
+		c, s := cos[i], sin[i]
+		out[2*i] = a*c + b*s
+		out[2*i+1] = b*c - a*s
+	}
+}
+
 func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*gobackend.Buffer, inputsOwned []bool) (*gobackend.Buffer, error) {
 	data := node.Data.(*nodeFusedRoPE)
 	xBuf, cosBuf, sinBuf := inputs[0], inputs[1], inputs[2]
@@ -254,8 +305,9 @@ func execFusedRoPE(backend *gobackend.Backend, node *gobackend.Node, inputs []*g
 	cosIdx := newRoPECosIndexer(outerDims, xToCosStrides)
 	totalRows := xShape.Size() / headDim
 
+	totalElems := xShape.Size()
 	runRows := func(fn func(rStart, rEnd int)) {
-		if totalRows >= 64 {
+		if totalRows >= 64 && totalElems >= 65536 {
 			minChunk := max(1, 4096/max(1, headDim))
 			backend.Scheduler.ParallelizeChunks(totalRows, minChunk, fn)
 		} else {
@@ -337,10 +389,7 @@ func ropeRowsFloat32(
 	inPlace := &x[0] == &out[0]
 	rotDim := 2 * halfDim
 	rotEnd := dimStart + rotDim
-	rotFn := ropeSplitHalfFloat32Fn
-	if rotFn == nil {
-		rotFn = ropeSplitHalfFloat32Scalar
-	}
+	rotFn := ropeFloat32Fn(interleaved)
 	for r := rStart; r < rEnd; r++ {
 		xBase := r * headDim
 		cBase := cosIdx.cosRow(r) * halfDim
@@ -352,22 +401,8 @@ func ropeRowsFloat32(
 				copy(out[xBase+rotEnd:xBase+headDim], x[xBase+rotEnd:xBase+headDim])
 			}
 		}
-		if !interleaved {
-			rotStart := xBase + dimStart
-			rotFn(x[rotStart:rotStart+rotDim], cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], out[rotStart:rotStart+rotDim], halfDim, inverse)
-			continue
-		}
-		for i := range halfDim {
-			idx1 := xBase + dimStart + 2*i
-			idx2 := idx1 + 1
-			x1, x2 := x[idx1], x[idx2]
-			c, s := cos[cBase+i], sin[cBase+i]
-			if inverse {
-				s = -s
-			}
-			out[idx1] = x1*c - x2*s
-			out[idx2] = x1*s + x2*c
-		}
+		rotStart := xBase + dimStart
+		rotFn(x[rotStart:rotStart+rotDim], cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], out[rotStart:rotStart+rotDim], halfDim, inverse)
 	}
 }
 
@@ -429,14 +464,14 @@ func ropeRowsF16(
 	inPlace := &x[0] == &out[0]
 	rotDim := 2 * halfDim
 	rotEnd := dimStart + rotDim
-	if !interleaved && halfDim <= ropeStackHalfDim {
+	if halfDim <= ropeStackHalfDim {
 		conv := gobackend.ActiveHalfSliceConverters()
-		rotFn := ropeSplitHalfFloat32Fn
-		if rotFn == nil {
-			rotFn = ropeSplitHalfFloat32Scalar
-		}
-		var xBuf [2 * ropeStackHalfDim]float32
-		var cosBuf, sinBuf [ropeStackHalfDim]float32
+		rotFn := ropeFloat32Fn(interleaved)
+		scratch := ropeHalfScratchPool.Get().(*ropeHalfScratch)
+		defer ropeHalfScratchPool.Put(scratch)
+		xBuf := scratch.xBuf[:rotDim]
+		cosBuf := scratch.cosBuf[:halfDim]
+		sinBuf := scratch.sinBuf[:halfDim]
 		lastCBase := -1
 		for r := rStart; r < rEnd; r++ {
 			xBase := r * headDim
@@ -450,14 +485,14 @@ func ropeRowsF16(
 				}
 			}
 			if cBase != lastCBase {
-				conv.Float16ToFloat32(cosBuf[:halfDim], cos[cBase:cBase+halfDim])
-				conv.Float16ToFloat32(sinBuf[:halfDim], sin[cBase:cBase+halfDim])
+				conv.Float16ToFloat32(cosBuf, cos[cBase:cBase+halfDim])
+				conv.Float16ToFloat32(sinBuf, sin[cBase:cBase+halfDim])
 				lastCBase = cBase
 			}
 			rotStart := xBase + dimStart
-			conv.Float16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
-			rotFn(xBuf[:rotDim], cosBuf[:halfDim], sinBuf[:halfDim], xBuf[:rotDim], halfDim, inverse)
-			conv.Float32ToFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+			conv.Float16ToFloat32(xBuf, x[rotStart:rotStart+rotDim])
+			rotFn(xBuf, cosBuf, sinBuf, xBuf, halfDim, inverse)
+			conv.Float32ToFloat16(out[rotStart:rotStart+rotDim], xBuf)
 		}
 		return
 	}
@@ -502,13 +537,12 @@ func ropeRowsF16F32Tables(
 	inPlace := &x[0] == &out[0]
 	rotDim := 2 * halfDim
 	rotEnd := dimStart + rotDim
-	if !interleaved && halfDim <= ropeStackHalfDim {
+	if halfDim <= ropeStackHalfDim {
 		conv := gobackend.ActiveHalfSliceConverters()
-		rotFn := ropeSplitHalfFloat32Fn
-		if rotFn == nil {
-			rotFn = ropeSplitHalfFloat32Scalar
-		}
-		var xBuf [2 * ropeStackHalfDim]float32
+		rotFn := ropeFloat32Fn(interleaved)
+		scratch := ropeHalfScratchPool.Get().(*ropeHalfScratch)
+		defer ropeHalfScratchPool.Put(scratch)
+		xBuf := scratch.xBuf[:rotDim]
 		for r := rStart; r < rEnd; r++ {
 			xBase := r * headDim
 			cBase := cosIdx.cosRow(r) * halfDim
@@ -521,9 +555,9 @@ func ropeRowsF16F32Tables(
 				}
 			}
 			rotStart := xBase + dimStart
-			conv.Float16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
-			rotFn(xBuf[:rotDim], cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], xBuf[:rotDim], halfDim, inverse)
-			conv.Float32ToFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+			conv.Float16ToFloat32(xBuf, x[rotStart:rotStart+rotDim])
+			rotFn(xBuf, cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], xBuf, halfDim, inverse)
+			conv.Float32ToFloat16(out[rotStart:rotStart+rotDim], xBuf)
 		}
 		return
 	}
@@ -568,14 +602,14 @@ func ropeRowsBF16(
 	inPlace := &x[0] == &out[0]
 	rotDim := 2 * halfDim
 	rotEnd := dimStart + rotDim
-	if !interleaved && halfDim <= ropeStackHalfDim {
+	if halfDim <= ropeStackHalfDim {
 		conv := gobackend.ActiveHalfSliceConverters()
-		rotFn := ropeSplitHalfFloat32Fn
-		if rotFn == nil {
-			rotFn = ropeSplitHalfFloat32Scalar
-		}
-		var xBuf [2 * ropeStackHalfDim]float32
-		var cosBuf, sinBuf [ropeStackHalfDim]float32
+		rotFn := ropeFloat32Fn(interleaved)
+		scratch := ropeHalfScratchPool.Get().(*ropeHalfScratch)
+		defer ropeHalfScratchPool.Put(scratch)
+		xBuf := scratch.xBuf[:rotDim]
+		cosBuf := scratch.cosBuf[:halfDim]
+		sinBuf := scratch.sinBuf[:halfDim]
 		lastCBase := -1
 		for r := rStart; r < rEnd; r++ {
 			xBase := r * headDim
@@ -589,14 +623,14 @@ func ropeRowsBF16(
 				}
 			}
 			if cBase != lastCBase {
-				conv.BFloat16ToFloat32(cosBuf[:halfDim], cos[cBase:cBase+halfDim])
-				conv.BFloat16ToFloat32(sinBuf[:halfDim], sin[cBase:cBase+halfDim])
+				conv.BFloat16ToFloat32(cosBuf, cos[cBase:cBase+halfDim])
+				conv.BFloat16ToFloat32(sinBuf, sin[cBase:cBase+halfDim])
 				lastCBase = cBase
 			}
 			rotStart := xBase + dimStart
-			conv.BFloat16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
-			rotFn(xBuf[:rotDim], cosBuf[:halfDim], sinBuf[:halfDim], xBuf[:rotDim], halfDim, inverse)
-			conv.Float32ToBFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+			conv.BFloat16ToFloat32(xBuf, x[rotStart:rotStart+rotDim])
+			rotFn(xBuf, cosBuf, sinBuf, xBuf, halfDim, inverse)
+			conv.Float32ToBFloat16(out[rotStart:rotStart+rotDim], xBuf)
 		}
 		return
 	}
@@ -641,13 +675,12 @@ func ropeRowsBF16F32Tables(
 	inPlace := &x[0] == &out[0]
 	rotDim := 2 * halfDim
 	rotEnd := dimStart + rotDim
-	if !interleaved && halfDim <= ropeStackHalfDim {
+	if halfDim <= ropeStackHalfDim {
 		conv := gobackend.ActiveHalfSliceConverters()
-		rotFn := ropeSplitHalfFloat32Fn
-		if rotFn == nil {
-			rotFn = ropeSplitHalfFloat32Scalar
-		}
-		var xBuf [2 * ropeStackHalfDim]float32
+		rotFn := ropeFloat32Fn(interleaved)
+		scratch := ropeHalfScratchPool.Get().(*ropeHalfScratch)
+		defer ropeHalfScratchPool.Put(scratch)
+		xBuf := scratch.xBuf[:rotDim]
 		for r := rStart; r < rEnd; r++ {
 			xBase := r * headDim
 			cBase := cosIdx.cosRow(r) * halfDim
@@ -660,9 +693,9 @@ func ropeRowsBF16F32Tables(
 				}
 			}
 			rotStart := xBase + dimStart
-			conv.BFloat16ToFloat32(xBuf[:rotDim], x[rotStart:rotStart+rotDim])
-			rotFn(xBuf[:rotDim], cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], xBuf[:rotDim], halfDim, inverse)
-			conv.Float32ToBFloat16(out[rotStart:rotStart+rotDim], xBuf[:rotDim])
+			conv.BFloat16ToFloat32(xBuf, x[rotStart:rotStart+rotDim])
+			rotFn(xBuf, cos[cBase:cBase+halfDim], sin[cBase:cBase+halfDim], xBuf, halfDim, inverse)
+			conv.Float32ToBFloat16(out[rotStart:rotStart+rotDim], xBuf)
 		}
 		return
 	}
