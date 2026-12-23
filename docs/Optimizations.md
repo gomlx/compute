@@ -1377,6 +1377,20 @@ CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottleneck
   - **Decode**: `6.42 tok/s` (`26.6s`, `374.6 ms/step`) → **`7.04 tok/s` (`24.3s`, `342.3 ms/step`, `+9.7%` faster, already `+5.7%` faster than Ollama `6.66 tok/s`)**.
   - **CPU Efficiency**: `CPUTime/tok` dropped **`2.2s → 1.1s` (`2.0×` less CPU)** (`avg_cores: 14.19 → 7.68`), total CPU samples dropped **`526.8s → 292.8s` (`-44.4%`)**, `1x32Q4K` dropped from **`71.95% → 0.00%`**, and `runtime.memclrNoHeapPointers` dropped `3.1×`.
 
+### Step 2: `BroadcastOuterMatchInner` Pattern + Hardware-F16C AVX-512 & AVX2 `Float16` Binary Kernels
+- **Bottleneck**:
+  1. DFlash-2 grouped conv `Add((Float16)[1, 1, 416, 16], (Float16)[1, 5, 416, 1])` fell through `DetermineBroadcastConfig` to `BroadcastGeneral` (`ZipIterator` + scalar `float16.FromFloat32`), taking **`226.3 µs × 40 = 9.1 ms/step`**.
+  2. `DispatchBinaryMidAVX512`/`AVX2` and `DispatchBinaryTrailingAVX512`/`AVX2` had no `Float16` kernels (unlike ARM64 NEON), forcing contiguous and broadcast `Float16` `Add`/`Sub`/`Mul`/`Div` through portable `float16.ToFloat32SIMD` bit-twiddling (`33.9 µs` per `[1, 5, 6656]` Add).
+- **Changes**:
+  - Added `BroadcastOuterMatchInnerRHS` (`[1, B, C] op [A, B, 1]`) and `BroadcastOuterMatchInnerLHS` (`[A, B, 1] op [1, B, C]`) to `internal/gobackend/broadcast.go`, handled in both `tryBinaryTrailingArch` (reusing existing trailing arch kernels across `A` slices, automatically benefiting AVX-512, AVX2, and ARM64 NEON) and `dispatchBinarySIMD`.
+  - Added hardware-F16C (`VCVTPH2PS` / `VCVTPS2PH $0`) AVX-512 (`ops/avx512/binary_f16_amd64.{go,s}`) and AVX2 (`ops/avx2/binary_f16_amd64.{go,s}`) `Mid`/`Contiguous` and `Trailing` (with `B == 16` fast path) kernels for `Float16` `Add`, `Sub`, `Mul`, `Div`.
+- **Microbenchmark Results (`BenchmarkBinaryFloat16AVX512`, Ryzen 9 9950X3D)**:
+  - `Add_Contig_5x6656` (`Float16`): `33.9 µs` (op profile) → **`1.10 µs`** (`31×` faster, `0 allocs/op`).
+  - `Add_DFlashConv_5x416x16` (`Float16`): `226.3 µs` (op profile) → **`1.01 µs`** (`224×` faster, `0 allocs/op`).
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Decode**: `7.04 tok/s` (`24.3s`, `342.3 ms/step`) → **`7.17 tok/s` (`23.8s`, `335.2 ms/step`, `-7.1 ms/step`, `+11.7%` cumulative over baseline, `+7.7%` faster than Ollama `6.66 tok/s`)**.
+
+
 
 
 
