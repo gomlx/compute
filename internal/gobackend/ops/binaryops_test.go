@@ -236,5 +236,53 @@ func TestBinaryBroadcastPatterns(t *testing.T) {
 		}
 		runBinaryTest(t, "Add_MidRHS_Large", ops.Add, sLHS, lhs, sRHS, rhs, expected)
 	})
+
+	t.Run("OuterMatchInnerRHS_Add_Float32_And_Float16", func(t *testing.T) {
+		// [1, 1, 7, 16] + [1, 5, 7, 1] -> [1, 5, 7, 16] (matches DFlash2 grouped conv broadcast)
+		A, B, C := 5, 7, 16
+		sLHS := shapes.Make(dtypes.Float32, 1, 1, B, C)
+		sRHS := shapes.Make(dtypes.Float32, 1, A, B, 1)
+		lhs := make([]float32, B*C)
+		rhs := make([]float32, A*B)
+		expected := make([]float32, A*B*C)
+		for i := range lhs {
+			lhs[i] = float32((i%19)-9) * 0.25
+		}
+		for i := range rhs {
+			rhs[i] = float32((i%11)-5) * 0.5
+		}
+		for a := range A {
+			for b := range B {
+				for c := range C {
+					expected[(a*B+b)*C+c] = lhs[b*C+c] + rhs[a*B+b]
+				}
+			}
+		}
+		runBinaryTest(t, "Add_OuterMatchInnerRHS_F32", ops.Add, sLHS, lhs, sRHS, rhs, expected)
+	})
+
+	t.Run("OuterMatchInnerLHS_Sub", func(t *testing.T) {
+		// [1, 5, 7, 1] - [1, 1, 7, 16] -> [1, 5, 7, 16]
+		A, B, C := 5, 7, 16
+		sLHS := shapes.Make(dtypes.Float32, 1, A, B, 1)
+		sRHS := shapes.Make(dtypes.Float32, 1, 1, B, C)
+		lhs := make([]float32, A*B)
+		rhs := make([]float32, B*C)
+		expected := make([]float32, A*B*C)
+		for i := range lhs {
+			lhs[i] = float32((i%11)-5) * 0.5
+		}
+		for i := range rhs {
+			rhs[i] = float32((i%19)-9) * 0.25
+		}
+		for a := range A {
+			for b := range B {
+				for c := range C {
+					expected[(a*B+b)*C+c] = lhs[a*B+b] - rhs[b*C+c]
+				}
+			}
+		}
+		runBinaryTest(t, "Sub_OuterMatchInnerLHS_F32", ops.Sub, sLHS, lhs, sRHS, rhs, expected)
+	})
 }
 

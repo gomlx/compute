@@ -3553,6 +3553,48 @@ func dispatchBinarySIMD[T any](
 				vs(lhs[lOff:lOff+C], rhs[ab], output[oOff:oOff+C])
 			}
 		}
+	case bcastCfg.Pattern == gobackend.BroadcastOuterMatchInnerRHS:
+		A, B, C := bcastCfg.A, bcastCfg.B, bcastCfg.C
+		abTotal := A * B
+		if canParallelize && abTotal > 1 {
+			minAB := max(1, binarySIMDChunkElements/max(1, C))
+			backend.Scheduler.ParallelizeChunks(abTotal, minAB, func(abStart, abEnd int) {
+				for ab := abStart; ab < abEnd; ab++ {
+					b := ab % B
+					lOff := b * C
+					oOff := ab * C
+					vs(lhs[lOff:lOff+C], rhs[ab], output[oOff:oOff+C])
+				}
+			})
+		} else {
+			for ab := range abTotal {
+				b := ab % B
+				lOff := b * C
+				oOff := ab * C
+				vs(lhs[lOff:lOff+C], rhs[ab], output[oOff:oOff+C])
+			}
+		}
+	case bcastCfg.Pattern == gobackend.BroadcastOuterMatchInnerLHS:
+		A, B, C := bcastCfg.A, bcastCfg.B, bcastCfg.C
+		abTotal := A * B
+		if canParallelize && abTotal > 1 {
+			minAB := max(1, binarySIMDChunkElements/max(1, C))
+			backend.Scheduler.ParallelizeChunks(abTotal, minAB, func(abStart, abEnd int) {
+				for ab := abStart; ab < abEnd; ab++ {
+					b := ab % B
+					rOff := b * C
+					oOff := ab * C
+					sv(lhs[ab], rhs[rOff:rOff+C], output[oOff:oOff+C])
+				}
+			})
+		} else {
+			for ab := range abTotal {
+				b := ab % B
+				rOff := b * C
+				oOff := ab * C
+				sv(lhs[ab], rhs[rOff:rOff+C], output[oOff:oOff+C])
+			}
+		}
 	default:
 		return gobackend.ErrFallback
 	}
@@ -3630,6 +3672,50 @@ func tryBinaryTrailingArch(backend *gobackend.Backend, op compute.OpType, lhs, r
 			return true
 		}
 		return archFn(op, isLHS, lhs, rhs, output, 1, total, dtype)
+	}
+
+	if bcastCfg.Pattern == gobackend.BroadcastOuterMatchInnerRHS || bcastCfg.Pattern == gobackend.BroadcastOuterMatchInnerLHS {
+		isLHS := bcastCfg.Pattern == gobackend.BroadcastOuterMatchInnerLHS
+		A, B, C := bcastCfg.A, bcastCfg.B, bcastCfg.C
+		bcBytes := B * C * elemBytes
+		bBytes := B * elemBytes
+		if A <= 0 || B <= 0 || C <= 0 {
+			return true
+		}
+		runA := func(a int) bool {
+			var localLhs, localRhs, localOut gobackend.Buffer
+			localLhs.Flat = lhs.Flat
+			localRhs.Flat = rhs.Flat
+			localOut.Flat = output.Flat
+			if isLHS {
+				localLhs.RawBytes = lhs.RawBytes[a*bBytes : (a+1)*bBytes]
+				localRhs.RawBytes = rhs.RawBytes[:bcBytes]
+			} else {
+				localLhs.RawBytes = lhs.RawBytes[:bcBytes]
+				localRhs.RawBytes = rhs.RawBytes[a*bBytes : (a+1)*bBytes]
+			}
+			localOut.RawBytes = output.RawBytes[a*bcBytes : (a+1)*bcBytes]
+			return archFn(op, isLHS, &localLhs, &localRhs, &localOut, B, C, dtype)
+		}
+		if !runA(0) {
+			return false
+		}
+		if A > 1 {
+			if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() &&
+				A*B*C >= minBinarySIMDParallelElements {
+				minA := max(1, binarySIMDChunkElements/max(1, B*C))
+				backend.Scheduler.ParallelizeChunks(A-1, minA, func(start, end int) {
+					for a := 1 + start; a < 1+end; a++ {
+						runA(a)
+					}
+				})
+			} else {
+				for a := 1; a < A; a++ {
+					runA(a)
+				}
+			}
+		}
+		return true
 	}
 
 	if bcastCfg.Pattern != gobackend.BroadcastTrailingRHS && bcastCfg.Pattern != gobackend.BroadcastTrailingLHS {

@@ -986,11 +986,15 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 	if data.activation.Type != compute.ActivationNone {
 		inTileAct, _ = activations.GetKernelForConfig[float32](data.activation)
 	}
-	var appliedAct bool
+	var tilePostFn func(tileRow []float32, m, colStart int)
+	if !data.hasOutputQuant && (data.activation.Type == compute.ActivationNone || inTileAct != nil) {
+		tilePostFn = makeHalfTilePostFn(output, N)
+	}
+	var appliedAct, convertedHalf bool
 
 	switch data.weightScheme {
 	case compute.QuantGGML:
-		appliedAct, err = execQuantizedDenseGGMLCore(backend, data, in, M, K, N, outF32, inTileAct)
+		appliedAct, convertedHalf, err = execQuantizedDenseGGMLCore(backend, data, in, M, K, N, outF32, inTileAct, tilePostFn)
 	case compute.QuantLinear, compute.QuantNF4, compute.QuantFP4:
 		appliedAct, err = execQuantizedDenseLinearOrNF4Core(backend, data, in, M, K, N, outF32, inTileAct)
 	default:
@@ -1015,19 +1019,43 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 		return output, nil
 	}
 
-	// Convert Float32 -> Float16 / BFloat16 if needed.
-	switch output.RawShape.DType {
-	case dtypes.Float32:
-		// Already written directly into output.Flat.
-	case dtypes.Float16:
-		convertFloat32SliceToFloat16(backend, outF32, output.Flat.([]float16.Float16))
-	case dtypes.BFloat16:
-		convertFloat32SliceToBFloat16(backend, outF32, output.Flat.([]bfloat16.BFloat16))
-	default:
-		backend.PutBuffer(output)
-		return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedQuantizedDense: unsupported output DType %s", output.RawShape.DType)
+	// Convert Float32 -> Float16 / BFloat16 if not already fused in-tile.
+	if !convertedHalf {
+		switch output.RawShape.DType {
+		case dtypes.Float32:
+			// Already written directly into output.Flat.
+		case dtypes.Float16:
+			convertFloat32SliceToFloat16(backend, outF32, output.Flat.([]float16.Float16))
+		case dtypes.BFloat16:
+			convertFloat32SliceToBFloat16(backend, outF32, output.Flat.([]bfloat16.BFloat16))
+		default:
+			backend.PutBuffer(output)
+			return nil, errors.Wrapf(compute.ErrNotImplemented, "FusedQuantizedDense: unsupported output DType %s", output.RawShape.DType)
+		}
 	}
 	return output, nil
+}
+
+// makeHalfTilePostFn returns a TilePostFn that converts each L1/L2-hot Float32 tile row
+// directly into a Float16 or BFloat16 output buffer, or nil for Float32/other outputs.
+func makeHalfTilePostFn(output *gobackend.Buffer, N int) func(tileRow []float32, m, colStart int) {
+	halfConv := gobackend.ActiveHalfSliceConverters()
+	switch output.RawShape.DType {
+	case dtypes.Float16:
+		dst := output.Flat.([]float16.Float16)
+		return func(tileRow []float32, m, colStart int) {
+			off := m*N + colStart
+			halfConv.Float32ToFloat16(dst[off:off+len(tileRow)], tileRow)
+		}
+	case dtypes.BFloat16:
+		dst := output.Flat.([]bfloat16.BFloat16)
+		return func(tileRow []float32, m, colStart int) {
+			off := m*N + colStart
+			halfConv.Float32ToBFloat16(dst[off:off+len(tileRow)], tileRow)
+		}
+	default:
+		return nil
+	}
 }
 
 func convertFloat32SliceToFloat16(backend *gobackend.Backend, src []float32, dst []float16.Float16) {

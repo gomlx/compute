@@ -1343,6 +1343,137 @@ Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4
 
 At `3.83–3.84 tok/s` over `14.91 GB` of active `Q4_K` weights per token, GoMLX sustains **`57.1–57.3 GB/s`** end-to-end effective DRAM bandwidth (~`97.4%` of the host's `58.8 GB/s` dual-channel DDR5 streaming peak), beating Ollama (`llama.cpp`) on both prefill (`2.34×–2.40×` faster) and decode (`+0.8%–+1.9%` faster) across both datasets.
 
+---
+
+## 2026-12-23: Muse-Glimmer-1.5-30B (`Q4_K`) + DFlash-2 Speculative Decoding (`-dtype=f16`, `draft_block=5`)
+
+### Baseline Profiling (`-n=3`, 2 warm examples, AMD Ryzen 9 9950X3D AVX-512, `-dtype=f16`, `draft_block=5`)
+
+Running `benchmarks/generate` against the new DFlash-2 Ollama CPU teacher-forced baselines (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, 52-layer 30B `Q4_K` verifier + 5-layer 1.7 GiB `Q4_K` DFlash-2 drafter, `draft_block=5`, `-dtype=f16`):
+- **`dolly -n=3`**: Prefill `163.09 tok/s` (`2.0s` vs Ollama `70.00 tok/s` / `4.7s`), Decode **`6.42 tok/s`** (`26.6s`, `374.6 ms/step`, `CPUTime/tok = 2.2s`, `avg_cores = 14.19`, `2.42 tok/step`) vs Ollama **`6.66 tok/s`** (`26.0s`).
+- **`swebench -n=3`**: Prefill `171.91 tok/s` (`10.9s` vs Ollama `74.03 tok/s`), Decode **`7.98 tok/s`** (`31.8s`, `374.1 ms/step`, `CPUTime/tok = 1.8s`, `avg_cores = 14.14`, `3.00 tok/step`) vs Ollama **`7.72 tok/s`** (`33.2s`).
+
+CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottlenecks across the `~374 ms/step` speculative step:
+1. **`FusedQuantizedDense` `M < mr` fallback (`71.95%` of Dolly CPU, `66.27%` of SWE-bench CPU)**: `draft_block=5` has `M=5 < mr (6)` on AVX-512 (and `M=5 = 3+2` remainder `2` on AVX2/NEON), causing `DispatchQuantizedPanelGEMM*` to run `1x32` **5 separate times** per 32-column strip pair (5× weight loads/unpacking + 16-worker DDR5/CCD contention + closure/stack-buffer heap escapes generating `~14s` of `newobject`/`memclr`/`gcDrain` overhead).
+2. **`Add((Float16)[1, 1, 416, 16], (Float16)[1, 5, 416, 1])` (`9.1 ms/step`, `226.3 µs × 40` calls!)**: 4D broadcast Float16 `Add` (DFlash-2 grouped conv) falls back to scalar `ZipIterator` + `float16.FromFloat32`, plus contiguous Float16 `Add`/`Mul` (`~4.6 ms/step`).
+3. **`FusedScaledDotProductAttention` (`11.1 ms/step` on Dolly, higher on SWE-bench)**: Draft SDPA (`789 µs × 5 = 3.9 ms/step`) concatenates `[ctxKV (len 2048, mostly masked FALSE) | selfKV (len 10)]` so `sdpaBoolMaskActiveKV` scans all `2058` positions instead of skipping all-FALSE chunks; Target SDPA (`139 µs × 52 = 7.2 ms/step`) converts shared GQA `K`/`V` from Float16→Float32 redundantly per Q-head.
+4. **`FusedDense` Float16 (`7.1 ms/step`, `711 µs × 10` calls)**: DFlash-2 `[1, 5, 6656] × [1664, 6656]` Float16 matmul running at `~31 GB/s`.
+5. **`FusedTopK` Float16 (`1.9–7.1 ms/step`)**: Draft candidate selection `[1, 4, 202048]`, `k=16`.
+6. **`FusedRoPE` Float16 (`1.4–3.8 ms/step`) & `FusedLayerNorm` Float16 (`2.0–5.4 ms/step`)**: `ropeRowsF16F32Tables` calls scalar `float16.FromFloat32` / `.Float32()`.
+
+### Step 1: Small/Remainder-M Multi-Row `6x32`/`3x16` Dispatch, Zero-Alloc Helpers, `2×DRAMWorkers` Cap & `6x32` `PREFETCHNTA`
+- **Changes**:
+  - Refactored `DispatchQuantizedPanelGEMMAVX512VNNI` (`avx512/quantizeddense.go`), `DispatchQuantizedPanelGEMMAVX2` (`avx2/quantizeddense.go`), and `DispatchQuantizedPanelGEMMNEON` (`neon/quantizeddense.go`) to use top-level `//go:noescape`-preserving dispatch helpers (eliminating closure & `outTail`/`biasTail` heap escapes).
+  - Routed partial remainder blocks (`2 <= rows < mr`, e.g., `M = 2..5` speculative verify/draft and prefill tails) through the multi-row `6x32` (AVX-512) / `3x16` (AVX2/NEON) kernels using zero-padded extra rows (`mPadded = ((M+5)/6)*6` allocated in `quantizeddense_multi.go` and `quantizeddense_ggml_unpack.go`, with a once-per-dispatch padded fallback for unpadded callers).
+  - Capped AVX-512 VNNI single-M-block (`2 <= M <= 6`) worker count to `min(eff, 2*DRAMWorkers)` (`8` on Ryzen 9950X3D) in both single and multi-sibling quantized dense dispatch. *(Negative sub-experiment recorded: capping `M = 6` to `1*DRAMWorkers = 4` without prefetching regressed `Verify_M6_DRAM` from `57.00 → 47.66 GB/s` due to insufficient latency-hiding/ALU headroom on `6x32`; `2*DRAMWorkers = 8` restored full bandwidth at half CPU.)*
+  - Added `PREFETCHNTA +1536..+1728 B` to `quantizedPanelKernel6x32Q4KAVX512VNNIAsm` (`avx512/quantizeddense_amd64.s`).
+  - Added `Verify_M{2..6}_DRAM_K6656_N39936` microbenchmarks to `BenchmarkQuantizedPanelQ4KAVX512VNNI`.
+- **Microbenchmark Results (`BenchmarkQuantizedPanelQ4KAVX512VNNI`, Ryzen 9 9950X3D)**:
+  - `Verify_M5_DRAM_K6656_N39936` (1.2 GiB ring): `2.592 ms` (`57.69 GB/s`, 16w `5× 1x32`) → `2.668 ms` (`56.04 GB/s`, 8w `6x32` no-prefetch) → **`2.570 ms` (`58.17 GB/s`, 8w `6x32` + `PREFETCHNTA`)**.
+  - `Verify_M6_DRAM_K6656_N39936`: `2.623 ms` (`57.00 GB/s`, 16w) → **`2.563 ms` (`58.34 GB/s`, 8w + `PREFETCHNTA`)**.
+  - `Prefill_M512_K6656_N19968`: `10,953 GOPS/s` → **`10,983–11,223 GOPS/s`** (`Prefill_M166_K6656_N19968`: `10,869 → 10,899–11,051 GOPS/s`).
+  - AVX2 `BenchmarkQuantizedPanelQ4KAVX2` (`GOMLX_GO_SIMD_AVX512=0`): `Prefill_M166` `3,697 GOPS/s`, `Prefill_M512` `3,723 GOPS/s`.
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Decode**: `6.42 tok/s` (`26.6s`, `374.6 ms/step`) → **`7.04 tok/s` (`24.3s`, `342.3 ms/step`, `+9.7%` faster, already `+5.7%` faster than Ollama `6.66 tok/s`)**.
+  - **CPU Efficiency**: `CPUTime/tok` dropped **`2.2s → 1.1s` (`2.0×` less CPU)** (`avg_cores: 14.19 → 7.68`), total CPU samples dropped **`526.8s → 292.8s` (`-44.4%`)**, `1x32Q4K` dropped from **`71.95% → 0.00%`**, and `runtime.memclrNoHeapPointers` dropped `3.1×`.
+
+### Step 2: `BroadcastOuterMatchInner` Pattern + Hardware-F16C AVX-512 & AVX2 `Float16` Binary Kernels
+- **Bottleneck**:
+  1. DFlash-2 grouped conv `Add((Float16)[1, 1, 416, 16], (Float16)[1, 5, 416, 1])` fell through `DetermineBroadcastConfig` to `BroadcastGeneral` (`ZipIterator` + scalar `float16.FromFloat32`), taking **`226.3 µs × 40 = 9.1 ms/step`**.
+  2. `DispatchBinaryMidAVX512`/`AVX2` and `DispatchBinaryTrailingAVX512`/`AVX2` had no `Float16` kernels (unlike ARM64 NEON), forcing contiguous and broadcast `Float16` `Add`/`Sub`/`Mul`/`Div` through portable `float16.ToFloat32SIMD` bit-twiddling (`33.9 µs` per `[1, 5, 6656]` Add).
+- **Changes**:
+  - Added `BroadcastOuterMatchInnerRHS` (`[1, B, C] op [A, B, 1]`) and `BroadcastOuterMatchInnerLHS` (`[A, B, 1] op [1, B, C]`) to `internal/gobackend/broadcast.go`, handled in both `tryBinaryTrailingArch` (reusing existing trailing arch kernels across `A` slices, automatically benefiting AVX-512, AVX2, and ARM64 NEON) and `dispatchBinarySIMD`.
+  - Added hardware-F16C (`VCVTPH2PS` / `VCVTPS2PH $0`) AVX-512 (`ops/avx512/binary_f16_amd64.{go,s}`) and AVX2 (`ops/avx2/binary_f16_amd64.{go,s}`) `Mid`/`Contiguous` and `Trailing` (with `B == 16` fast path) kernels for `Float16` `Add`, `Sub`, `Mul`, `Div`.
+- **Microbenchmark Results (`BenchmarkBinaryFloat16AVX512`, Ryzen 9 9950X3D)**:
+  - `Add_Contig_5x6656` (`Float16`): `33.9 µs` (op profile) → **`1.10 µs`** (`31×` faster, `0 allocs/op`).
+  - `Add_DFlashConv_5x416x16` (`Float16`): `226.3 µs` (op profile) → **`1.01 µs`** (`224×` faster, `0 allocs/op`).
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Decode**: `7.04 tok/s` (`24.3s`, `342.3 ms/step`) → **`7.17 tok/s` (`23.8s`, `335.2 ms/step`, `-7.1 ms/step`, `+11.7%` cumulative over baseline, `+7.7%` faster than Ollama `6.66 tok/s`)**.
+
+### Step 3: Sparse Boolean-Mask Compaction, GQA Head-Group Splitting & Multi-Query 4-Head GQA Batching in SDPA
+- **Bottleneck**:
+  1. DFlash-2 Draft SDPA (`[1, 5, 32, 128]` × `[1, 2058, 8, 128]`) concatenates `[ctxKV (len 2048, ~90% masked FALSE) | selfKV (len 10)]`; `sdpaBoolMaskActiveKV` saw active tokens at index `2057`, converting and scoring all `2058` KV positions (`341.6 µs/layer` microbenchmark, `789 µs × 5 = 3.9 ms/step` end-to-end).
+  2. Target Verify SDPA (`B=1, KV=2, GQA=16, S=5`) launched only `batch * numKVHeads = 2` parallel tasks on 16 cores (14 cores idle), allocated `262 KB` per-worker score scratch (`32*kvLen`) via per-worker `GetBuffer`/`PutBuffer` locks, and ran `sdpaQKT1Row` for the 5th query row of every head (`2.0` K/V sweeps/head instead of `1.25`).
+- **Changes**:
+  - Added `sdpaCompactSparseBoolMask` + `sdpaConvertIndexedHeadRowsToF32` in `internal/gobackend/fusedops/sdpa.go` to compact batch=1 head-invariant boolean masks when `>= 25%` of KV slots are FALSE across all query rows (converting and attending only over active KV indices).
+  - Added GQA head-group parallel splitting (`gBlockSize`, `numGBlocks` in `computeSDPALayout`/`runSDPATasks`), compact `[0..maxEffKV)` upfront K/V conversion when `numGBlocks > 1`, single pre-allocated shared worker scratch sized to `4*((maxEffKV+31)&^15)` (eliminating per-worker pool lock contention), and raised `sdpaHalfConvMinParallelElems` to `262144` to avoid extra parallel barriers on small KV prefixes.
+  - Extended `canBatchGQAHeads` in `avx512/sdpa.go` and `avx2/sdpa.go` to batch 4 Q-heads per query position whenever `groupSize >= 4 && qValidCount%4 != 0` (eliminating all 1-row remainder passes for `S=5`) and tightened `scoresStride` to `kvLenUnmaskedBase`.
+  - Added `TestSDPASpeculativeSparseAndGQA` and `BenchmarkSDPASpeculativeF16` in `sdpa_decode_split_test.go`.
+- **Microbenchmark Results (`BenchmarkSDPASpeculativeF16`, Ryzen 9 9950X3D)**:
+  - `Draft_F16_GQA4_S5_KV2058_Sparse210`: `341.6 µs` → **`35.9 µs` (`9.52×` faster)**.
+  - `Verify_F16_GQA16_S5_KV2048_Act1024`: `283.1 µs` → **`170.6 µs` (`1.66×` faster)**.
+  - `Verify_F16_GQA16_S5_KV2048_Act250`: `74.6 µs` → **`61.4 µs` (`1.21×` faster)**.
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Prefill**: `163.09 tok/s` → **`168.69 tok/s` (`+3.4%`)**.
+  - **Decode**: `7.17 tok/s` (`23.8s`) → **`7.29 tok/s` (`23.5s`, `+13.6%` cumulative over baseline, `+9.5%` faster than Ollama `6.66 tok/s`, Total Wall `25.4s` vs Ollama `30.7s`)**.
+
+### Step 4: SIMD Threshold-Pruned + 2-Stage Parallel Axis-Split `FusedTopK` (Float32 / Float16 / BFloat16)
+- **Bottleneck**: `execFusedTopKHalf` (`topk.go`) allocated a full `[axisSize]` Float32 slice per slice (`3.25 MB/op` for `[1, 4, 202048]`, `12.2 MB/op` for `[1, 15, 202048]`), converted elements via scalar `.Float32()`, ran scalar insertion sort, and only parallelized across `totalSlices = 4` (leaving 12/16 cores idle), taking `764 µs` in microbenchmark and `0.65–3.1 ms/step` end-to-end (with GC spikes up to `7.1 ms`).
+- **Changes**:
+  - Added AVX-512 (`4×16 = 64` floats/iter, `Mask32x16.ToBits()`) and AVX2 (`4×8 = 32` floats/iter, `Mask32x8.ToBits()`) threshold-pruned scanning in `internal/gobackend/fusedops/topk_simd_amd64.go` (strict `Greater`/`Less` is exact for NaNs and lower-index tie-breaking in ascending scans).
+  - Updated `internal/gobackend/fusedops/topk.go` to convert contiguous `Float16`/`BFloat16` in pooled L1-hot `4096`-float chunks (`sync.Pool`) using `ActiveHalfSliceConverters()`, and added 2-stage parallel axis splitting for `k <= 64`, `axisSize >= 32768`, `totalSlices < numWorkers` (non-overlapping `sp*axisSize/splits` partitions merged with exact `topKBetter` order).
+  - Added `TestFusedTopKLargeAndSpecials` (ties, NaNs, `±Inf`, largest/smallest, `k=1,16,32`, `F32`/`F16`/`BF16`) and `BenchmarkFusedTopK` in `topk_test.go`.
+- **Microbenchmark Results (`BenchmarkFusedTopK`, Ryzen 9 9950X3D)**:
+  - `DFlash2_F16_4x202048_k16`: `764.5 µs` (`3.25 MB/op`) → **`14.0 µs` (`3.6 KB/op`, `54.6×` faster, `900×` less allocation)**.
+  - `DFlash2_F16_15x202048_k16`: `1,339.0 µs` (`12.2 MB/op`) → **`24.9 µs` (`10.5 KB/op`, `53.8×` faster)**.
+  - `DFlash2_F32_4x202048_k16`: `205.1 µs` → **`14.0 µs` (`14.7×` faster)**.
+- **End-to-End `dolly -n=3` Results**: Prefill `174.41 tok/s` (`1.9s`), Decode `7.27 tok/s` (`23.5s`, Total Wall `25.4s`).
+
+### Step 5: SIMD Interleaved `FusedRoPE` (AVX-512 & AVX2), Pooled Half-Precision Scratch & Parallelization Threshold
+- **Bottleneck**:
+  1. `ropeRowsFloat32`, `ropeRowsF16`, `ropeRowsF16F32Tables`, `ropeRowsBF16`, and `ropeRowsBF16F32Tables` in `internal/gobackend/fusedops/rope.go` guarded their fast `ActiveHalfSliceConverters()` + SIMD rotation path with `if !interleaved`, forcing Muse-Glimmer's interleaved RoPE (`interleaved=true`, `[1, 5, 32, 128]` Float16 with Float32 cos/sin tables) through scalar `.Float32()` / `float16.FromFloat32` loops (`38.0 µs` microbenchmark, `~1.5 ms/step` across 41 calls).
+  2. In the existing half-precision fast path (split-half), local `var xBuf [2*512]float32` (and `cosBuf`/`sinBuf`) escaped to the heap on every parallel chunk (`20.9 KB/op` for 5 chunks) because `conv.Float16ToFloat32` and `rotFn` are indirect calls.
+  3. Parallelizing `totalRows >= 64` spawned 5 worker chunks even for tiny `40 KB` verify/draft tensors (`1x5x32x128` = `20,480` elements), where single-threaded SIMD takes `< 2.5 µs`.
+- **Changes**:
+  - Added `ropeInterleavedFloat32AVX512` and `ropeInterleavedFloat32AVX2` in `internal/gobackend/fusedops/rope_simd_amd64.go` using `VPERMPS` pair duplication (`[c0,c0,c1,c1,...]`), single-instruction adjacent pair swap (`VSHUFPS $0xB1` via `ConcatPermuteScalarsGrouped(1, 0, 3, 2, vx)`), sign-bit `VPXORD` mask (`±s` on even/odd lanes — intentionally avoiding Go 1.27 `archsimd`'s `MulAddOddSubEven`/`MulAddEvenSubOdd` whose x86 `VFMSUBADD`/`VFMADDSUB` mapping is inverted), and `VFMADD213PS` with `LoadFloat32x16Array`/`LoadFloat32x8Array` + `unsafe.Add` (zero per-iteration bounds checks).
+  - Removed the `!interleaved` restriction across all 5 `ropeRows*` helpers in `internal/gobackend/fusedops/rope.go` (benefiting AVX-512, AVX2, and ARM64 NEON via `ActiveHalfSliceConverters()`), pooled `ropeHalfScratch` in `sync.Pool` (eliminating per-chunk 4–8 KB heap allocations for both interleaved and split-half), and gated parallel dispatch on `totalRows >= 64 && totalElems >= 65536`.
+  - Added `TestExecFusedRoPEInterleavedMatchesScalar`, `TestRoPEInterleavedAMD64Kernels` (testing both AVX-512 and AVX2 kernels directly across odd/tail sizes), and `BenchmarkFusedRoPEInterleaved` in `rope_test.go` / `rope_simd_amd64_test.go`.
+- **Microbenchmark Results (`BenchmarkFusedRoPEInterleaved`, Ryzen 9 9950X3D)**:
+  - `MuseVerify_F16_F32Tab_Interleaved_1x5x32x128`: `37.97 µs` (`10 allocs`) → **`2.36 µs` (`3 allocs`, `16.1×` faster)**.
+  - `MuseVerify_F16_F32Tab_SplitHalf_1x5x32x128`: `6.55 µs` (`20.9 KB/op`) → **`3.29 µs` (`248 B/op`, `2.0×` faster, `84×` less alloc)**.
+  - `MusePrefill_F16_F32Tab_Interleaved_1x166x32x128`: `140.51 µs` → **`21.16 µs` (`6.6×` faster)**.
+  - `MuseVerify_F32_Interleaved_1x5x32x128`: `8.79 µs` → **`1.55 µs` (`5.7×` faster)**.
+  - `MuseVerify_BF16_F32Tab_Interleaved_1x5x32x128`: `19.44 µs` → **`4.13 µs` (`4.7×` faster)**.
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Decode**: `7.27 tok/s` (`23.5s`) → **`7.43 tok/s` (`23.0s`, `+2.2%` step gain, `+15.7%` cumulative over baseline `6.42 tok/s`, `+11.6%` faster than Ollama `6.66 tok/s`, Total Wall `25.0s` vs Ollama `30.7s`)**.
+
+### Step 6: L1-Hot Streaming Half-Precision → Q8_K/Q8_0 Activation Quantization & In-Tile Half Output Conversion in `FusedQuantizedDense`
+- **Bottleneck**:
+  - Post-Step-5 profiling of `swebench -n=3` showed `FusedQuantizedDense` (`Float16` in/out) spent **`11.14s` CPU in `float16ToFloat32AVX512Asm`** (`7.85s` in `ParallelConvertSlice[F16→F32]`) and **`4.78s` CPU in `float32ToFloat16AVX512Asm`** (`3.62s` in `ParallelConvertSlice[F32→F16]`).
+  - Both `execQuantizedDenseGGMLPanel` and `execFusedMultiQuantizedDense` allocated a full `[M, K]` Float32 buffer (up to `80 MB` for `[1024, 19968]` `down_proj` prefill), ran a separate `ParallelConvertSlice` pass across DRAM, and then ran a second parallel wave reading that Float32 buffer back from DRAM to quantize into `(qx, dxPairs)`.
+  - Single `execFusedQuantizedDense` (`down_proj`, `O_proj`, `lm_head`, `fc`) and the `M > 6` prefill branch of `execFusedMultiQuantizedDense` (`QKV+gate`) wrote full `[M, N]` Float32 outputs to DRAM and then ran a separate trailing `ParallelConvertSlice[F32→F16/BF16]` pass instead of converting tiles inline while L1/L2-hot via `QuantizedPanelGEMMConfig.TilePostFn`.
+- **Changes**:
+  - Added `quantizeGGMLPanelActivationsFromBuffer` + `quantizeGGMLPanelHalfActivations` in `internal/gobackend/fusedops/quantizeddense_ggml_unpack.go` using pooled L1D-resident `4096`-float (`16 KiB`) chunks (`quantActHalfChunkPool`, `sync.Pool`) to convert (`ActiveHalfSliceConverters()`) and quantize (`GetQuantizeGGMLActivationsArchDispatcher()` / scalar) `Float16`/`BFloat16` rows directly into `(qx, dxPairs)` in a single wave (parallelizing for `M*K >= 65536 && M > 1` so tiny decode inputs like `5×6656` avoid worker wakeups). Wired into both `execQuantizedDenseGGMLPanel` and `execFusedMultiQuantizedDense`.
+  - Added `makeHalfTilePostFn` in `internal/gobackend/fusedops/quantizeddense.go` and wired `TilePostFn` through `execQuantizedDenseGGMLCore` / `execQuantizedDenseGGMLPanel` and the `M > 6` non-gated prefill branch of `execFusedMultiQuantizedDense` (`quantizeddense_multi.go`), converting each L1/L2-hot Float32 output tile directly to `Float16`/`BFloat16` across AVX-512, AVX2, ARM64 NEON/SME, and scalar fallback without a trailing DRAM pass.
+  - Added bit-exact unit tests (`TestFusedQuantizedDenseHalfFusedActAndOut`, covering `F16`/`BF16`, `Q4_K`/`Q8_0`, single/multi, bias/SiLU) and `BenchmarkFusedQuantizedDenseHalfFused` in `quantizeddense_half_test.go`.
+- **Microbenchmark Results (`BenchmarkFusedQuantizedDenseHalfFused`, Ryzen 9 9950X3D)**:
+  - `Prefill_F16_Q4K_M1024_K19968_N6656`: `34.97 ms` → **`31.36 ms`** (`+11.5%` faster; `29.33–31.36 ms`, `56 → 40 allocs`).
+  - `Prefill_F16_Q4K_M1024_K6656_N4096`: `7.67 ms` → **`7.27 ms`** (`+5.5%` faster; `6.85–7.27 ms`, `57 → 42 allocs`).
+  - `Decode_F16_Q4K_M5_K6656_N6656`: `158.3 µs` (`36 allocs`) → **`142.8 µs` (`26 allocs`, `+10.8%` faster)**.
+- **End-to-End Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **`swebench -n=3`**: Prefill `171.87 →` **`179.31 tok/s`** (`10.9s → 10.4s`, `+4.3%`, **`2.42×` faster than Ollama `74.03 tok/s`**), Decode `8.66 →` **`8.78 tok/s`** (`29.3s → 28.9s`, `CPUTime/tok=899.7 ms`, `+10.0%` over baseline `7.98 tok/s`, **`+13.7%` faster than Ollama `7.72 tok/s`**), Total `39.4s`.
+  - **`dolly -n=3`**: Prefill `165.33 →` **`176.69 tok/s`** (`1.9s`, **`2.52×` faster than Ollama `70.00 tok/s`**), Decode `7.43 →` **`7.52 tok/s`** (`23.0s → 22.7s`, `+17.1%` over baseline `6.42 tok/s`, **`+12.9%` faster than Ollama `6.66 tok/s`**), Total **`24.6s`** vs Ollama **`30.7s`**.
+- **Also Analyzed (No Change Needed)**:
+  - `FusedDense((Float16)[1, 5, 6656], (Float16)[1664, 6656])`: Initial `GOMLX_OP_PROFILE=5` showed `552.5 µs` (`40.1 GB/s`), but `pprof` + a 709 MiB cold-DRAM ring benchmark (`32 × 22.15 MB`) showed steady-state cached execution is already **`381 µs` (`58.10 GB/s`, 98% of DDR5 peak)** — the higher `552.5 µs` average was due to the one-time `avx512PrepackRHSFloat16` on the first run of the 5-run window plus inter-op overlap.
+  - `go:ops_sequential` vs default `go` (`ops_parallel`): Tested on `dolly -n=3` (`7.35 tok/s` / `23.3s` vs `7.43 tok/s` / `23.0s`), confirming default inter-op parallelism is slightly faster.
+
+### Final End-to-End `-n=11` Results (10 Warm Examples, Ryzen 9 9950X3D, `-dtype=f16`, DFlash-2 `draft_block=5`)
+
+| Benchmark (`-n=11`) | Metric | Ollama CPU (saved) | GoMLX `"go"` (Optimized) | Speedup vs Ollama |
+| :--- | :--- | ---: | ---: | ---: |
+| **Dolly** (`-prompt_tokens=1024`) | Prefill | `73.90 tok/s` (`39.3s`) | **`179.15 tok/s`** (`16.2s`) | **`2.42×`** |
+| **Dolly** (`2.86 tok/step`, `46.6%` acc) | Decode | `7.85 tok/s` (`1m40s`) | **`8.99 tok/s`** (`1m26s`, `885.9 ms` CPU/tok, `7.97` cores) | **`1.15×` (`+14.5%`)** |
+| **Dolly** | Total Wall | `2m19s` (`139.6s`) | **`1m42s`** (`102s`) | **`1.37×`** |
+| **SWE-bench** (default `-prompt_tokens=1024`; Ollama saved at `8192`) | Prefill | `73.74 tok/s` (`4m20s`) | **`182.21 tok/s`** (`51.6s`) | **`2.47×`** |
+| **SWE-bench** (`2.65 tok/step`, `41.3%` acc) | Decode | `7.50 tok/s` (`2m50s`) | **`8.12 tok/s`** (`2m36s`, `984.4 ms` CPU/tok, `7.99` cores) | **`1.08×` (`+8.3%`)** |
+| **SWE-bench** | Total Wall | `7m11s` (`8192` prompt) | **`3m28s`** (`1024` prompt) | — |
+
+Verification: `GOEXPERIMENT=simd go test ./...`, `GOEXPERIMENT=none go test ./gobackend ./internal/gobackend/fusedops/... ./internal/gobackend/ops/...`, `GOEXPERIMENT=simd go test -race ./internal/gobackend/fusedops/... ./internal/gobackend/ops/...`, and `GOOS=darwin GOARCH=arm64` / `GOOS=linux GOARCH=arm64` builds all pass.
+
+
+
+
+
 
 
 

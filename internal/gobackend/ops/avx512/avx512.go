@@ -297,6 +297,9 @@ func DispatchBinaryTrailingAVX512(op compute.OpType, isLHS bool, lhs, rhs, out u
 		vec = rhs
 		scalar = lhs
 	}
+	if dtype == dtypes.Float16 {
+		return dispatchBinaryTrailingFloat16AVX512(op, isLHS, vec, scalar, out, A, B)
+	}
 
 	switch op {
 	case compute.OpTypeAdd:
@@ -436,14 +439,17 @@ func binaryMidDivLHSFloat32AVX512(vec, bcast, out unsafe.Pointer, A, B, C int)
 
 // DispatchBinaryMidAVX512 dispatches binary mid/leading/none broadcast operations to AVX-512 assembly kernels.
 func DispatchBinaryMidAVX512(op compute.OpType, isLHS bool, lhs, rhs, out unsafe.Pointer, A, B, C int, dtype dtypes.DType) bool {
-	if dtype != dtypes.Float32 {
-		return false
-	}
 	vec := lhs
 	bcast := rhs
 	if isLHS {
 		vec = rhs
 		bcast = lhs
+	}
+	if dtype == dtypes.Float16 {
+		return dispatchBinaryMidFloat16AVX512(op, isLHS, vec, bcast, out, A, B, C)
+	}
+	if dtype != dtypes.Float32 {
+		return false
 	}
 
 	switch op {

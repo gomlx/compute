@@ -27,16 +27,16 @@ func execQuantizedDenseGGMLCore(
 	M, K, N int,
 	outF32 []float32,
 	inTileAct activations.KernelFn[float32],
-) (bool, error) {
+	tilePostFn func(tileRow []float32, m, colStart int),
+) (appliedAct, appliedPost bool, err error) {
 	wType := data.weightGGMLType
 
 	var biasF32 []float32
 	if in.bias != nil || data.biasConstantData != nil {
 		var releaseBias func()
-		var err error
 		biasF32, releaseBias, err = resolveCachedFloat32Slice(backend, in.bias, data.biasConstantData)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		defer releaseBias()
 	}
@@ -45,29 +45,29 @@ func execQuantizedDenseGGMLCore(
 	if data.hasXQuant {
 		xBytes := in.x.Flat.([]uint8)
 		bytesPerRowX := in.x.RawShape.Dimensions[in.x.RawShape.Rank()-1]
-		if ok, err := execQuantizedDenseGGMLPanel(backend, nil, nil, xBytes, bytesPerRowX, in.weight, data.wConstantData, biasF32, outF32, M, K, N, wType, inTileAct); err != nil {
-			return false, err
+		if ok, pErr := execQuantizedDenseGGMLPanel(backend, nil, nil, xBytes, bytesPerRowX, in.weight, data.wConstantData, biasF32, outF32, M, K, N, wType, inTileAct, tilePostFn); pErr != nil {
+			return false, false, pErr
 		} else if ok {
-			return inTileAct != nil, nil
+			return inTileAct != nil, tilePostFn != nil, nil
 		}
 		weights := in.weight.Flat.([]uint8)
 		bytesPerRowW := in.weight.RawShape.Dimensions[1]
-		return false, quantizedDenseGGMLBlockInt(backend, xBytes, bytesPerRowX, weights, bytesPerRowW, biasF32, outF32, M, K, N, wType)
+		return false, false, quantizedDenseGGMLBlockInt(backend, xBytes, bytesPerRowX, weights, bytesPerRowW, biasF32, outF32, M, K, N, wType)
 	}
 
 	// Mode B2: On-the-fly dynamic Q8_0 / Q8_K quantization when QuantizedMatmul == true.
 	if data.quantizedMatmul {
-		if ok, err := execQuantizedDenseGGMLPanel(backend, in.x, data.actShareGroup, nil, 0, in.weight, data.wConstantData, biasF32, outF32, M, K, N, wType, inTileAct); err != nil {
-			return false, err
+		if ok, pErr := execQuantizedDenseGGMLPanel(backend, in.x, data.actShareGroup, nil, 0, in.weight, data.wConstantData, biasF32, outF32, M, K, N, wType, inTileAct, tilePostFn); pErr != nil {
+			return false, false, pErr
 		} else if ok {
-			return inTileAct != nil, nil
+			return inTileAct != nil, tilePostFn != nil, nil
 		}
 	}
 
 	// Float x input (for non-panel fallback or Mode A weight-only float matmul).
 	xF32, releaseX, err := bufferToFloat32Slice(backend, in.x)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer releaseX()
 
@@ -88,19 +88,20 @@ func execQuantizedDenseGGMLCore(
 		bytesPerRowX := (K / xType.ValuesPerBlock()) * xType.BytesPerBlock()
 		tmpXBuf, err := backend.GetBuffer(shapes.Make(dtypes.Uint8, M, bytesPerRowX))
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		defer backend.PutBuffer(tmpXBuf)
 		xBytes := tmpXBuf.Flat.([]uint8)
 		quantizeGGMLRows(backend, xF32, xBytes, M, K, bytesPerRowX, xType)
-		return false, quantizedDenseGGMLBlockInt(backend, xBytes, bytesPerRowX, weights, bytesPerRowW, biasF32, outF32, M, K, N, wType)
+		return false, false, quantizedDenseGGMLBlockInt(backend, xBytes, bytesPerRowX, weights, bytesPerRowW, biasF32, outF32, M, K, N, wType)
 	}
 
 	// Mode A: Weight-only float dequant + SIMD matmul (with bounded pooled weight chunks).
-	return execQuantizedDenseGGMLFloatMatmul(
+	appliedAct, err = execQuantizedDenseGGMLFloatMatmul(
 		backend, data, xF32, weights, biasF32, outF32,
 		M, K, N, bytesPerRowW, wType, defaultQuantizedFloatMaxScratchFloats,
 	)
+	return appliedAct, false, err
 }
 
 func quantizedDenseGGMLBlockInt(
