@@ -328,12 +328,17 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 				}
 			}
 
-			if cfg.ActFn != nil && colRangeStart < colRangeEnd {
+			if (cfg.ActFn != nil || cfg.TilePostFn != nil) && colRangeStart < colRangeEnd {
 				mStart := mb0 * mr
 				mLimit := min(mb1*mr, M)
 				for m := mStart; m < mLimit; m++ {
 					rowSlice := cfg.Out[m*N+nStart+colRangeStart : m*N+nStart+colRangeEnd]
-					cfg.ActFn(rowSlice, rowSlice)
+					if cfg.ActFn != nil {
+						cfg.ActFn(rowSlice, rowSlice)
+					}
+					if cfg.TilePostFn != nil {
+						cfg.TilePostFn(rowSlice, m, nStart+colRangeStart)
+					}
 				}
 			}
 		}
@@ -344,6 +349,23 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 	if cfg.Backend != nil && cfg.Backend.Scheduler != nil && cfg.Backend.Scheduler.IsEnabled() && totalWork > 4096 {
 		numWorkers := cfg.Backend.Scheduler.EffectiveParallelism()
 		if numWorkers > 1 {
+			if M == 1 && numStrips > 1 {
+				maxWorkers := cfg.Backend.DRAMWorkers(numStrips * stripBytes)
+				cfg.Backend.Scheduler.ParallelizeChunksUpTo(numStrips, 1, maxWorkers, func(sStart, sEnd int) {
+					runTile(0, 1, sStart, sEnd)
+				})
+				return
+			}
+			// Prefer column-strip partitioning when there are enough 16-column strips
+			// to balance all workers: each worker streams a disjoint 1/P slice of the weight
+			// matrix (staying L2/L3-resident) and reuses each strip across full mcBlocks rows
+			// instead of all P workers redundantly streaming the entire weight matrix.
+			if numStrips >= 2*numWorkers || (numStrips >= numWorkers && numMBlocks < 4*numWorkers) {
+				cfg.Backend.Scheduler.ParallelizeChunks(numStrips, 1, func(sStart, sEnd int) {
+					runTile(0, numMBlocks, sStart, sEnd)
+				})
+				return
+			}
 			if numMBlocks >= numWorkers || numStrips <= 1 {
 				if numMBlocks > 1 {
 					cfg.Backend.Scheduler.ParallelizeChunks(numMBlocks, 1, func(mbStart, mbEnd int) {
@@ -352,11 +374,7 @@ func DispatchQuantizedPanelGEMMAVX2(cfg *gobackend.QuantizedPanelGEMMConfig) {
 					return
 				}
 			} else if numMBlocks == 1 {
-				maxWorkers := 0
-				if M == 1 {
-					maxWorkers = cfg.Backend.DRAMWorkers(numStrips * stripBytes)
-				}
-				cfg.Backend.Scheduler.ParallelizeChunksUpTo(numStrips, 1, maxWorkers, func(sStart, sEnd int) {
+				cfg.Backend.Scheduler.ParallelizeChunks(numStrips, 1, func(sStart, sEnd int) {
 					runTile(0, 1, sStart, sEnd)
 				})
 				return

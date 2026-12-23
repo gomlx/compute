@@ -23,6 +23,31 @@ var sdpaDecodeSplitBlockFn func(
 	maxBlock, sumBlock []float32,
 )
 
+func activeSDPADecodeSplitBlockFn() gobackend.SDPADecodeSplitBlockFn {
+	if fn := gobackend.GetSDPADecodeSplitBlockArchDispatcher(); fn != nil {
+		return fn
+	}
+	if sdpaDecodeSplitBlockFn != nil {
+		return sdpaDecodeSplitBlockFn
+	}
+	return sdpaDecodeSplitBlockScalar
+}
+
+// sdpaDecodeSplitMaxWorkers returns the worker cap for Split-KV FlashDecoding.
+// Small KV chunks are dominated by fan-out barrier latency rather than compute; scale workers
+// with total MACs (~512K MACs per worker) and cap DRAM-bound low-GQA decode to DRAMWorkers.
+func sdpaDecodeSplitMaxWorkers(backend *gobackend.Backend, info sdpaLayoutInfo, kvLimit, kvBytes int) int {
+	eff := backend.Scheduler.EffectiveParallelism()
+	totalMACs := info.numHeads * kvLimit * info.headDim * 2
+	const minMACsPerWorker = 512 * 1024
+	workCap := max(1, totalMACs/minMACsPerWorker)
+	capW := min(eff, workCap)
+	if info.groupSize < 4 && kvBytes >= gobackend.DefaultDRAMProbeMinOpBytes {
+		capW = min(capW, backend.DRAMWorkers(kvBytes))
+	}
+	return capW
+}
+
 // sdpaDecodeSplitParams checks whether Split-KV FlashDecoding should run for this SDPA call.
 func sdpaDecodeSplitParams(
 	backend *gobackend.Backend,
@@ -31,37 +56,38 @@ func sdpaDecodeSplitParams(
 	mask, bias *gobackend.Buffer,
 	querySeqLen, keyValueSeqLen []int32,
 	elemBytes int,
-) (kvLimit, numSplits int, ok bool) {
+) (kvLimit, numSplits, maxWorkers int, ok bool) {
 	if info.batchSize != 1 || info.seqLen != 1 || data.causal || mask != nil || bias != nil {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	if backend == nil || backend.Scheduler == nil || !backend.Scheduler.IsEnabled() {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	if len(querySeqLen) > 0 && querySeqLen[0] <= 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	kvLimit = info.kvLen
 	if len(keyValueSeqLen) > 0 {
 		kvLimit = max(0, min(int(keyValueSeqLen[0]), info.kvLen))
 	}
-	const (
-		minKVForSplit = 128
-		minKVPerSplit = 64
-	)
+	const minKVForSplit = 128
+	minKVPerSplit := 64
+	if info.groupSize >= 8 {
+		minKVPerSplit = 32
+	}
 	if kvLimit < minKVForSplit {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	kvBytes := 2 * info.numKVHeads * kvLimit * info.headDim * elemBytes
-	maxWorkers := backend.DRAMWorkers(kvBytes)
+	maxWorkers = sdpaDecodeSplitMaxWorkers(backend, info, kvLimit, kvBytes)
 	if maxWorkers <= info.numKVHeads {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	numSplits = min(maxWorkers/info.numKVHeads, kvLimit/minKVPerSplit)
 	if numSplits < 2 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return kvLimit, numSplits, true
+	return kvLimit, numSplits, maxWorkers, true
 }
 
 // trySDPADecodeSplitHalf implements Split-KV FlashDecoding for single-token (seqLen == 1)
@@ -77,7 +103,7 @@ func trySDPADecodeSplitHalf[T any](
 	toF32 func([]float32, []T),
 	fromF32 func([]T, []float32),
 ) (bool, error) {
-	kvLimit, numSplits, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen, key.RawShape.DType.Size())
+	kvLimit, numSplits, maxWorkers, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen, key.RawShape.DType.Size())
 	if !ok {
 		return false, nil
 	}
@@ -122,19 +148,15 @@ func trySDPADecodeSplitHalf[T any](
 
 	chunkSize := (kvLimit + numSplits - 1) / numSplits
 	totalTasks := numKVHeads * numSplits
-	blockFn := sdpaDecodeSplitBlockFn
-	if blockFn == nil {
-		blockFn = sdpaDecodeSplitBlockScalar
-	}
+	blockFn := activeSDPADecodeSplitBlockFn()
 
 	// Per-worker L1/L2 scratch: kWork [chunkSize*headDim], vWork [chunkSize*headDim], scores [4*chunkSize].
 	kvChunkElems := chunkSize * headDim
 	scoresElems := 4 * chunkSize
 	workerElems := 2*kvChunkElems + scoresElems
 	workerShape := shapes.Make(dtypes.Float32, workerElems)
-	kvBytes := 2 * numKVHeads * kvLimit * headDim * key.RawShape.DType.Size()
 
-	backend.Scheduler.ParallelizeChunksUpTo(totalTasks, 1, backend.DRAMWorkers(kvBytes), func(startTask, endTask int) {
+	backend.Scheduler.ParallelizeChunksUpTo(totalTasks, 1, maxWorkers, func(startTask, endTask int) {
 		var buf *gobackend.Buffer
 		var flat []float32
 		if b, bErr := backend.GetBuffer(workerShape); bErr == nil && b != nil {
@@ -199,7 +221,7 @@ func trySDPADecodeSplitFloat32(
 	info sdpaLayoutInfo,
 	querySeqLen, keyValueSeqLen []int32,
 ) bool {
-	kvLimit, numSplits, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen, key.RawShape.DType.Size())
+	kvLimit, numSplits, maxWorkers, ok := sdpaDecodeSplitParams(backend, info, data, mask, bias, querySeqLen, keyValueSeqLen, key.RawShape.DType.Size())
 	if !ok {
 		return false
 	}
@@ -209,9 +231,14 @@ func trySDPADecodeSplitFloat32(
 	headDim := info.headDim
 	scale := float32(data.scale)
 
-	partialOutElems := numKVHeads * numSplits * groupSize * headDim
-	partialStatElems := numKVHeads * numSplits * groupSize
-	sharedElems := partialOutElems + 2*partialStatElems
+	chunkSize := (kvLimit + numSplits - 1) / numSplits
+	totalTasks := numKVHeads * numSplits
+	scoresPerTask := 4 * chunkSize
+
+	partialOutElems := totalTasks * groupSize * headDim
+	partialStatElems := totalTasks * groupSize
+	allScoresElems := totalTasks * scoresPerTask
+	sharedElems := partialOutElems + 2*partialStatElems + allScoresElems
 
 	sharedBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, sharedElems))
 	if err != nil {
@@ -220,35 +247,23 @@ func trySDPADecodeSplitFloat32(
 	defer backend.PutBuffer(sharedBuf)
 	shared := sharedBuf.Flat.([]float32)
 
-	partialOut := shared[:partialOutElems]
-	partialMax := shared[partialOutElems : partialOutElems+partialStatElems]
-	partialSum := shared[partialOutElems+partialStatElems:]
+	off := 0
+	partialOut := shared[off : off+partialOutElems]
+	off += partialOutElems
+	partialMax := shared[off : off+partialStatElems]
+	off += partialStatElems
+	partialSum := shared[off : off+partialStatElems]
+	off += partialStatElems
+	allScores := shared[off : off+allScoresElems]
 
 	qAll := query.Flat.([]float32)
 	kAll := key.Flat.([]float32)
 	vAll := value.Flat.([]float32)
 	outAll := output.Flat.([]float32)
 
-	chunkSize := (kvLimit + numSplits - 1) / numSplits
-	totalTasks := numKVHeads * numSplits
-	blockFn := sdpaDecodeSplitBlockFn
-	if blockFn == nil {
-		blockFn = sdpaDecodeSplitBlockScalar
-	}
+	blockFn := activeSDPADecodeSplitBlockFn()
 
-	scoresElems := 4 * chunkSize
-	workerShape := shapes.Make(dtypes.Float32, scoresElems)
-	kvBytes := 2 * numKVHeads * kvLimit * headDim * 4
-
-	backend.Scheduler.ParallelizeChunksUpTo(totalTasks, 1, backend.DRAMWorkers(kvBytes), func(startTask, endTask int) {
-		var scores []float32
-		if b, bErr := backend.GetBuffer(workerShape); bErr == nil && b != nil {
-			scores = b.Flat.([]float32)
-			defer backend.PutBuffer(b)
-		} else {
-			scores = make([]float32, scoresElems)
-		}
-
+	backend.Scheduler.ParallelizeChunksUpTo(totalTasks, 1, maxWorkers, func(startTask, endTask int) {
 		for taskIdx := startTask; taskIdx < endTask; taskIdx++ {
 			kvHeadIdx := taskIdx / numSplits
 			splitIdx := taskIdx % numSplits
@@ -266,6 +281,7 @@ func trySDPADecodeSplitFloat32(
 				continue
 			}
 
+			scores := allScores[taskIdx*scoresPerTask : (taskIdx+1)*scoresPerTask]
 			kvOff := kvHeadIdx*info.kvHeadStride + kvStart*info.kvSeqStride
 			qGroup := qAll[kvHeadIdx*groupSize*headDim : (kvHeadIdx+1)*groupSize*headDim]
 			blockFn(

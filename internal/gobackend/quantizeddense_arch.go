@@ -106,7 +106,8 @@ type QuantizedPanelGEMMConfig struct {
 	Format         QuantizedPanelFormat    // Binary layout of Panel (default QuantizedPanelUint8F32)
 	SymOffset      float32                 // Multiplier for m_w = SymOffset * d_w when Format is Uint4F16Sym or Uint8F16Sym
 	WideUnsigned   bool                    // True if unsigned weight values can exceed 63 (e.g. 8-bit formats)
-	ActFn          func(in, out []float32) // Optional in-tile elementwise activation applied in L1 cache
+	ActFn          func(in, out []float32)                   // Optional in-tile elementwise activation applied in L1/L2 cache
+	TilePostFn     func(rowSlice []float32, m, colStart int) // Optional L2-hot tile post-op after ActFn (e.g. gated-FFN multiply)
 }
 
 // QuantizedPanelGEMMArchFn executes a tiled quantized panel GEMM chunk.
@@ -473,6 +474,9 @@ func ExecQuantizedPanelGEMMScalar(cfg *QuantizedPanelGEMMConfig) {
 			}
 			if cfg.ActFn != nil {
 				cfg.ActFn(outRow, outRow)
+			}
+			if cfg.TilePostFn != nil {
+				cfg.TilePostFn(outRow, m, nStart)
 			}
 		}
 	}
