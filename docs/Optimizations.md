@@ -1331,6 +1331,18 @@ Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4
   - `Prefill_M166_K19968_N6656`: `41.21 ms` (`1,071 GOPS/s`) → **`35.54 ms` (`1,241 GOPS/s`, `+15.9%`)**
   - `Prefill_M512_K6656_N19968`: `123.39 ms` (`1,103 GOPS/s`) → **`104.42 ms` (`1,303 GOPS/s`, `+18.1%`)**
 
+### Final Full-Benchmark Results (`-n=11`, 10 warm examples, Ryzen 9 9950X3D AVX-512)
+
+| Benchmark (`Muse-Glimmer-1.5-30B-Q4_K`) | Metric | GoMLX Baseline (`-n=4`) | GoMLX Final (`-n=11`, 10 warm) | Saved Ollama (`llama.cpp`, `-n=11`) | GoMLX vs Ollama |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`dolly`** (`prompt_tokens=1024`, `gen_tokens=128`) | **Prefill** | `107.63 tok/s` | **`177.64 tok/s`** (`16.4s`) | `76.05 tok/s` (`38.2s`) | **`2.34×` faster** (`-21.8s`) |
+| **`dolly`** (`2906 prompt`, `823 gen`) | **Decode** | `3.74 tok/s` | **`3.84 tok/s`** (`3m31s`, `avg_cores=4.02`) | `3.81 tok/s` (`3m35s`) | **`+0.8%` faster** (`-4s`) |
+| **`dolly`** | **Total Wall** | — | **`3m48s`** (`98.00%` token match) | `4m14s` | **`-26s` (`10.2%` faster)** |
+| **`swebench`** (`prompt_tokens=1024`, `gen_tokens=128`) | **Prefill** | `126.04 tok/s` | **`181.06 tok/s`** (`51.9s`) | `75.57 tok/s` *(saved at `8192`)* | **`2.40×` faster** |
+| **`swebench`** (`9402 prompt`, `1280 gen`) | **Decode** | `3.70 tok/s` | **`3.83 tok/s`** (`5m31s`, `avg_cores=4.05`) | `3.76 tok/s` (`5m40s`) | **`+1.9%` faster** (`-9s`) |
+
+At `3.83–3.84 tok/s` over `14.91 GB` of active `Q4_K` weights per token, GoMLX sustains **`57.1–57.3 GB/s`** end-to-end effective DRAM bandwidth (~`97.4%` of the host's `58.8 GB/s` dual-channel DDR5 streaming peak), beating Ollama (`llama.cpp`) on both prefill (`2.34×–2.40×` faster) and decode (`+0.8%–+1.9%` faster) across both datasets.
+
 
 
 

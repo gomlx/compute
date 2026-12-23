@@ -1,5 +1,13 @@
 ## Next
 
+- 2026-12-23:
+  - `internal/gobackend`, `internal/gobackend/fusedops`, `internal/gobackend/fusedops/{avx512,avx2,neon}`:
+    - Rewrote Q4_K prefill GEMM microkernels with super-block `int32` scale accumulation (bulk-unpacking scales/mins and applying `d`/`dmin`/`dx` float scaling once per 256-K super-block instead of 8×) across AVX-512 (`quantizedPanelKernel6x32Q4KAVX512VNNIAsm`, `+49%–+66%`, `10.3–10.9 TOPS/s`), AVX2 (`quantizedPanelKernel3x16Q4KAVX2Asm`, `+10%`), and ARM64 NEON (`quantizedPanelKernel3x16Q4KNEONAsm`, `+16%–+19%` on Apple M6). Added column strip-group (`N`-split) prefill partitioning across AVX-512/AVX2/NEON and increased `1x16` contiguous decode `PREFETCHNTA` lookahead from `+512 B` to `+1536 B`.
+    - Added AVX-512 and AVX2 assembly Split-KV SDPA decode dispatchers (`sdpa_arch.go`, `{avx512,avx2}/sdpa.go`, `sdpa_decode_split.go`) with pre-sliced per-task scratch and MAC-scaled worker selection (`1.83×–2.13×` faster on GQA-16 `H32/KV2/D128`).
+    - Extended `fuseSingleConsumerDenseActivations` (`executable.go`) to fuse standalone `OpTypeLogistic` (`Sigmoid`) and `OpTypeTanh` (`Tanh`) into `FusedDense`/`FusedQuantizedDense` and dead-eliminate non-SwiGLU pass-through `OpTypeFusedActivation` nodes.
+    - Added gated-FFN `Mul(act(gate_proj), up_proj)` fusion (`fuseGatedMultiQuantizedDenseMul`, `quantizeddense_multi*.go`) backed by a generic L2-hot `TilePostFn` epilogue hook for prefill (`M > 6`) and a single-wave L1d multiply path for decode (`M <= 6`).
+    - End-to-end on `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, Ryzen 9 9950X3D, `-n=11` / 10 warm examples): `dolly` prefill **`177.64 tok/s`** (`2.34×` faster than Ollama `76.05`) and decode **`3.84 tok/s`** (vs Ollama `3.81`, total `3m48s` vs `4m14s`); `swebench` prefill **`181.06 tok/s`** (`2.40×` faster than Ollama `75.57`) and decode **`3.83 tok/s`** (vs Ollama `3.76`, sustaining `57.3 GB/s` effective DDR5 bandwidth). See `docs/Optimizations.md`.
+
 - 2026-12-22:
   - `compute`, `shapeinference`, `internal/gobackend/fusedops`, `support/backendtest`:
     - Added `QuantFP4` (`FP4E2M1LookupTable`, 4-bit OCP FP4 E2M1 / NVIDIA NVFP4) to `QuantizationScheme`, `shapeinference.QuantizedGather`, `shapeinference.FusedQuantizedDense`, and `gobackend`'s `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` executors.
