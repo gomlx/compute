@@ -1390,6 +1390,24 @@ CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottleneck
 - **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
   - **Decode**: `7.04 tok/s` (`24.3s`, `342.3 ms/step`) → **`7.17 tok/s` (`23.8s`, `335.2 ms/step`, `-7.1 ms/step`, `+11.7%` cumulative over baseline, `+7.7%` faster than Ollama `6.66 tok/s`)**.
 
+### Step 3: Sparse Boolean-Mask Compaction, GQA Head-Group Splitting & Multi-Query 4-Head GQA Batching in SDPA
+- **Bottleneck**:
+  1. DFlash-2 Draft SDPA (`[1, 5, 32, 128]` × `[1, 2058, 8, 128]`) concatenates `[ctxKV (len 2048, ~90% masked FALSE) | selfKV (len 10)]`; `sdpaBoolMaskActiveKV` saw active tokens at index `2057`, converting and scoring all `2058` KV positions (`341.6 µs/layer` microbenchmark, `789 µs × 5 = 3.9 ms/step` end-to-end).
+  2. Target Verify SDPA (`B=1, KV=2, GQA=16, S=5`) launched only `batch * numKVHeads = 2` parallel tasks on 16 cores (14 cores idle), allocated `262 KB` per-worker score scratch (`32*kvLen`) via per-worker `GetBuffer`/`PutBuffer` locks, and ran `sdpaQKT1Row` for the 5th query row of every head (`2.0` K/V sweeps/head instead of `1.25`).
+- **Changes**:
+  - Added `sdpaCompactSparseBoolMask` + `sdpaConvertIndexedHeadRowsToF32` in `internal/gobackend/fusedops/sdpa.go` to compact batch=1 head-invariant boolean masks when `>= 25%` of KV slots are FALSE across all query rows (converting and attending only over active KV indices).
+  - Added GQA head-group parallel splitting (`gBlockSize`, `numGBlocks` in `computeSDPALayout`/`runSDPATasks`), compact `[0..maxEffKV)` upfront K/V conversion when `numGBlocks > 1`, single pre-allocated shared worker scratch sized to `4*((maxEffKV+31)&^15)` (eliminating per-worker pool lock contention), and raised `sdpaHalfConvMinParallelElems` to `262144` to avoid extra parallel barriers on small KV prefixes.
+  - Extended `canBatchGQAHeads` in `avx512/sdpa.go` and `avx2/sdpa.go` to batch 4 Q-heads per query position whenever `groupSize >= 4 && qValidCount%4 != 0` (eliminating all 1-row remainder passes for `S=5`) and tightened `scoresStride` to `kvLenUnmaskedBase`.
+  - Added `TestSDPASpeculativeSparseAndGQA` and `BenchmarkSDPASpeculativeF16` in `sdpa_decode_split_test.go`.
+- **Microbenchmark Results (`BenchmarkSDPASpeculativeF16`, Ryzen 9 9950X3D)**:
+  - `Draft_F16_GQA4_S5_KV2058_Sparse210`: `341.6 µs` → **`35.9 µs` (`9.52×` faster)**.
+  - `Verify_F16_GQA16_S5_KV2048_Act1024`: `283.1 µs` → **`170.6 µs` (`1.66×` faster)**.
+  - `Verify_F16_GQA16_S5_KV2048_Act250`: `74.6 µs` → **`61.4 µs` (`1.21×` faster)**.
+- **End-to-End `dolly -n=3` Results (2 warm examples, `-dtype=f16`, `draft_block=5`)**:
+  - **Prefill**: `163.09 tok/s` → **`168.69 tok/s` (`+3.4%`)**.
+  - **Decode**: `7.17 tok/s` (`23.8s`) → **`7.29 tok/s` (`23.5s`, `+13.6%` cumulative over baseline, `+9.5%` faster than Ollama `6.66 tok/s`, Total Wall `25.4s` vs Ollama `30.7s`)**.
+
+
 
 
 

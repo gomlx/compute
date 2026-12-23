@@ -791,7 +791,9 @@ type sdpaLayoutInfo struct {
 	qSeqStride, kvSeqStride                    int
 	qBatchStride, kvBatchStride                int
 	qHeadStride, kvHeadStride                  int
-	qBlockSize, numQBlocks, totalTasks         int
+	qBlockSize, numQBlocks                     int
+	gBlockSize, numGBlocks                     int
+	totalTasks                                 int
 	scratchSize                                int
 	totalMACs                                  int
 	useSMEPath                                 bool
@@ -851,7 +853,28 @@ func computeSDPALayout(backend *gobackend.Backend, query, key *gobackend.Buffer,
 	if info.seqLen > 0 {
 		info.numQBlocks = (info.seqLen + info.qBlockSize - 1) / info.qBlockSize
 	}
-	info.totalTasks = headTasks * info.numQBlocks
+	// When batch*numKVHeads*numQBlocks leaves CPU cores idle on high-GQA attention (e.g.
+	// Muse-Glimmer verify: B=1, KV=2, GQA=16, S=5), split groupSize into 4-head GQA blocks
+	// so workers parallelize across Q-head groups while preserving 4-head SIMD batching.
+	info.gBlockSize = info.groupSize
+	info.numGBlocks = 1
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && !info.useSMEPath {
+		numWorkers := backend.Scheduler.EffectiveParallelism()
+		baseTasks := headTasks * info.numQBlocks
+		if numWorkers > 1 && baseTasks < numWorkers && info.groupSize >= 8 && info.totalMACs >= 256*1024 {
+			neededGBlocks := (numWorkers + baseTasks - 1) / baseTasks
+			// Keep each block a multiple of 4 (>= 4) for 4-head GQA batching in AVX-512/AVX2.
+			maxGBlocks := info.groupSize / 4
+			targetGBlocks := min(neededGBlocks, maxGBlocks)
+			if targetGBlocks >= 2 {
+				gBlock := ((info.groupSize+targetGBlocks-1)/targetGBlocks + 3) &^ 3
+				gBlock = max(4, gBlock)
+				info.gBlockSize = gBlock
+				info.numGBlocks = (info.groupSize + gBlock - 1) / gBlock
+			}
+		}
+	}
+	info.totalTasks = headTasks * info.numGBlocks * info.numQBlocks
 	info.scratchSize = max(32*info.kvLen+64, 128)
 	if info.useSMEPath {
 		kvPadded := (info.kvLen + 31) &^ 31
@@ -866,7 +889,7 @@ func runSDPATasks[W any](
 	reverseQBlocks bool,
 	initWorker func() W,
 	cleanupWorker func(W),
-	runTask func(worker W, batchIdx, kvHeadIdx, qStart, qEnd int),
+	runTask func(worker W, batchIdx, kvHeadIdx, gStart, gEnd, qStart, qEnd int),
 ) {
 	minParallelMACs := 1024 * 1024
 	if backend != nil && backend.Scheduler != nil && backend.Scheduler.EffectiveParallelism() < backend.Scheduler.UnscaledParallelism() {
@@ -884,6 +907,7 @@ func runSDPATasks[W any](
 		var fastWorkers atomic.Int32
 		var droppedWorkers atomic.Int32
 		preferFastCluster := info.useSMEPath && simdarch.NumHighPerfSMEUnits > 0
+		gQBlocks := info.numGBlocks * info.numQBlocks
 
 		backend.Scheduler.SaturateUpTo(workersToStart, func() {
 			if preferFastCluster {
@@ -917,8 +941,10 @@ func runSDPATasks[W any](
 				if taskIdx >= info.totalTasks {
 					break
 				}
-				headTaskIdx := taskIdx / info.numQBlocks
-				qBlockIdx := taskIdx % info.numQBlocks
+				headTaskIdx := taskIdx / gQBlocks
+				rem := taskIdx % gQBlocks
+				gBlockIdx := rem / info.numQBlocks
+				qBlockIdx := rem % info.numQBlocks
 				if reverseQBlocks {
 					// Longest-Processing-Time-First for causal attention: dispatch the heaviest
 					// (largest qIdx) query blocks first to minimize parallel tail imbalance.
@@ -926,9 +952,11 @@ func runSDPATasks[W any](
 				}
 				batchIdx := headTaskIdx / info.numKVHeads
 				kvHeadIdx := headTaskIdx % info.numKVHeads
+				gStart := gBlockIdx * info.gBlockSize
+				gEnd := min(gStart+info.gBlockSize, info.groupSize)
 				qStart := qBlockIdx * info.qBlockSize
 				qEnd := min(qStart+info.qBlockSize, info.seqLen)
-				runTask(w, batchIdx, kvHeadIdx, qStart, qEnd)
+				runTask(w, batchIdx, kvHeadIdx, gStart, gEnd, qStart, qEnd)
 			}
 		})
 		return
@@ -940,9 +968,12 @@ func runSDPATasks[W any](
 	}
 	for batchIdx := range info.batchSize {
 		for kvHeadIdx := range info.numKVHeads {
-			for qStart := 0; qStart < info.seqLen; qStart += info.qBlockSize {
-				qEnd := min(qStart+info.qBlockSize, info.seqLen)
-				runTask(w, batchIdx, kvHeadIdx, qStart, qEnd)
+			for gStart := 0; gStart < info.groupSize; gStart += info.gBlockSize {
+				gEnd := min(gStart+info.gBlockSize, info.groupSize)
+				for qStart := 0; qStart < info.seqLen; qStart += info.qBlockSize {
+					qEnd := min(qStart+info.qBlockSize, info.seqLen)
+					runTask(w, batchIdx, kvHeadIdx, gStart, gEnd, qStart, qEnd)
+				}
 			}
 		}
 	}
@@ -988,14 +1019,14 @@ func sdpaTrimAdditiveKeyMaskFloat[T ~float32 | ~float64](additiveMaskSlice []T, 
 	return nil, lastValid + 1
 }
 
-func sdpaMaskBiasGroupSlice[T any](data []T, batchIdx, kvHeadIdx, groupSize, batchStride, headStride, sliceLen int) (slice []T, groupStride int) {
+func sdpaMaskBiasGroupSlice[T any](data []T, batchIdx, qHeadStart, gLen, batchStride, headStride, sliceLen int) (slice []T, groupStride int) {
 	if len(data) == 0 {
 		return nil, 0
 	}
-	offset := batchIdx*batchStride + kvHeadIdx*groupSize*headStride
+	offset := batchIdx*batchStride + qHeadStart*headStride
 	end := offset + sliceLen
-	if headStride > 0 && groupSize > 1 {
-		end = offset + (groupSize-1)*headStride + sliceLen
+	if headStride > 0 && gLen > 1 {
+		end = offset + (gLen-1)*headStride + sliceLen
 		groupStride = headStride
 	}
 	return data[offset:end], groupStride
@@ -1059,7 +1090,8 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 				backend.PutBuffer(w.buf)
 			}
 		},
-		func(w genericWorker, batchIdx, kvHeadIdx, qStart, qEnd int) {
+		func(w genericWorker, batchIdx, kvHeadIdx, gStart, gEnd, qStart, qEnd int) {
+			gLen := gEnd - gStart
 			qLimit := info.seqLen
 			kvLimit := info.kvLen
 			if len(querySeqLen) > 0 {
@@ -1068,11 +1100,12 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 			if len(keyValueSeqLen) > 0 {
 				kvLimit = max(0, min(int(keyValueSeqLen[batchIdx]), info.kvLen))
 			}
-			qOff := batchIdx*info.qBatchStride + kvHeadIdx*info.groupSize*info.qHeadStride
+			qHeadStart := kvHeadIdx*info.groupSize + gStart
+			qOff := batchIdx*info.qBatchStride + qHeadStart*info.qHeadStride
 			kvOff := batchIdx*info.kvBatchStride + kvHeadIdx*info.kvHeadStride
 
-			additiveMaskSlice, maskGroupStride := sdpaMaskBiasGroupSlice(additiveMask, batchIdx, kvHeadIdx, info.groupSize, maskBatchStride, maskHeadStride, maskSliceLen)
-			booleanMaskSlice, boolGroupStride := sdpaMaskBiasGroupSlice(booleanMask, batchIdx, kvHeadIdx, info.groupSize, maskBatchStride, maskHeadStride, maskSliceLen)
+			additiveMaskSlice, maskGroupStride := sdpaMaskBiasGroupSlice(additiveMask, batchIdx, qHeadStart, gLen, maskBatchStride, maskHeadStride, maskSliceLen)
+			booleanMaskSlice, boolGroupStride := sdpaMaskBiasGroupSlice(booleanMask, batchIdx, qHeadStart, gLen, maskBatchStride, maskHeadStride, maskSliceLen)
 			if len(booleanMaskSlice) > 0 {
 				maskGroupStride = boolGroupStride
 			}
@@ -1084,7 +1117,7 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 				}
 			}
 
-			additiveBiasSlice, biasGroupStride := sdpaMaskBiasGroupSlice(additiveBias, batchIdx, kvHeadIdx, info.groupSize, biasBatchStride, biasHeadStride, biasSliceLen)
+			additiveBiasSlice, biasGroupStride := sdpaMaskBiasGroupSlice(additiveBias, batchIdx, qHeadStart, gLen, biasBatchStride, biasHeadStride, biasSliceLen)
 
 			if archFn != nil {
 				if qF32, ok := any(q).([]float32); ok {
@@ -1107,7 +1140,7 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 						addMaskF32, booleanMaskSlice, maskGroupStride,
 						addBiasF32, biasGroupStride,
 						scratchF32,
-						info.groupSize, qStart, qEnd, info.kvLen, info.headDim,
+						gLen, qStart, qEnd, info.kvLen, info.headDim,
 						float32(scale), causal,
 						qLimit, kvLimit,
 					) {
@@ -1122,7 +1155,7 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 				additiveBiasSlice, biasGroupStride, biasSeqStride,
 				w.scores,
 				out,
-				info.groupSize, qStart, qEnd, info.kvLen, info.headDim, scale, causal,
+				gLen, qStart, qEnd, info.kvLen, info.headDim, scale, causal,
 				qLimit, kvLimit,
 			)
 		},
@@ -1130,7 +1163,7 @@ func sdpaMultiHeadGeneric[T float32 | float64](
 }
 
 const (
-	sdpaHalfConvMinParallelElems = gobackend.ParallelHalfConvThreshold
+	sdpaHalfConvMinParallelElems = 262144
 	sdpaHalfConvBlockElems       = 1024
 )
 
@@ -1219,6 +1252,114 @@ func sdpaConvertHeadRowsFromF32[T any](dst []T, src []float32, base, seqStride, 
 			fromF32(dst[gDst+r*seqStride:gDst+r*seqStride+headDim], src[gSrc+r*headDim:gSrc+(r+1)*headDim])
 		}
 	}
+}
+
+// sdpaConvertIndexedHeadRowsToF32 converts only the KV rows listed in activeIndices into
+// contiguous destination rows dst[0 : len(activeIndices)*headDim], batching contiguous index runs
+// when seqStride == headDim.
+func sdpaConvertIndexedHeadRowsToF32[T any](dst []float32, src []T, base, seqStride int, activeIndices []int, headDim int, toF32 func([]float32, []T)) {
+	n := len(activeIndices)
+	if n == 0 {
+		return
+	}
+	if seqStride == headDim {
+		for i := 0; i < n; {
+			runStart := activeIndices[i]
+			runEnd := i + 1
+			for runEnd < n && activeIndices[runEnd] == runStart+(runEnd-i) {
+				runEnd++
+			}
+			runLen := runEnd - i
+			s := base + runStart*headDim
+			toF32(dst[i*headDim:(i+runLen)*headDim], src[s:s+runLen*headDim])
+			i = runEnd
+		}
+		return
+	}
+	for i, ki := range activeIndices {
+		s := base + ki*seqStride
+		toF32(dst[i*headDim:(i+1)*headDim], src[s:s+headDim])
+	}
+}
+
+// sdpaCompactSparseBoolMask checks whether a head-invariant batch=1 boolean mask leaves at least
+// 25% of [0..kvLim) positions completely FALSE across all query rows (such as DFlash-2's
+// concatenated [ctxKV | selfKV] mask). When beneficial, it returns the active KV indices and
+// compacted [qLim, activeCount] boolean mask (nil if maskSeqStride == 0 or qLim == 1).
+func sdpaCompactSparseBoolMask(boolMask []bool, maskSeqStride, qLim, kvLim int) (activeIndices []int, compactMask []bool) {
+	if len(boolMask) == 0 || qLim <= 0 || kvLim < 64 {
+		return nil, nil
+	}
+	mRows := 1
+	if maskSeqStride > 0 {
+		mRows = qLim
+	}
+	var unionStack [4096]byte
+	var union []byte
+	if kvLim <= len(unionStack) {
+		union = unionStack[:kvLim]
+		clear(union)
+	} else {
+		union = make([]byte, kvLim)
+	}
+	for r := range mRows {
+		row := boolMask[r*maskSeqStride : r*maskSeqStride+kvLim]
+		ki := 0
+		for ; ki+8 <= kvLim; ki += 8 {
+			w := *(*uint64)(unsafe.Pointer(&row[ki]))
+			*(*uint64)(unsafe.Pointer(&union[ki])) |= w
+		}
+		for ; ki < kvLim; ki++ {
+			if row[ki] {
+				union[ki] = 1
+			}
+		}
+	}
+	activeCount := 0
+	for ki := 0; ki < kvLim; {
+		if ki+8 <= kvLim && *(*uint64)(unsafe.Pointer(&union[ki])) == 0 {
+			ki += 8
+			continue
+		}
+		if union[ki] != 0 {
+			activeCount++
+		}
+		ki++
+	}
+	if activeCount == 0 || activeCount*4 > kvLim*3 {
+		return nil, nil
+	}
+	activeIndices = make([]int, 0, activeCount)
+	for ki := 0; ki < kvLim; {
+		if ki+8 <= kvLim && *(*uint64)(unsafe.Pointer(&union[ki])) == 0 {
+			ki += 8
+			continue
+		}
+		if union[ki] != 0 {
+			activeIndices = append(activeIndices, ki)
+		}
+		ki++
+	}
+	if mRows == 1 {
+		return activeIndices, nil
+	}
+	compactMask = make([]bool, mRows*activeCount)
+	allTrue := true
+	for r := range mRows {
+		srcRow := boolMask[r*maskSeqStride : r*maskSeqStride+kvLim]
+		dstRow := compactMask[r*activeCount : (r+1)*activeCount]
+		for j, ki := range activeIndices {
+			v := srcRow[ki]
+			dstRow[j] = v
+			if !v {
+				allTrue = false
+			}
+		}
+	}
+	if allTrue {
+		compactMask = nil
+	}
+	return activeIndices, compactMask
 }
 
 // sdpaMultiHeadHalf executes Float16/BFloat16 SDPA using hardware-accelerated slice converters.
@@ -1334,17 +1475,36 @@ func sdpaMultiHeadHalf[T any](
 		keyValueSeqLen = effKVLimits
 	}
 
+	// Sparse boolean mask compaction for head-invariant batch=1 attention (e.g. DFlash-2 draft
+	// concatenating [ctxKV | selfKV] where most middle KV slots are masked FALSE across all rows).
+	var sparseKVIndices []int
+	var sparseBoolMask []bool
+	if info.batchSize == 1 && len(rawBoolMask) > 0 && maskHeadStride == 0 && bias == nil && !data.causal && info.seqLen <= 32 && maxEffKV >= 64 {
+		qLim0 := info.seqLen
+		if len(querySeqLen) > 0 {
+			qLim0 = max(0, min(int(querySeqLen[0]), info.seqLen))
+		}
+		sparseKVIndices, sparseBoolMask = sdpaCompactSparseBoolMask(rawBoolMask, maskSeqStride, qLim0, maxEffKV)
+		if len(sparseKVIndices) > 0 {
+			maxEffKV = len(sparseKVIndices)
+			effKVLimits[0] = int32(maxEffKV)
+			keyValueSeqLen = effKVLimits
+			trimmedKV = true
+		}
+	}
+
 	localQOut := !data.causal || info.numQBlocks == 1
-	// Keep K/V conversion inside each worker's L1/L2 scratch when a single Q-block
-	// covers the head, or when each active KV head fits comfortably in L1/L2 (<= 128 KB F32)
-	// and fan-out duplication is modest, eliminating global kF32/vF32 allocations
-	// and the upfront conversion barrier.
+	// Keep K/V conversion inside each worker's L1/L2 scratch when a single Q-block and single
+	// GQA-group block cover each KV head (zero redundant conversion), or when each active KV head
+	// fits comfortably in L1/L2 (<= 128 KB F32). When numGBlocks > 1 (multiple workers sharing the
+	// same KV head), convert K/V once upfront so shared KV rows stay L2/L3-hot without duplication.
 	kvHeadElems := maxEffKV * info.headDim
-	localKV := localQOut && (info.numQBlocks == 1 || (info.numQBlocks <= 32 && kvHeadElems <= 32768))
+	localKV := localQOut && info.numGBlocks == 1 && (info.numQBlocks == 1 || (info.numQBlocks <= 32 && kvHeadElems <= 32768))
 
 	var qF32, kF32, vF32, outF32 *gobackend.Buffer
 	var err error
 	pairs := make([]sdpaHalfToF32Pair[T], 0, 5)
+	sparseSharedKV := false
 
 	if !localQOut {
 		qF32, err = sdpaAllocF32Buffer(backend, query)
@@ -1362,58 +1522,144 @@ func sdpaMultiHeadHalf[T any](
 		pairs = append(pairs, sdpaHalfToF32Pair[T]{dst: qF32.Flat.([]float32), src: query.Flat.([]T)})
 	}
 
+	// Compact upfront K/V conversion: when !localKV and trimmedKV, allocate only the active
+	// [0..maxEffKV) prefix (e.g. 255 instead of 2048) to keep kF32/vF32 compact and L2/L3-hot.
+	kBatchStrideF32 := info.kvBatchStride
+	kHeadStrideF32 := info.kvHeadStride
+	kSeqStrideF32 := info.kvSeqStride
 	if !localKV {
-		kF32, err = sdpaAllocF32Buffer(backend, key)
-		if err != nil {
-			return err
-		}
-		defer backend.PutBuffer(kF32)
-
-		vF32, err = sdpaAllocF32Buffer(backend, value)
-		if err != nil {
-			return err
-		}
-		defer backend.PutBuffer(vF32)
-
-		kDst := kF32.Flat.([]float32)
-		kSrc := key.Flat.([]T)
-		vDst := vF32.Flat.([]float32)
-		vSrc := value.Flat.([]T)
-		if trimmedKV {
+		if len(sparseKVIndices) > 0 {
+			// Compact only the active KV rows once into [numKVHeads, activeKV, headDim] F32.
+			compactShape := shapes.Make(dtypes.Float32, info.numKVHeads, maxEffKV, info.headDim)
+			kF32, err = backend.GetBuffer(compactShape)
+			if err != nil {
+				return err
+			}
+			defer backend.PutBuffer(kF32)
+			vF32, err = backend.GetBuffer(compactShape)
+			if err != nil {
+				return err
+			}
+			defer backend.PutBuffer(vF32)
+			kDst := kF32.Flat.([]float32)
+			vDst := vF32.Flat.([]float32)
+			kSrc := key.Flat.([]T)
+			vSrc := value.Flat.([]T)
+			headElems := maxEffKV * info.headDim
+			for h := range info.numKVHeads {
+				kvOff := h * info.kvHeadStride
+				sdpaConvertIndexedHeadRowsToF32(kDst[h*headElems:(h+1)*headElems], kSrc, kvOff, info.kvSeqStride, sparseKVIndices, info.headDim, toF32)
+				sdpaConvertIndexedHeadRowsToF32(vDst[h*headElems:(h+1)*headElems], vSrc, kvOff, info.kvSeqStride, sparseKVIndices, info.headDim, toF32)
+			}
+			sparseSharedKV = true
+		} else if trimmedKV && localQOut && maxEffKV > 0 {
+			// Allocate compact [batch, maxEffKV, numKVHeads, headDim] (BSHD) or [batch, numKVHeads, maxEffKV, headDim] (BHSD).
+			compactElems := info.batchSize * maxEffKV * info.numKVHeads * info.headDim
+			compactShape := shapes.Make(dtypes.Float32, compactElems)
+			kF32, err = backend.GetBuffer(compactShape)
+			if err != nil {
+				return err
+			}
+			defer backend.PutBuffer(kF32)
+			vF32, err = backend.GetBuffer(compactShape)
+			if err != nil {
+				return err
+			}
+			defer backend.PutBuffer(vF32)
+			kDst := kF32.Flat.([]float32)
+			vDst := vF32.Flat.([]float32)
+			kSrc := key.Flat.([]T)
+			vSrc := value.Flat.([]T)
 			if data.axesLayout == compute.AttentionAxesLayoutBSHD || info.numKVHeads == 1 {
+				kBatchStrideF32 = maxEffKV * info.kvSeqStride
+				kHeadStrideF32 = info.kvHeadStride
+				kSeqStrideF32 = info.kvSeqStride
 				for b := range info.batchSize {
 					activeElems := int(effKVLimits[b]) * info.kvSeqStride
 					if activeElems == 0 {
 						continue
 					}
-					off := b * info.kvBatchStride
+					srcOff := b * info.kvBatchStride
+					dstOff := b * kBatchStrideF32
 					pairs = append(pairs,
-						sdpaHalfToF32Pair[T]{dst: kDst[off : off+activeElems], src: kSrc[off : off+activeElems]},
-						sdpaHalfToF32Pair[T]{dst: vDst[off : off+activeElems], src: vSrc[off : off+activeElems]},
+						sdpaHalfToF32Pair[T]{dst: kDst[dstOff : dstOff+activeElems], src: kSrc[srcOff : srcOff+activeElems]},
+						sdpaHalfToF32Pair[T]{dst: vDst[dstOff : dstOff+activeElems], src: vSrc[srcOff : srcOff+activeElems]},
 					)
 				}
 			} else {
-				// BHSD with multiple KV heads: convert only [0..activeKV) for each (batch, kvHead).
+				kBatchStrideF32 = info.numKVHeads * maxEffKV * info.headDim
+				kHeadStrideF32 = maxEffKV * info.headDim
+				kSeqStrideF32 = info.headDim
 				for b := range info.batchSize {
 					activeElems := int(effKVLimits[b]) * info.headDim
 					if activeElems == 0 {
 						continue
 					}
-					bOff := b * info.kvBatchStride
+					srcBOff := b * info.kvBatchStride
+					dstBOff := b * kBatchStrideF32
 					for h := range info.numKVHeads {
-						off := bOff + h*info.kvHeadStride
+						srcOff := srcBOff + h*info.kvHeadStride
+						dstOff := dstBOff + h*kHeadStrideF32
 						pairs = append(pairs,
-							sdpaHalfToF32Pair[T]{dst: kDst[off : off+activeElems], src: kSrc[off : off+activeElems]},
-							sdpaHalfToF32Pair[T]{dst: vDst[off : off+activeElems], src: vSrc[off : off+activeElems]},
+							sdpaHalfToF32Pair[T]{dst: kDst[dstOff : dstOff+activeElems], src: kSrc[srcOff : srcOff+activeElems]},
+							sdpaHalfToF32Pair[T]{dst: vDst[dstOff : dstOff+activeElems], src: vSrc[srcOff : srcOff+activeElems]},
 						)
 					}
 				}
 			}
 		} else {
-			pairs = append(pairs,
-				sdpaHalfToF32Pair[T]{dst: kDst, src: kSrc},
-				sdpaHalfToF32Pair[T]{dst: vDst, src: vSrc},
-			)
+			kF32, err = sdpaAllocF32Buffer(backend, key)
+			if err != nil {
+				return err
+			}
+			defer backend.PutBuffer(kF32)
+
+			vF32, err = sdpaAllocF32Buffer(backend, value)
+			if err != nil {
+				return err
+			}
+			defer backend.PutBuffer(vF32)
+
+			kDst := kF32.Flat.([]float32)
+			kSrc := key.Flat.([]T)
+			vDst := vF32.Flat.([]float32)
+			vSrc := value.Flat.([]T)
+			if trimmedKV {
+				if data.axesLayout == compute.AttentionAxesLayoutBSHD || info.numKVHeads == 1 {
+					for b := range info.batchSize {
+						activeElems := int(effKVLimits[b]) * info.kvSeqStride
+						if activeElems == 0 {
+							continue
+						}
+						off := b * info.kvBatchStride
+						pairs = append(pairs,
+							sdpaHalfToF32Pair[T]{dst: kDst[off : off+activeElems], src: kSrc[off : off+activeElems]},
+							sdpaHalfToF32Pair[T]{dst: vDst[off : off+activeElems], src: vSrc[off : off+activeElems]},
+						)
+					}
+				} else {
+					// BHSD with multiple KV heads: convert only [0..activeKV) for each (batch, kvHead).
+					for b := range info.batchSize {
+						activeElems := int(effKVLimits[b]) * info.headDim
+						if activeElems == 0 {
+							continue
+						}
+						bOff := b * info.kvBatchStride
+						for h := range info.numKVHeads {
+							off := bOff + h*info.kvHeadStride
+							pairs = append(pairs,
+								sdpaHalfToF32Pair[T]{dst: kDst[off : off+activeElems], src: kSrc[off : off+activeElems]},
+								sdpaHalfToF32Pair[T]{dst: vDst[off : off+activeElems], src: vSrc[off : off+activeElems]},
+							)
+						}
+					}
+				}
+			} else {
+				pairs = append(pairs,
+					sdpaHalfToF32Pair[T]{dst: kDst, src: kSrc},
+					sdpaHalfToF32Pair[T]{dst: vDst, src: vSrc},
+				)
+			}
 		}
 	}
 
@@ -1478,19 +1724,46 @@ func sdpaMultiHeadHalf[T any](
 		additiveBias = biasF32.Flat.([]float32)
 	}
 
-	qBlockMaxElems := info.groupSize * info.qBlockSize * info.headDim
+	qBlockMaxElems := info.gBlockSize * info.qBlockSize * info.headDim
 	kvBlockElems := 0
 	if localKV {
 		kvBlockElems = maxEffKV * info.headDim
 	}
-	workerTotalElems := info.scratchSize + 2*qBlockMaxElems + 2*kvBlockElems
-	workerScratchShape := shapes.Make(dtypes.Float32, workerTotalElems)
+	effectiveKVLen := info.kvLen
+	if len(sparseKVIndices) > 0 {
+		effectiveKVLen = len(sparseKVIndices)
+	}
+	scoreScratchElems := info.scratchSize
+	if !info.useSMEPath {
+		// Non-SME paths (AVX-512/AVX2/NEON/generic) process at most 4 query rows at once and
+		// never touch scores past maxEffKV + 31.
+		scoreScratchElems = max(4*((maxEffKV+31)&^15), 128)
+	}
+	workerTotalElems := scoreScratchElems + 2*qBlockMaxElems + 2*kvBlockElems
+	// Round up to 16 floats (64 B cache line) to avoid false sharing between adjacent workers.
+	workerStrideElems := (workerTotalElems + 15) &^ 15
+	maxWorkers := 1
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && info.totalTasks > 1 {
+		maxWorkers = min(info.totalTasks, backend.Scheduler.EffectiveParallelism())
+		if info.useSMEPath && simdarch.NumHighPerfSMEUnits > 0 {
+			maxWorkers = backend.Scheduler.EffectiveParallelism()
+		}
+	}
+	var sharedScratchBuf *gobackend.Buffer
+	var sharedScratch []float32
+	if backend != nil {
+		if b, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, maxWorkers*workerStrideElems)); bErr == nil && b != nil {
+			sharedScratchBuf = b
+			defer backend.PutBuffer(sharedScratchBuf)
+			sharedScratch = b.Flat.([]float32)
+		}
+	}
+	var workerSlotCounter atomic.Int32
 	archFn := gobackend.GetSDPAArchDispatcher()
 	scale := float32(data.scale)
 	causal := data.causal
 
 	type halfWorker struct {
-		buf         *gobackend.Buffer
 		scores      []float32
 		qWork       []float32
 		outW        []float32
@@ -1504,20 +1777,17 @@ func sdpaMultiHeadHalf[T any](
 		info,
 		causal && info.numQBlocks > 1,
 		func() halfWorker {
-			var buf *gobackend.Buffer
 			var flat []float32
-			if backend != nil {
-				if b, bErr := backend.GetBuffer(workerScratchShape); bErr == nil && b != nil {
-					buf = b
-					flat = b.Flat.([]float32)
-				}
-			}
-			if flat == nil {
+			slot := int(workerSlotCounter.Add(1) - 1)
+			if sharedScratch != nil && slot < maxWorkers {
+				base := slot * workerStrideElems
+				flat = sharedScratch[base : base+workerTotalElems : base+workerTotalElems]
+			} else {
 				flat = make([]float32, workerTotalElems)
 			}
 			off := 0
-			scores := flat[off : off+info.scratchSize : off+info.scratchSize]
-			off += info.scratchSize
+			scores := flat[off : off+scoreScratchElems : off+scoreScratchElems]
+			off += scoreScratchElems
 			qWork := flat[off : off+qBlockMaxElems : off+qBlockMaxElems]
 			off += qBlockMaxElems
 			outW := flat[off : off+qBlockMaxElems : off+qBlockMaxElems]
@@ -1529,7 +1799,6 @@ func sdpaMultiHeadHalf[T any](
 				vWork = flat[off : off+kvBlockElems : off+kvBlockElems]
 			}
 			return halfWorker{
-				buf:         buf,
 				scores:      scores,
 				qWork:       qWork,
 				outW:        outW,
@@ -1538,66 +1807,87 @@ func sdpaMultiHeadHalf[T any](
 				lastBatchKV: &[3]int{-1, -1, 0},
 			}
 		},
-		func(w halfWorker) {
-			if w.buf != nil && backend != nil {
-				backend.PutBuffer(w.buf)
-			}
-		},
-		func(w halfWorker, batchIdx, kvHeadIdx, qStart, qEnd int) {
+		nil,
+		func(w halfWorker, batchIdx, kvHeadIdx, gStart, gEnd, qStart, qEnd int) {
 			qLen := qEnd - qStart
-			if qLen <= 0 {
+			gLen := gEnd - gStart
+			if qLen <= 0 || gLen <= 0 {
 				return
 			}
 			qLimit := info.seqLen
-			kvLimit := info.kvLen
+			kvLimit := effectiveKVLen
 			if len(querySeqLen) > 0 {
 				qLimit = max(0, min(int(querySeqLen[batchIdx]), info.seqLen))
 			}
 			if len(keyValueSeqLen) > 0 {
-				kvLimit = max(0, min(int(keyValueSeqLen[batchIdx]), info.kvLen))
+				kvLimit = max(0, min(int(keyValueSeqLen[batchIdx]), effectiveKVLen))
 			}
 			qLimitWork := max(0, qLimit-qStart)
 
-			qOff := batchIdx*info.qBatchStride + kvHeadIdx*info.groupSize*info.qHeadStride
+			qHeadStart := kvHeadIdx*info.groupSize + gStart
+			qOff := batchIdx*info.qBatchStride + qHeadStart*info.qHeadStride
 			kvOff := batchIdx*info.kvBatchStride + kvHeadIdx*info.kvHeadStride
 
-			additiveMaskSlice, maskGroupStride := sdpaMaskBiasGroupSlice(additiveMask, batchIdx, kvHeadIdx, info.groupSize, maskBatchStride, maskHeadStride, maskSliceLen)
-			booleanMaskSlice, boolGroupStride := sdpaMaskBiasGroupSlice(booleanMask, batchIdx, kvHeadIdx, info.groupSize, maskBatchStride, maskHeadStride, maskSliceLen)
-			if len(booleanMaskSlice) > 0 {
-				maskGroupStride = boolGroupStride
-			}
-			if maskSeqStride == 0 && maskGroupStride == 0 && kvLimit > 0 {
-				if len(additiveMaskSlice) > 0 {
-					additiveMaskSlice, kvLimit = sdpaTrimAdditiveKeyMaskFloat(additiveMaskSlice, kvLimit)
-				} else if len(booleanMaskSlice) > 0 {
-					booleanMaskSlice, kvLimit = sdpaTrimBoolKeyMask(booleanMaskSlice, kvLimit)
+			var additiveMaskSlice []float32
+			var booleanMaskSlice []bool
+			var maskGroupStride int
+			effMaskSeqStride := maskSeqStride
+			if len(sparseKVIndices) > 0 {
+				booleanMaskSlice = sparseBoolMask
+				maskGroupStride = 0
+				if len(sparseBoolMask) > 0 {
+					effMaskSeqStride = len(sparseKVIndices)
+					if qStart > 0 {
+						booleanMaskSlice = booleanMaskSlice[qStart*effMaskSeqStride:]
+					}
+				} else {
+					effMaskSeqStride = 0
 				}
-			}
-			if qStart > 0 && maskSeqStride > 0 {
-				if len(additiveMaskSlice) > 0 {
-					additiveMaskSlice = additiveMaskSlice[qStart*maskSeqStride:]
-				}
+			} else {
+				var boolGroupStride int
+				additiveMaskSlice, maskGroupStride = sdpaMaskBiasGroupSlice(additiveMask, batchIdx, qHeadStart, gLen, maskBatchStride, maskHeadStride, maskSliceLen)
+				booleanMaskSlice, boolGroupStride = sdpaMaskBiasGroupSlice(booleanMask, batchIdx, qHeadStart, gLen, maskBatchStride, maskHeadStride, maskSliceLen)
 				if len(booleanMaskSlice) > 0 {
-					booleanMaskSlice = booleanMaskSlice[qStart*maskSeqStride:]
+					maskGroupStride = boolGroupStride
+				}
+				if maskSeqStride == 0 && maskGroupStride == 0 && kvLimit > 0 {
+					if len(additiveMaskSlice) > 0 {
+						additiveMaskSlice, kvLimit = sdpaTrimAdditiveKeyMaskFloat(additiveMaskSlice, kvLimit)
+					} else if len(booleanMaskSlice) > 0 {
+						booleanMaskSlice, kvLimit = sdpaTrimBoolKeyMask(booleanMaskSlice, kvLimit)
+					}
+				}
+				if qStart > 0 && maskSeqStride > 0 {
+					if len(additiveMaskSlice) > 0 {
+						additiveMaskSlice = additiveMaskSlice[qStart*maskSeqStride:]
+					}
+					if len(booleanMaskSlice) > 0 {
+						booleanMaskSlice = booleanMaskSlice[qStart*maskSeqStride:]
+					}
 				}
 			}
 
-			additiveBiasSlice, biasGroupStride := sdpaMaskBiasGroupSlice(additiveBias, batchIdx, kvHeadIdx, info.groupSize, biasBatchStride, biasHeadStride, biasSliceLen)
+			additiveBiasSlice, biasGroupStride := sdpaMaskBiasGroupSlice(additiveBias, batchIdx, qHeadStart, gLen, biasBatchStride, biasHeadStride, biasSliceLen)
 			if qStart > 0 && biasSeqStride > 0 && len(additiveBiasSlice) > 0 {
 				additiveBiasSlice = additiveBiasSlice[qStart*biasSeqStride:]
 			}
 
 			qGroupStrideWork := qLen * info.headDim
-			qWork := w.qWork[:info.groupSize*qGroupStrideWork]
-			outWork := w.outW[:info.groupSize*qGroupStrideWork]
-			sdpaConvertHeadRowsToF32(qWork, qHalf, qOff+qStart*info.qSeqStride, info.qSeqStride, info.qHeadStride, info.groupSize, qLen, info.headDim, toF32)
+			qWork := w.qWork[:gLen*qGroupStrideWork]
+			outWork := w.outW[:gLen*qGroupStrideWork]
+			sdpaConvertHeadRowsToF32(qWork, qHalf, qOff+qStart*info.qSeqStride, info.qSeqStride, info.qHeadStride, gLen, qLen, info.headDim, toF32)
 
 			var kUse, vUse []float32
 			var kvOffUse, kvSeqStrideUse int
 			if localKV {
 				if kvLimit > 0 && (w.lastBatchKV[0] != batchIdx || w.lastBatchKV[1] != kvHeadIdx || w.lastBatchKV[2] < kvLimit) {
-					sdpaConvertHeadRowsToF32(w.kWork, kHalf, kvOff, info.kvSeqStride, 0, 1, kvLimit, info.headDim, toF32)
-					sdpaConvertHeadRowsToF32(w.vWork, vHalf, kvOff, info.kvSeqStride, 0, 1, kvLimit, info.headDim, toF32)
+					if len(sparseKVIndices) > 0 {
+						sdpaConvertIndexedHeadRowsToF32(w.kWork, kHalf, kvOff, info.kvSeqStride, sparseKVIndices[:kvLimit], info.headDim, toF32)
+						sdpaConvertIndexedHeadRowsToF32(w.vWork, vHalf, kvOff, info.kvSeqStride, sparseKVIndices[:kvLimit], info.headDim, toF32)
+					} else {
+						sdpaConvertHeadRowsToF32(w.kWork, kHalf, kvOff, info.kvSeqStride, 0, 1, kvLimit, info.headDim, toF32)
+						sdpaConvertHeadRowsToF32(w.vWork, vHalf, kvOff, info.kvSeqStride, 0, 1, kvLimit, info.headDim, toF32)
+					}
 					w.lastBatchKV[0] = batchIdx
 					w.lastBatchKV[1] = kvHeadIdx
 					w.lastBatchKV[2] = kvLimit
@@ -1606,11 +1896,16 @@ func sdpaMultiHeadHalf[T any](
 				vUse = w.vWork
 				kvOffUse = 0
 				kvSeqStrideUse = info.headDim
+			} else if sparseSharedKV {
+				kUse = kAllF32
+				vUse = vAllF32
+				kvOffUse = kvHeadIdx * effectiveKVLen * info.headDim
+				kvSeqStrideUse = info.headDim
 			} else {
 				kUse = kAllF32
 				vUse = vAllF32
-				kvOffUse = kvOff
-				kvSeqStrideUse = info.kvSeqStride
+				kvOffUse = batchIdx*kBatchStrideF32 + kvHeadIdx*kHeadStrideF32
+				kvSeqStrideUse = kSeqStrideF32
 			}
 
 			handled := false
@@ -1621,7 +1916,7 @@ func sdpaMultiHeadHalf[T any](
 					additiveMaskSlice, booleanMaskSlice, maskGroupStride,
 					additiveBiasSlice, biasGroupStride,
 					w.scores,
-					info.groupSize, 0, qLen, info.kvLen, info.headDim,
+					gLen, 0, qLen, effectiveKVLen, info.headDim,
 					scale, causal,
 					qLimitWork, kvLimit,
 				)
@@ -1629,15 +1924,15 @@ func sdpaMultiHeadHalf[T any](
 			if !handled {
 				sdpaGeneric(
 					qWork, kUse, vUse, 0, kvOffUse, info.headDim, kvSeqStrideUse, qGroupStrideWork,
-					additiveMaskSlice, booleanMaskSlice, maskGroupStride, maskSeqStride,
+					additiveMaskSlice, booleanMaskSlice, maskGroupStride, effMaskSeqStride,
 					additiveBiasSlice, biasGroupStride, biasSeqStride,
 					w.scores,
 					outWork,
-					info.groupSize, 0, qLen, info.kvLen, info.headDim, scale, causal,
+					gLen, 0, qLen, effectiveKVLen, info.headDim, scale, causal,
 					qLimitWork, kvLimit,
 				)
 			}
-			sdpaConvertHeadRowsFromF32(outHalf, outWork, qOff+qStart*info.qSeqStride, info.qSeqStride, info.qHeadStride, info.groupSize, qLen, info.headDim, fromF32)
+			sdpaConvertHeadRowsFromF32(outHalf, outWork, qOff+qStart*info.qSeqStride, info.qSeqStride, info.qHeadStride, gLen, qLen, info.headDim, fromF32)
 		},
 	)
 	return nil
