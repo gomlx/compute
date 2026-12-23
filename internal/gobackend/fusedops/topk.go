@@ -6,9 +6,12 @@ package fusedops
 
 import (
 	"slices"
+	"sync"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/dtypes/gotype"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapeinference"
@@ -281,6 +284,86 @@ func selectTopKSlice[T gobackend.PODNumericConstraints](
 	}
 }
 
+var scanTopKFloat32RangeFn = scanTopKFloat32RangeScalar
+
+func insertTopKF32(buf []topKItem[float32], k int, v float32, idx int32, smallest bool) {
+	pos := k - 1
+	for pos > 0 && topKBetter(v, idx, buf[pos-1].val, buf[pos-1].idx, smallest) {
+		buf[pos] = buf[pos-1]
+		pos--
+	}
+	buf[pos] = topKItem[float32]{val: v, idx: idx}
+}
+
+func scanTopKFloat32RangeScalar(vals []float32, baseIdx int, buf []topKItem[float32], k int, smallest bool) {
+	for i, v := range vals {
+		idx := int32(baseIdx + i)
+		if topKBetter(v, idx, buf[k-1].val, buf[k-1].idx, smallest) {
+			insertTopKF32(buf, k, v, idx, smallest)
+		}
+	}
+}
+
+func selectTopKFloat32Range(vals []float32, baseIdx, k int, smallest bool, out []topKItem[float32]) {
+	for i := range k {
+		v := vals[i]
+		idx := int32(baseIdx + i)
+		pos := i
+		for pos > 0 && topKBetter(v, idx, out[pos-1].val, out[pos-1].idx, smallest) {
+			out[pos] = out[pos-1]
+			pos--
+		}
+		out[pos] = topKItem[float32]{val: v, idx: idx}
+	}
+	if len(vals) > k {
+		scanTopKFloat32RangeFn(vals[k:], baseIdx+k, out, k, smallest)
+	}
+}
+
+const topKHalfChunkElems = 4096
+
+var topKHalfChunkPool = sync.Pool{
+	New: func() any { return new([topKHalfChunkElems]float32) },
+}
+
+func selectTopKHalfChunked[T any](
+	inSlice []T,
+	baseIdx, k int,
+	smallest bool,
+	toF32 func([]float32, []T),
+	chunkBuf []float32,
+	out []topKItem[float32],
+) {
+	n := len(inSlice)
+	first := min(n, len(chunkBuf))
+	toF32(chunkBuf[:first], inSlice[:first])
+	selectTopKFloat32Range(chunkBuf[:first], baseIdx, k, smallest, out)
+	for off := first; off < n; off += len(chunkBuf) {
+		end := min(off+len(chunkBuf), n)
+		cLen := end - off
+		toF32(chunkBuf[:cLen], inSlice[off:end])
+		scanTopKFloat32RangeFn(chunkBuf[:cLen], baseIdx+off, out, k, smallest)
+	}
+}
+
+func mergeTopKItems(candidates []topKItem[float32], k int, smallest bool, out []topKItem[float32]) {
+	for i := range k {
+		item := candidates[i]
+		pos := i
+		for pos > 0 && topKBetter(item.val, item.idx, out[pos-1].val, out[pos-1].idx, smallest) {
+			out[pos] = out[pos-1]
+			pos--
+		}
+		out[pos] = item
+	}
+	for i := k; i < len(candidates); i++ {
+		item := candidates[i]
+		if topKBetter(item.val, item.idx, out[k-1].val, out[k-1].idx, smallest) {
+			insertTopKF32(out, k, item.val, item.idx, smallest)
+		}
+	}
+}
+
 func execFusedTopKGeneric[T gobackend.PODNumericConstraints](
 	backend *gobackend.Backend,
 	operand, valOut, idxOut *gobackend.Buffer,
@@ -291,6 +374,61 @@ func execFusedTopKGeneric[T gobackend.PODNumericConstraints](
 	outVals := valOut.Flat.([]T)
 	outIdxs := idxOut.Flat.([]int32)
 	totalSlices := prefixSize * suffixSize
+
+	// Fast SIMD + 2-stage parallel axis split for contiguous Float32 with small k <= 64.
+	if suffixSize == 1 && k <= 64 {
+		if inF32, ok := any(inData).([]float32); ok {
+			outF32 := any(outVals).([]float32)
+			numWorkers := 1
+			if backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+				numWorkers = backend.Scheduler.EffectiveParallelism()
+			}
+			if numWorkers > 1 && totalSlices < numWorkers && axisSize >= 32768 {
+				splits := min(numWorkers/totalSlices, axisSize/16384)
+				if splits >= 2 {
+					partials := make([]topKItem[float32], totalSlices*splits*k)
+					backend.Scheduler.ParallelizeChunks(totalSlices*splits, 1, func(tStart, tEnd int) {
+						for t := tStart; t < tEnd; t++ {
+							p := t / splits
+							sp := t % splits
+							cStart := sp * axisSize / splits
+							cEnd := (sp + 1) * axisSize / splits
+							selectTopKFloat32Range(inF32[p*axisSize+cStart:p*axisSize+cEnd], cStart, k, smallest, partials[t*k:(t+1)*k])
+						}
+					})
+					var merged [64]topKItem[float32]
+					for p := range totalSlices {
+						mergeTopKItems(partials[p*splits*k:(p+1)*splits*k], k, smallest, merged[:k])
+						outBase := p * k
+						for i := range k {
+							outF32[outBase+i] = merged[i].val
+							outIdxs[outBase+i] = merged[i].idx
+						}
+					}
+					return
+				}
+			}
+			runF32 := func(start, end int) {
+				var topBuf [64]topKItem[float32]
+				for p := start; p < end; p++ {
+					selectTopKFloat32Range(inF32[p*axisSize:(p+1)*axisSize], 0, k, smallest, topBuf[:k])
+					outBase := p * k
+					for i := range k {
+						outF32[outBase+i] = topBuf[i].val
+						outIdxs[outBase+i] = topBuf[i].idx
+					}
+				}
+			}
+			const minWorkPerWorker = 16384
+			if numWorkers > 1 && totalSlices > 1 && totalSlices*axisSize >= 2*minWorkPerWorker {
+				slicesPerWorker := max(1, (minWorkPerWorker+axisSize-1)/axisSize)
+				backend.Scheduler.ParallelizeChunks(totalSlices, slicesPerWorker, runF32)
+				return
+			}
+			runF32(0, totalSlices)
+			return
+		}
+	}
 
 	needScratch := 0
 	if k > 16 {
@@ -337,6 +475,73 @@ func execFusedTopKHalf[T gotype.HalfPrecision[T], P gotype.HalfPrecisionPtr[T]](
 	outVals := valOut.Flat.([]T)
 	outIdxs := idxOut.Flat.([]int32)
 	totalSlices := prefixSize * suffixSize
+
+	// Fast hardware-converted chunked SIMD + 2-stage parallel axis split for contiguous
+	// Float16/BFloat16 with k <= 64 (zero per-slice heap allocation of full axisSize float32).
+	if suffixSize == 1 && k <= 64 {
+		conv := gobackend.ActiveHalfSliceConverters()
+		var toF32 func([]float32, []T)
+		switch any(inData).(type) {
+		case []float16.Float16:
+			toF32 = any(conv.Float16ToFloat32).(func([]float32, []T))
+		case []bfloat16.BFloat16:
+			toF32 = any(conv.BFloat16ToFloat32).(func([]float32, []T))
+		}
+		if toF32 != nil {
+			numWorkers := 1
+			if backend.Scheduler != nil && backend.Scheduler.IsEnabled() {
+				numWorkers = backend.Scheduler.EffectiveParallelism()
+			}
+			if numWorkers > 1 && totalSlices < numWorkers && axisSize >= 32768 {
+				splits := min(numWorkers/totalSlices, axisSize/16384)
+				if splits >= 2 {
+					partials := make([]topKItem[float32], totalSlices*splits*k)
+					backend.Scheduler.ParallelizeChunks(totalSlices*splits, 1, func(tStart, tEnd int) {
+						chunkBuf := topKHalfChunkPool.Get().(*[topKHalfChunkElems]float32)
+						defer topKHalfChunkPool.Put(chunkBuf)
+						for t := tStart; t < tEnd; t++ {
+							p := t / splits
+							sp := t % splits
+							cStart := sp * axisSize / splits
+							cEnd := (sp + 1) * axisSize / splits
+							selectTopKHalfChunked(inData[p*axisSize+cStart:p*axisSize+cEnd], cStart, k, smallest, toF32, chunkBuf[:], partials[t*k:(t+1)*k])
+						}
+					})
+					var merged [64]topKItem[float32]
+					for p := range totalSlices {
+						mergeTopKItems(partials[p*splits*k:(p+1)*splits*k], k, smallest, merged[:k])
+						outBase := p * k
+						for i := range k {
+							P(&outVals[outBase+i]).SetFloat32(merged[i].val)
+							outIdxs[outBase+i] = merged[i].idx
+						}
+					}
+					return
+				}
+			}
+			runHalf := func(start, end int) {
+				chunkBuf := topKHalfChunkPool.Get().(*[topKHalfChunkElems]float32)
+				defer topKHalfChunkPool.Put(chunkBuf)
+				var topBuf [64]topKItem[float32]
+				for p := start; p < end; p++ {
+					selectTopKHalfChunked(inData[p*axisSize:(p+1)*axisSize], 0, k, smallest, toF32, chunkBuf[:], topBuf[:k])
+					outBase := p * k
+					for i := range k {
+						P(&outVals[outBase+i]).SetFloat32(topBuf[i].val)
+						outIdxs[outBase+i] = topBuf[i].idx
+					}
+				}
+			}
+			const minWorkPerWorker = 16384
+			if numWorkers > 1 && totalSlices > 1 && totalSlices*axisSize >= 2*minWorkPerWorker {
+				slicesPerWorker := max(1, (minWorkPerWorker+axisSize-1)/axisSize)
+				backend.Scheduler.ParallelizeChunks(totalSlices, slicesPerWorker, runHalf)
+				return
+			}
+			runHalf(0, totalSlices)
+			return
+		}
+	}
 
 	runRange := func(start, end int) {
 		inF32 := make([]float32, axisSize)

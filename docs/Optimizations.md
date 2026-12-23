@@ -1407,6 +1407,19 @@ CPU (`-cpuprof`) and `GOMLX_OP_PROFILE=5` profiling exposed six clear bottleneck
   - **Prefill**: `163.09 tok/s` → **`168.69 tok/s` (`+3.4%`)**.
   - **Decode**: `7.17 tok/s` (`23.8s`) → **`7.29 tok/s` (`23.5s`, `+13.6%` cumulative over baseline, `+9.5%` faster than Ollama `6.66 tok/s`, Total Wall `25.4s` vs Ollama `30.7s`)**.
 
+### Step 4: SIMD Threshold-Pruned + 2-Stage Parallel Axis-Split `FusedTopK` (Float32 / Float16 / BFloat16)
+- **Bottleneck**: `execFusedTopKHalf` (`topk.go`) allocated a full `[axisSize]` Float32 slice per slice (`3.25 MB/op` for `[1, 4, 202048]`, `12.2 MB/op` for `[1, 15, 202048]`), converted elements via scalar `.Float32()`, ran scalar insertion sort, and only parallelized across `totalSlices = 4` (leaving 12/16 cores idle), taking `764 µs` in microbenchmark and `0.65–3.1 ms/step` end-to-end (with GC spikes up to `7.1 ms`).
+- **Changes**:
+  - Added AVX-512 (`4×16 = 64` floats/iter, `Mask32x16.ToBits()`) and AVX2 (`4×8 = 32` floats/iter, `Mask32x8.ToBits()`) threshold-pruned scanning in `internal/gobackend/fusedops/topk_simd_amd64.go` (strict `Greater`/`Less` is exact for NaNs and lower-index tie-breaking in ascending scans).
+  - Updated `internal/gobackend/fusedops/topk.go` to convert contiguous `Float16`/`BFloat16` in pooled L1-hot `4096`-float chunks (`sync.Pool`) using `ActiveHalfSliceConverters()`, and added 2-stage parallel axis splitting for `k <= 64`, `axisSize >= 32768`, `totalSlices < numWorkers` (non-overlapping `sp*axisSize/splits` partitions merged with exact `topKBetter` order).
+  - Added `TestFusedTopKLargeAndSpecials` (ties, NaNs, `±Inf`, largest/smallest, `k=1,16,32`, `F32`/`F16`/`BF16`) and `BenchmarkFusedTopK` in `topk_test.go`.
+- **Microbenchmark Results (`BenchmarkFusedTopK`, Ryzen 9 9950X3D)**:
+  - `DFlash2_F16_4x202048_k16`: `764.5 µs` (`3.25 MB/op`) → **`14.0 µs` (`3.6 KB/op`, `54.6×` faster, `900×` less allocation)**.
+  - `DFlash2_F16_15x202048_k16`: `1,339.0 µs` (`12.2 MB/op`) → **`24.9 µs` (`10.5 KB/op`, `53.8×` faster)**.
+  - `DFlash2_F32_4x202048_k16`: `205.1 µs` → **`14.0 µs` (`14.7×` faster)**.
+- **End-to-End `dolly -n=3` Results**: Prefill `174.41 tok/s` (`1.9s`), Decode `7.27 tok/s` (`23.5s`, Total Wall `25.4s`).
+
+
 
 
 
