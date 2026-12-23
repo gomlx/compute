@@ -513,6 +513,25 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 	if cfg.Backend != nil && cfg.Backend.Scheduler != nil && cfg.Backend.Scheduler.IsEnabled() && totalWork > 4096 {
 		numWorkers := cfg.Backend.Scheduler.EffectiveParallelism()
 		if numWorkers > 1 {
+			if M == 1 && numStripGroups > 1 {
+				// M == 1 (DRAM-bound decode): parallelize across 32-column strip groups,
+				// capping participating workers to DRAMWorkers to avoid barrier/CCD contention.
+				maxWorkers := cfg.Backend.DRAMWorkers(numStrips * stripBytes)
+				cfg.Backend.Scheduler.ParallelizeChunksUpTo(numStripGroups, 1, maxWorkers, func(sgStart, sgEnd int) {
+					runTile(0, 1, sgStart, sgEnd)
+				})
+				return
+			}
+			// Prefer column-strip partitioning when there are enough 32-column strip groups
+			// to balance all workers: each worker streams a disjoint 1/P slice of the weight
+			// matrix (staying L2/L3-resident) and reuses each 32-col strip pair across full
+			// mcBlocks=16 (96 rows) instead of all P workers redundantly streaming all weights.
+			if numStripGroups >= 2*numWorkers || (numStripGroups >= numWorkers && numMBlocks < 4*numWorkers) {
+				cfg.Backend.Scheduler.ParallelizeChunks(numStripGroups, 1, func(sgStart, sgEnd int) {
+					runTile(0, numMBlocks, sgStart, sgEnd)
+				})
+				return
+			}
 			if numMBlocks >= numWorkers || numStripGroups <= 1 {
 				if numMBlocks > 1 {
 					cfg.Backend.Scheduler.ParallelizeChunks(numMBlocks, 1, func(mbStart, mbEnd int) {
@@ -521,13 +540,8 @@ func DispatchQuantizedPanelGEMMAVX512VNNI(cfg *gobackend.QuantizedPanelGEMMConfi
 					return
 				}
 			} else if numMBlocks == 1 {
-				// Single M-block (e.g. M == 1..6): parallelize directly across 32-column strip groups.
-				// For M == 1 (DRAM-bound decode), cap participating workers to DRAMWorkers.
-				maxWorkers := 0
-				if M == 1 {
-					maxWorkers = cfg.Backend.DRAMWorkers(numStrips * stripBytes)
-				}
-				cfg.Backend.Scheduler.ParallelizeChunksUpTo(numStripGroups, 1, maxWorkers, func(sgStart, sgEnd int) {
+				// Single M-block (2 <= M <= 6): parallelize directly across 32-column strip groups.
+				cfg.Backend.Scheduler.ParallelizeChunks(numStripGroups, 1, func(sgStart, sgEnd int) {
 					runTile(0, 1, sgStart, sgEnd)
 				})
 				return

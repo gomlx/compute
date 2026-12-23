@@ -1222,6 +1222,46 @@ Benchmarking `opendatalab/MinerU-4_models_onnx` (`MFR/pp_formulanet_plus_m/PP-Fo
 | **+ Step 4** (Symbolic `Reshape`/`Expand`/`ConstantOfShape` + zero-copy `BroadcastInDim`) | **`146.55 ms`** | **`188.96 ms`** | **`335.51 ms`** | **`340.41 ms`** | **`1.27×`** *(batch2: `1.21×`)* |
 | *Total Improvement* | **`-41.79 ms` (`1.29×`)** | **`-42.59 ms` (`1.23×`)** | **`-84.38 ms` (`1.25×`)** | **`-83.72 ms` (`1.25×`)** | *ORT CPU: `107.26 / 155.99 / 263.24 ms`* |
 
+---
+
+## Muse-Glimmer-1.5-30B-GGUF (`Q4_K`, CPU Inference vs Ollama / `llama.cpp`) (2026-12-23)
+
+### Benchmark Setup
+Benchmarking `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`: 52 layers, `hidden=6656`, `ffn=19968`, 32 Q heads / 2 KV heads (`headDim=128`, GQA-16), `attn_gate`, 3:1 sliding window 2048, `vocab=202048`, **100% `Q4_K` weight matrices** = `14.91 GB` active weights/token) on **AMD Ryzen 9 9950X3D (16 cores / 2 CCDs, 128 MiB L3, AVX-512 VNNI, dual-channel DDR5 ~58.8 GB/s 4-core DRAM peak)** via `go-huggingface/benchmarks/generate` with `-prompt_tokens=1024 -gen_tokens=128` and teacher-forced comparison against saved CPU Ollama (`0.40.25`, `muse-glimmer-1.5:30b-nodraft`, raw prompt, no draft):
+
+- **Baseline (`-n=4`, 3 warm examples)**:
+  - **`dolly`**: GoMLX Prefill **`107.63 tok/s`** (`4.7s`), Decode **`3.74 tok/s`** (`46.0s`, `avg_cores=4.00`), Total **`50.7s`**, Exact match `192/200 (96.0%)` — vs Ollama saved Prefill `71.88 tok/s` (`7.1s`), Decode `3.81 tok/s` (`45.9s`), Wall `53.0s`.
+  - **`swebench`**: GoMLX Prefill **`126.04 tok/s`** (`23.0s`), Decode **`3.70 tok/s`** (`1m43s`, `avg_cores=4.02`), Total **`2m6s`** — vs Ollama saved Prefill `75.35 tok/s`, Decode `3.74 tok/s`.
+- **Profile Breakdown (`GOMLX_OP_PROFILE` + `pprof`)**:
+  - **Decode (`267.5 ms/tok`)**: `FusedQuantizedDense` `262.5 ms` (`98.1%`, `56.80 GB/s`), `FusedScaledDotProductAttention` `3.3 ms` (`1.2%` on dolly; larger on swebench `ctx=1024`), `FusedLayerNorm` `0.66 ms` (`0.2%`), `Reshape` `0.22 ms`, `Mul` `0.17 ms`, `FusedRoPE` `0.16 ms`, unfused `Logistic` (`attn_gate`) `0.15 ms`.
+  - **Prefill & Cold Start (`swebench` CPU samples)**: `quantizedPanelKernel1x16Q4KContigAVX512VNNIAsm` `51.4%`, `quantizedPanelKernel6x32Q4KAVX512VNNIAsm` `36.1%`, cold-start `writeStripSuperBlockQ4K` `4.3%` (`15.0%` on shorter dolly), `sdpaDecodeSplitBlockSIMD` `1.13%`, `binaryMidMulFloat32AVX512` `1.03%`, `xsync.CPUPause` `1.02%`.
+
+### Step 1: Q4_K Super-Block Int32 `6x32` Prefill Kernel + Column-Strip (`N`-Split) Partitioning + Decode `PREFETCHNTA +1536 B`
+- **Bottlenecks**:
+  1. `quantizedPanelKernel6x32Q4KAVX512VNNIAsm` converted and scaled all 12 `int32` accumulators (`VCVTDQ2PS`, `VCVTPH2PS` of `d`/`dmin`, `dx*dot` `VMULPS`, `d*sc` `VMULPS`, `VFMADD231PS`, `VFNMADD231PS`) **8 times per 256-K super-block** instead of accumulating `sum_{s=0..7} sc[s]*dot[s]` in `int32` (`VPMULLD`+`VPADDD`, max `~3.07e7 << 2^31`) and scaling once per super-block (as `1x32`/`1x16` already do).
+  2. `DispatchQuantizedPanelGEMM*` (AVX-512, AVX2, NEON) prioritized `M`-splitting whenever `numMBlocks >= numWorkers`. For typical prompt prefill (`M=166..512`, `numMBlocks=28..86` on 16 cores), every worker redundantly streamed the entire 75 MiB weight matrix across only `1–5` M-blocks (`16×` redundant L3/DRAM traffic) with severe load imbalance (`28/16` -> `2` vs `1` M-blocks).
+  3. Contiguous `1x16` AVX-512 VNNI decode kernels prefetched only `+512 B` ahead (`~35 ns` at `15 GB/s/core` vs `~80–90 ns` DDR5 latency).
+- **Attempted / Discarded Experiments (Recorded)**:
+  - **Decode `dram_workers` sweep** (`dolly -n=2 -gen_tokens=25`, `14.91 GB` weights): `w=2 -> 3.44 tok/s`, `w=3 -> 3.68 tok/s`, `w=4 -> 3.66–3.74 tok/s` (optimal, already chosen by `hw_probe`), `w=6 -> 3.63 tok/s`, `w=8 -> 3.67 tok/s`, `w=12 -> 3.54 tok/s`, `w=16 -> 3.57 tok/s`. Kept `hw_probe` default (`w=4`).
+  - **Decode `1x16` prefetch strategy sweep** (1.2 GiB rotating Q4_K DRAM ring, `4` workers): `+512 B NTA -> 58.75 GB/s` (baseline), `no prefetch -> 58.14 GB/s` (`-1.0%`, discarded), `PREFETCHT0 +1536 B -> 58.65 GB/s` (`-0.2%`, pollutes L2/L3, discarded), `PREFETCHNTA +2304 B -> 59.34 GB/s` (higher variance), **`PREFETCHNTA +1536 B -> 59.70 GB/s` (`+1.6%`, kept)**.
+  - **Decode `1x16` 4-accumulator `VPDPBUSD` unroll (`Z12..Z15`)**: `59.03 GB/s` vs `59.69 GB/s` (`2-acc`) — extra `VPXORD`/`VPADDD` instructions hurt slightly while DRAM-bound; discarded (kept `2-acc` + lane-0 direct `VPMOVZXBD` without redundant `VEXTRACTI32X4 $0`).
+- **Changes**:
+  - Rewrote `quantizedPanelKernel6x32Q4KAVX512VNNIAsm` (`internal/gobackend/fusedops/avx512/quantizeddense_amd64.s`) to bulk-unpack all 8 scales/mins once per 256-K super-block, accumulate `sumScDot` in `int32` (`Z0..Z11`), and apply `VCVTPH2PS`/`VCVTDQ2PS`/`dx` scaling once per super-block (`1280 B` `NO_LOCAL_POINTERS` L1d frame for `accF` + unpacked scales/mins).
+  - Updated `DispatchQuantizedPanelGEMM*` in `avx512/quantizeddense.go`, `avx2/quantizeddense.go`, and `neon/quantizeddense.go` to partition across column strip groups (`N`-split) when `numStripGroups >= 2*numWorkers || (numStripGroups >= numWorkers && numMBlocks < 4*numWorkers)` (keeping `M == 1` `DRAMWorkers` cap intact).
+  - Updated `1x16` contiguous AVX-512 decode kernels' `PREFETCHNTA` distance from `+512 B` to `+1536 B` and removed redundant `VEXTRACTI32X4 $0` in `quantizedPanelKernel1x16Q4KContigAVX512VNNIAsm`.
+  - Added `BenchmarkQuantizedPanelQ4KAVX512VNNI` in `internal/gobackend/fusedops/avx512/quantizeddense_test.go`.
+- **Results**:
+  - **Microbenchmarks (`BenchmarkQuantizedPanelQ4KAVX512VNNI`)**:
+    - `Prefill_M166_K6656_N19968`: `7.11 ms` (`6,206 GOPS/s`) → **`4.29 ms` (`10,282 GOPS/s`, `1.66×`)**
+    - `Prefill_M166_K19968_N6656`: `6.81 ms` (`6,477 GOPS/s`) → **`4.31 ms` (`10,230 GOPS/s`, `1.58×`)**
+    - `Prefill_M512_K6656_N19968`: `18.65 ms` (`7,299 GOPS/s`) → **`12.54 ms` (`10,851 GOPS/s`, `1.49×`)**
+    - `Decode_M1_DRAM_K6656_N39936` (1.2 GiB ring): `58.75 GB/s` → **`59.69 GB/s` (peak `61.75 GB/s`)**
+  - **End-to-End `dolly` (`-n=4`, 3 warm examples)**:
+    - Prefill: `107.63 tok/s` (`4.7s`) → **`172.56 tok/s` (`2.9s`, `+60.3%`, `2.40×` faster than Ollama `71.88 tok/s`)**
+    - Decode: `3.74 tok/s` (`46.0s`) → **`3.78 tok/s` (`45.5s` vs Ollama `45.9s` / `3.81 tok/s`)**
+    - Exact match: `192/200 (96.0%)` → **`195/200 (97.5%)`**
+
+
 
 
 

@@ -411,3 +411,122 @@ func TestQuantizedPanelGEMMAVX512VNNI_CompactFormats(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkQuantizedPanelQ4KAVX512VNNI(b *testing.B) {
+	if !gobackend.IsAVX512VNNIAllowed {
+		b.Skip("AVX-512 VNNI is not supported or allowed on this machine")
+	}
+	beIface, err := gobackend.New("")
+	if err != nil {
+		b.Fatalf("gobackend.New: %v", err)
+	}
+	defer beIface.Finalize()
+	be := beIface.(*gobackend.Backend)
+
+	// Prefill (compute-bound): Muse-Glimmer FFN shapes.
+	prefillCases := []struct {
+		name    string
+		M, K, N int
+	}{
+		{"Prefill_M166_K6656_N19968", 166, 6656, 19968},
+		{"Prefill_M166_K19968_N6656", 166, 19968, 6656},
+		{"Prefill_M512_K6656_N19968", 512, 6656, 19968},
+	}
+	for _, tc := range prefillCases {
+		b.Run(tc.name, func(b *testing.B) {
+			numSubBlocks := tc.K / 32
+			numStrips := (tc.N + 15) / 16
+			stripBytes := gobackend.QuantizedPanelStripBytes(gobackend.QuantizedPanelQ4K, numSubBlocks, 8)
+			panel := make([]uint8, numStrips*stripBytes)
+			gobackend.AdviseHugePages(panel)
+			for i := range panel {
+				panel[i] = uint8(i*17 + 3)
+			}
+			qx := make([]int8, tc.M*tc.K)
+			for i := range qx {
+				qx[i] = int8((i*7)%251 - 125)
+			}
+			dxPairs := make([]float32, tc.M*numSubBlocks*2)
+			for i := range dxPairs {
+				dxPairs[i] = 0.01
+			}
+			out := make([]float32, tc.M*tc.N)
+			cfg := gobackend.QuantizedPanelGEMMConfig{
+				Backend: be, Qx: qx, DxPairs: dxPairs, Panel: panel, Out: out,
+				M: tc.M, N: tc.N, NStart: 0, ChunkCols: tc.N, KPadded: tc.K,
+				NumSubBlocks: numSubBlocks, QuadsPerSubBlk: 8,
+				Format: gobackend.QuantizedPanelQ4K,
+			}
+			// Warmup.
+			DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
+			b.ResetTimer()
+			for b.Loop() {
+				DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
+			}
+			b.StopTimer()
+			gops := 2.0 * float64(tc.M) * float64(tc.K) * float64(tc.N) / 1e9
+			b.ReportMetric(gops/b.Elapsed().Seconds()*float64(b.N), "GOPS/s")
+		})
+	}
+
+	// Decode (DRAM-bound, M=1): stream across a 600 MiB rotating ring of Q4_K panels
+	// (> 4.5x L3 cache) with realistic non-zero Q4_K headers & nibbles so every iteration
+	// measures true DRAM streaming throughput.
+	b.Run("Decode_M1_DRAM_K6656_N39936", func(b *testing.B) {
+		const M, K, N = 1, 6656, 39936 // 2 * 19968 = 149.5 MiB per panel
+		const ring = 8                 // 1.196 GiB total (> 9x 128 MiB L3)
+		numSubBlocks := K / 32
+		numStrips := (N + 15) / 16
+		stripBytes := gobackend.QuantizedPanelStripBytes(gobackend.QuantizedPanelQ4K, numSubBlocks, 8)
+		panelBytes := numStrips * stripBytes
+		dBits := float16.FromFloat32(0.015).Bits()
+		dmBits := float16.FromFloat32(0.008).Bits()
+		// Build one realistic 2304 B super-block template and tile it into all panels.
+		var sbTmpl [2304]uint8
+		for c := range 16 {
+			binary.LittleEndian.PutUint16(sbTmpl[2*c:], dBits)
+			binary.LittleEndian.PutUint16(sbTmpl[32+2*c:], dmBits)
+		}
+		for i := 64; i < 2304; i++ {
+			sbTmpl[i] = uint8(i*37 + 13)
+		}
+		panels := make([][]uint8, ring)
+		for r := range ring {
+			p := make([]uint8, panelBytes)
+			gobackend.AdviseHugePages(p)
+			for off := 0; off+2304 <= len(p); off += 2304 {
+				copy(p[off:off+2304], sbTmpl[:])
+			}
+			panels[r] = p
+		}
+		qx := make([]int8, K)
+		for i := range qx {
+			qx[i] = int8((i*7)%251 - 125)
+		}
+		dxPairs := make([]float32, numSubBlocks*2)
+		for i := range dxPairs {
+			dxPairs[i] = 0.01
+		}
+		out := make([]float32, N)
+		cfg := gobackend.QuantizedPanelGEMMConfig{
+			Backend: be, Qx: qx, DxPairs: dxPairs, Panel: panels[0], Out: out,
+			M: M, N: N, NStart: 0, ChunkCols: N, KPadded: K,
+			NumSubBlocks: numSubBlocks, QuadsPerSubBlk: 8,
+			Format: gobackend.QuantizedPanelQ4K,
+		}
+		for r := range ring {
+			cfg.Panel = panels[r]
+			DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
+		}
+		idx := 0
+		b.ResetTimer()
+		for b.Loop() {
+			cfg.Panel = panels[idx%ring]
+			idx++
+			DispatchQuantizedPanelGEMMAVX512VNNI(&cfg)
+		}
+		b.StopTimer()
+		gb := float64(panelBytes) / 1e9
+		b.ReportMetric(gb/b.Elapsed().Seconds()*float64(b.N), "GB/s")
+	})
+}
