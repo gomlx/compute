@@ -865,11 +865,13 @@ func execFusedMultiQuantizedDense(
 		for i := range numSibs {
 			sib := &data.siblings[i]
 			var tilePostFn func(tileRow []float32, m, colStart int)
-			if !data.gatedMul && (actFns[i] != nil || sib.activation.Type == compute.ActivationNone) {
-				tilePostFn = makeHalfTilePostFn(outputs[i], sib.N)
-			}
-			if tilePostFn == nil && outputs[i].RawShape.DType != dtypes.Float32 {
-				canFuseHalfAll = false
+			if !data.gatedMul {
+				if actFns[i] != nil || sib.activation.Type == compute.ActivationNone {
+					tilePostFn = makeHalfTilePostFn(outputs[i], sib.N)
+				}
+				if tilePostFn == nil && outputs[i].RawShape.DType != dtypes.Float32 {
+					canFuseHalfAll = false
+				}
 			}
 			if cachedPanels[i] != nil {
 				var chunkBias []float32

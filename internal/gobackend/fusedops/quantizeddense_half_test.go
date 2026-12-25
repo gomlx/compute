@@ -262,6 +262,195 @@ func TestFusedQuantizedDenseHalfFusedActAndOut(t *testing.T) {
 	}
 }
 
+func TestFusedMultiQuantizedDenseGatedMulFallback(t *testing.T) {
+	b, err := gobackend.New("")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	defer b.Finalize()
+
+	// Parameter (uncached) weights force execFusedMultiQuantizedDense with data.gatedMul == true
+	// (len(outputs) == 1, numSibs == 2) through the sequential fallback path across both
+	// decode (M <= 6) and prefill (M > 6) shapes and Float32/Float16/BFloat16 dtypes.
+	cases := []struct {
+		name    string
+		dt      dtypes.DType
+		M, K, N int
+	}{
+		{"F32_Prefill_M8_K32_N64", dtypes.Float32, 8, 32, 64},
+		{"F16_Prefill_M8_K32_N64", dtypes.Float16, 8, 32, 64},
+		{"BF16_Decode_M2_K32_N32", dtypes.BFloat16, 2, 32, 32},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bytesPerRow := (c.K / compute.GGMLQ8_0.ValuesPerBlock()) * compute.GGMLQ8_0.BytesPerBlock()
+			wGate := buildQ8_0WeightBytes(c.N, c.K)
+			wUp := buildQ8_0WeightBytes(c.N, c.K)
+			// Perturb wUp so gate and up projections differ.
+			for i := 2; i < len(wUp); i += 7 {
+				wUp[i] ^= 0x03
+			}
+
+			xF32 := make([]float32, c.M*c.K)
+			for i := range xF32 {
+				xF32[i] = float32(math.Sin(float64(i)*0.11)) * 0.25
+			}
+			var xData any = xF32
+			switch c.dt {
+			case dtypes.Float16:
+				s := make([]float16.Float16, len(xF32))
+				for i, v := range xF32 {
+					s[i] = float16.FromFloat32(v)
+					xF32[i] = s[i].Float32()
+				}
+				xData = s
+			case dtypes.BFloat16:
+				s := make([]bfloat16.BFloat16, len(xF32))
+				for i, v := range xF32 {
+					s[i] = bfloat16.FromFloat32(v)
+					xF32[i] = s[i].Float32()
+				}
+				xData = s
+			}
+
+			run := func(dt dtypes.DType, xIn any, fusedGated bool) []float32 {
+				builder := b.Builder("test_gated_fallback")
+				fn := builder.Main()
+				xParam, err := fn.Parameter("x", shapes.Make(dt, c.M, c.K), nil)
+				if err != nil {
+					t.Fatalf("Parameter x: %+v", err)
+				}
+				wgParam, err := fn.Parameter("wg", shapes.Make(dtypes.Uint8, c.N, bytesPerRow), nil)
+				if err != nil {
+					t.Fatalf("Parameter wg: %+v", err)
+				}
+				wuParam, err := fn.Parameter("wu", shapes.Make(dtypes.Uint8, c.N, bytesPerRow), nil)
+				if err != nil {
+					t.Fatalf("Parameter wu: %+v", err)
+				}
+				qCfg := func(act compute.ActivationType) compute.FusedQuantizedDenseConfig {
+					return compute.FusedQuantizedDenseConfig{
+						WeightQuantization: &compute.Quantization{
+							Scheme:   compute.QuantGGML,
+							GGMLType: compute.GGMLQ8_0,
+						},
+						WeightLayout:    compute.DenseLayoutOutputsInput,
+						QuantizedMatmul: true,
+						Activation:      compute.ActivationConfig{Type: act},
+					}
+				}
+				gate, err := fn.FusedQuantizedDense(xParam, wgParam, nil, qCfg(compute.ActivationSilu))
+				if err != nil {
+					t.Fatalf("gate: %+v", err)
+				}
+				up, err := fn.FusedQuantizedDense(xParam, wuParam, nil, qCfg(compute.ActivationNone))
+				if err != nil {
+					t.Fatalf("up: %+v", err)
+				}
+				var ret []compute.Value
+				if fusedGated {
+					prod, err := fn.Mul(gate, up)
+					if err != nil {
+						t.Fatalf("Mul: %+v", err)
+					}
+					ret = []compute.Value{prod}
+				} else {
+					ret = []compute.Value{gate, up}
+				}
+				if err := fn.Return(ret, nil); err != nil {
+					t.Fatalf("Return: %+v", err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer exec.Finalize()
+
+				xBuf, err := b.BufferFromFlatData(0, xIn, shapes.Make(dt, c.M, c.K))
+				if err != nil {
+					t.Fatalf("xBuf: %+v", err)
+				}
+				defer xBuf.Finalize()
+				wgBuf, err := b.BufferFromFlatData(0, wGate, shapes.Make(dtypes.Uint8, c.N, bytesPerRow))
+				if err != nil {
+					t.Fatalf("wgBuf: %+v", err)
+				}
+				defer wgBuf.Finalize()
+				wuBuf, err := b.BufferFromFlatData(0, wUp, shapes.Make(dtypes.Uint8, c.N, bytesPerRow))
+				if err != nil {
+					t.Fatalf("wuBuf: %+v", err)
+				}
+				defer wuBuf.Finalize()
+
+				resBufs, err := exec.Execute([]compute.Buffer{xBuf, wgBuf, wuBuf}, []bool{false, false, false}, 0)
+				if err != nil {
+					t.Fatalf("Execute: %+v", err)
+				}
+				toF32 := func(rb compute.Buffer) []float32 {
+					defer rb.Finalize()
+					switch dt {
+					case dtypes.Float32:
+						out := make([]float32, c.M*c.N)
+						if err := rb.ToFlatData(out); err != nil {
+							t.Fatalf("ToFlatData: %+v", err)
+						}
+						return out
+					case dtypes.Float16:
+						raw := make([]float16.Float16, c.M*c.N)
+						if err := rb.ToFlatData(raw); err != nil {
+							t.Fatalf("ToFlatData: %+v", err)
+						}
+						out := make([]float32, len(raw))
+						for i, v := range raw {
+							out[i] = v.Float32()
+						}
+						return out
+					case dtypes.BFloat16:
+						raw := make([]bfloat16.BFloat16, c.M*c.N)
+						if err := rb.ToFlatData(raw); err != nil {
+							t.Fatalf("ToFlatData: %+v", err)
+						}
+						out := make([]float32, len(raw))
+						for i, v := range raw {
+							out[i] = v.Float32()
+						}
+						return out
+					default:
+						t.Fatalf("unexpected dtype %s", dt)
+						return nil
+					}
+				}
+				if fusedGated {
+					return toF32(resBufs[0])
+				}
+				g := toF32(resBufs[0])
+				u := toF32(resBufs[1])
+				prod := make([]float32, len(g))
+				for i := range prod {
+					prod[i] = g[i] * u[i]
+				}
+				return prod
+			}
+
+			want := run(dtypes.Float32, xF32, false)
+			got := run(c.dt, xData, true)
+			for i := range want {
+				w := want[i]
+				switch c.dt {
+				case dtypes.Float16:
+					w = float16.FromFloat32(w).Float32()
+				case dtypes.BFloat16:
+					w = bfloat16.FromFloat32(w).Float32()
+				}
+				if diff := math.Abs(float64(got[i] - w)); diff > 1e-6 {
+					t.Fatalf("idx %d: got=%g want=%g diff=%g", i, got[i], w, diff)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkFusedQuantizedDenseHalfFused(b *testing.B) {
 	be, err := gobackend.New("")
 	if err != nil {
