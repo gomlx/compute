@@ -66,12 +66,19 @@ type Epilogue[T any] struct {
 	// in L1/L2 cache (e.g. to convert Float32 tiles directly into a BFloat16/Float16 output buffer
 	// without a trailing full-tensor ParallelConvertSlice pass).
 	TilePostStore func(outputMatrix []T, rhsCrossSize, rowStart, rowEnd, colStart, colEnd int)
+
+	// DirectTileStore is an optional hook used by matmul implementations that accumulate into
+	// a private L2-resident tile buffer of row stride tileStride covering [rowStart:rowEnd, colStart:colEnd].
+	// When non-nil, those implementations apply Bias/Activation in-place on the local tile and invoke
+	// DirectTileStore directly without ever reading or writing the full-size outputMatrix buffer.
+	DirectTileStore func(tile []T, tileStride, rowStart, rowEnd, colStart, colEnd int)
 }
 
 // HasWork returns true if the epilogue contains any bias, residual, activation, clamp, or post-store hook.
 func (e Epilogue[T]) HasWork() bool {
 	return len(e.Bias) > 0 || len(e.RowBias) > 0 || len(e.Residual) > 0 ||
-		e.Activation != nil || e.RowPostOp != nil || e.HasClamp || e.BiasTileActivation != nil || e.TilePostStore != nil
+		e.Activation != nil || e.RowPostOp != nil || e.HasClamp || e.BiasTileActivation != nil ||
+		e.TilePostStore != nil || e.DirectTileStore != nil
 }
 
 // ApplyEpilogue applies the epilogue across output.
@@ -161,6 +168,36 @@ func ApplyEpilogueRows[T any](
 	epilogue Epilogue[T],
 ) {
 	ApplyEpilogueTile(outRows, rowSize, 0, numRows, 0, rowSize, epilogue)
+}
+
+// ApplyEpilogueLocalTile applies epilogue (Bias/RowBias/Clamp/Activation, excluding TilePostStore
+// and DirectTileStore) in-place on a compact worker-local buffer tile of stride tileStride
+// representing global coordinates [rowStart:rowEnd, colStart:colEnd].
+// Callers must ensure epilogue.Residual is empty.
+func ApplyEpilogueLocalTile[T any](
+	tile []T,
+	tileStride int,
+	rowStart, rowEnd, colStart, colEnd int,
+	epilogue Epilogue[T],
+) {
+	numRows := rowEnd - rowStart
+	width := colEnd - colStart
+	if numRows <= 0 || width <= 0 || len(tile) == 0 {
+		return
+	}
+	sub := epilogue
+	sub.TilePostStore = nil
+	sub.DirectTileStore = nil
+	if !sub.HasWork() {
+		return
+	}
+	if len(sub.Bias) > 0 {
+		sub.Bias = sub.Bias[colStart:colEnd]
+	}
+	if len(sub.RowBias) > 1 {
+		sub.RowBias = sub.RowBias[rowStart:rowEnd]
+	}
+	ApplyEpilogueTile(tile, tileStride, 0, numRows, 0, width, sub)
 }
 
 // ApplyEpilogueTile applies the epilogue inline on a 2D sub-tile [rowStart:rowEnd, colStart:colEnd]

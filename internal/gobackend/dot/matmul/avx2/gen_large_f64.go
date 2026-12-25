@@ -83,6 +83,12 @@ func avx2LargeWithEpilogueFloat64( //alt:f64
 			backend.Scheduler.AdjustedMaxParallelism(),
 			max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
 		)
+		if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+			//alt:f32 elemBytes := 4
+			//alt:bf16|f16  elemBytes := 2
+			elemBytes := 8 //alt:f64
+			maxWorkers = min(maxWorkers, backend.DRAMWorkers(rhsCrossSize*contractingSize*elemBytes))
+		}
 	}
 
 	// Strides for each matrix in the batch.
@@ -635,6 +641,12 @@ func avx2LargeMultiFloat64( //alt:f64
 		backend.Scheduler.AdjustedMaxParallelism(),
 		max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
 	)
+	if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+		//alt:f32 elemBytes := 4
+		//alt:bf16|f16  elemBytes := 2
+		elemBytes := 8 //alt:f64
+		maxWorkers = min(maxWorkers, backend.DRAMWorkers(totalRHSCrossSize*contractingSize*elemBytes))
+	}
 
 	lhsBatchStride := lhsCrossSize * contractingSize
 	numKPanels := (contractingSize + params.PanelContractingSize - 1) / params.PanelContractingSize

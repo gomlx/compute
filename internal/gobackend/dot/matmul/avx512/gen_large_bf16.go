@@ -92,6 +92,12 @@ func avx512LargeWithEpilogueBFloat16( //alt:bf16
 			backend.Scheduler.AdjustedMaxParallelism(),
 			max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
 		)
+		if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+			//alt:f32 elemBytes := 4
+			elemBytes := 2 //alt:bf16|f16
+			//alt:f64  elemBytes := 8
+			maxWorkers = min(maxWorkers, backend.DRAMWorkers(rhsCrossSize*contractingSize*elemBytes))
+		}
 	}
 
 	// Strides for each matrix in the batch.
@@ -134,6 +140,26 @@ func avx512LargeWithEpilogueBFloat16( //alt:bf16
 				//alt:f64  _, panels := avx512PrepackLHSFloat64(backend, lhs, batchSize, lhsCrossSize, contractingSize, params, nodeData.LHSConstantData)
 				return panels
 			})
+		}
+	}
+
+	// Fast path for cached-RHS prefill / multi-token verify (M >= 8, B == 1):
+	// Partition N into balanced disjoint strip blocks so each weight byte is read from DRAM
+	// once, pack LHS in parallel once per M-block, and accumulate all K-panels into a private
+	// L2-resident tile buffer (eliminating 4 KiB output stride aliasing and full tmpF32 traffic).
+	if AVX512UseAsm && batchSize == 1 && maxWorkers > 1 &&
+		len(cachedRHSPanels) > 0 && len(cachedLHSPanels) == 0 &&
+		lhsCrossSize >= 8 && len(epilogue.Residual) == 0 &&
+		(rhsCrossSize+params.RHSL1KernelCols-1)/params.RHSL1KernelCols >= 2 {
+		//alt:f32 if avx512LargeNTiledCachedRHSFloat32(
+		if avx512LargeNTiledCachedRHSBFloat16( //alt:bf16
+			//alt:f16  if avx512LargeNTiledCachedRHSFloat16(
+			//alt:f64  if avx512LargeNTiledCachedRHSFloat64(
+			backend, lhs, output,
+			lhsCrossSize, rhsCrossSize, contractingSize,
+			params, maxWorkers, cachedRHSPanels, epilogue,
+		) {
+			return
 		}
 	}
 
@@ -664,6 +690,12 @@ func avx512LargeMultiBFloat16( //alt:bf16
 		backend.Scheduler.AdjustedMaxParallelism(),
 		max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
 	)
+	if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+		//alt:f32 elemBytes := 4
+		elemBytes := 2 //alt:bf16|f16
+		//alt:f64  elemBytes := 8
+		maxWorkers = min(maxWorkers, backend.DRAMWorkers(totalRHSCrossSize*contractingSize*elemBytes))
+	}
 
 	lhsBatchStride := lhsCrossSize * contractingSize
 	numKPanels := (contractingSize + params.PanelContractingSize - 1) / params.PanelContractingSize
@@ -1814,4 +1846,434 @@ func avx512LargeKernelBFloat16( //alt:bf16
 			}
 		}
 	}
+}
+
+// avx512LargeNTiledCachedRHSFloat32 executes a single-batch cached-RHS prefill GEMM (M >= 64)
+// by parallelizing across disjoint N strip blocks, packing LHS once in parallel per M-block,
+// and accumulating all K-panels into a worker-private L2-resident buffer before applying
+// bias/activation and storing directly (via DirectTileStore or into output).
+//
+//alt:f32 func avx512LargeNTiledCachedRHSFloat32(
+func avx512LargeNTiledCachedRHSBFloat16( //alt:bf16
+	//alt:f16  func avx512LargeNTiledCachedRHSFloat16(
+	//alt:f64  func avx512LargeNTiledCachedRHSFloat64(
+	backend *gobackend.Backend,
+	//alt:f32 lhs []float32,
+	lhs []bfloat16.BFloat16, //alt:bf16
+	//alt:f16  lhs []float16.Float16,
+	//alt:f64  lhs []float64,
+	output []float32, //alt:f32|bf16|f16
+	//alt:f64  output []float64,
+	lhsCrossSize, rhsCrossSize, contractingSize int,
+	params matmul.CacheParams,
+	maxWorkers int,
+	//alt:f32 cachedRHSPanels [][]float32,
+	cachedRHSPanels [][]bfloat16.BFloat16, //alt:bf16
+	//alt:f16  cachedRHSPanels [][]float16.Float16,
+	//alt:f64  cachedRHSPanels [][]float64,
+	epilogue matmul.Epilogue[float32], //alt:f32|bf16|f16
+	//alt:f64  epilogue matmul.Epilogue[float64],
+) bool {
+	mr := params.LHSL1KernelRows
+	nr := params.RHSL1KernelCols
+	var blkBuf [256]avx512NTiledColBlock
+	blocks, maxBlkStrips := avx512BuildNTiledColBlocks(blkBuf[:0], rhsCrossSize, nr, maxWorkers)
+	if len(blocks) == 0 {
+		return false
+	}
+	maxBlkCols := maxBlkStrips * nr
+	numKPanels := (contractingSize + params.PanelContractingSize - 1) / params.PanelContractingSize
+	numColPanels := (rhsCrossSize + params.RHSPanelCrossSize - 1) / params.RHSPanelCrossSize
+	stripsPerColPanel := params.RHSPanelCrossSize / nr
+	//alt:f32|f16|f64 paddedPanelK := params.PanelContractingSize
+	paddedPanelK := avx512BFloat16PaddedK(params.PanelContractingSize) //alt:bf16
+
+	//alt:f32 inElemBytes := 4
+	inElemBytes := 2 //alt:bf16|f16
+	//alt:f64  inElemBytes := 8
+	outElemBytes := 4 //alt:f32|bf16|f16
+	//alt:f64  outElemBytes := 8
+
+	// Size mBlock so per-worker accum fits in <= 512 KiB L2 and shared packedLHS fits in <= 32 MiB.
+	mBlock := (512 * 1024) / (maxBlkCols * outElemBytes)
+	maxMByLHS := (32 * 1024 * 1024) / max(1, numKPanels*paddedPanelK*inElemBytes)
+	if maxMByLHS < mBlock {
+		mBlock = maxMByLHS
+	}
+	mBlock = (mBlock / 32) * 32
+	if mBlock < 64 {
+		mBlock = 64
+	}
+	if mBlock > lhsCrossSize {
+		mBlock = lhsCrossSize
+	}
+
+	paddedMBlockMax := ((mBlock + mr - 1) / mr) * mr
+	lhsPanelElems := paddedMBlockMax * paddedPanelK
+	//alt:f32 packedLHSRef, packedLHSFlat, ok := GetBuffer[float32](backend, numKPanels*lhsPanelElems)
+	packedLHSRef, packedLHSFlat, ok := GetBuffer[bfloat16.BFloat16](backend, numKPanels*lhsPanelElems) //alt:bf16
+	//alt:f16  packedLHSRef, packedLHSFlat, ok := GetBuffer[float16.Float16](backend, numKPanels*lhsPanelElems)
+	//alt:f64  packedLHSRef, packedLHSFlat, ok := GetBuffer[float64](backend, numKPanels*lhsPanelElems)
+	if !ok {
+		return false
+	}
+	defer ReleaseBuffer(packedLHSRef)
+
+	// When there are fewer N-blocks than 3*maxWorkers (e.g. down_proj with 16 blocks on 16 cores),
+	// sub-tile M into ~256-row chunks inside the single SaturateUpTo wave so dynamic work stealing
+	// absorbs SMT/CCD0-CCD1 asymmetry instead of stalling on a single 1/16 straggler block.
+	mSubRows := mBlock
+	if len(blocks) < 3*maxWorkers && mBlock >= 256 {
+		targetMSubs := min(4, (3*maxWorkers+len(blocks)-1)/len(blocks))
+		sub := ((mBlock/targetMSubs + 31) / 32) * 32
+		if sub < 128 {
+			sub = 128
+		}
+		if sub < mBlock {
+			mSubRows = sub
+		}
+	}
+
+	workers := min(maxWorkers, len(blocks)*((mBlock+mSubRows-1)/mSubRows))
+	paddedMSubMax := ((mSubRows + mr - 1) / mr) * mr
+	accumElems := paddedMSubMax * maxBlkCols
+	hasEpilogue := epilogue.HasWork()
+	directStore := epilogue.DirectTileStore
+
+	for mBase := 0; mBase < lhsCrossSize; mBase += mBlock {
+		mBlockRows := min(mBlock, lhsCrossSize-mBase)
+		// Step 1: Pack LHS [mBase : mBase+mBlockRows, 0:K] once in parallel across (kp, mTile).
+		const mTilePack = 64
+		mTiles := (mBlockRows + mTilePack - 1) / mTilePack
+		totalPack := numKPanels * mTiles
+		backend.Scheduler.ParallelizeChunksUpTo(totalPack, 1, maxWorkers, func(start, end int) {
+			for task := start; task < end; task++ {
+				kp := task / mTiles
+				mt := task % mTiles
+				kStart := kp * params.PanelContractingSize
+				kWidth := min(params.PanelContractingSize, contractingSize-kStart)
+				//alt:f32|f16|f64 pK := kWidth
+				pK := avx512BFloat16PaddedK(kWidth) //alt:bf16
+				mOff := mt * mTilePack
+				mRows := min(mTilePack, mBlockRows-mOff)
+				dst := packedLHSFlat[kp*lhsPanelElems+mOff*pK:]
+				//alt:f32|f16|f64 avx512PackLHSKernelRows4(lhs, dst, mBase+mOff, kStart, contractingSize, mRows, kWidth, mr)
+				avx512PackLHSBFloat16(lhs, dst, mBase+mOff, kStart, contractingSize, mRows, kWidth, mr) //alt:bf16
+			}
+		})
+
+		// Step 2: Stream (mSub, colBlock) tasks with K outer and L1-sized M inner chunks into private L2 accum.
+		numMSubs := (mBlockRows + mSubRows - 1) / mSubRows
+		totalTasks := numMSubs * len(blocks)
+		var nextTask atomic.Int32
+		backend.Scheduler.SaturateUpTo(min(workers, totalTasks), func() {
+			firstTask := int(nextTask.Add(1) - 1)
+			if firstTask >= totalTasks {
+				return
+			}
+			accumRef, accum, aOK := GetBuffer[float32](backend, accumElems) //alt:f32|bf16|f16
+			//alt:f64  accumRef, accum, aOK := GetBuffer[float64](backend, accumElems)
+			if !aOK {
+				return
+			}
+			defer ReleaseBuffer(accumRef)
+
+			for taskIdx := firstTask; taskIdx < totalTasks; taskIdx = int(nextTask.Add(1) - 1) {
+				mSubIdx := taskIdx / len(blocks)
+				bIdx := taskIdx % len(blocks)
+				mSubStart := mSubIdx * mSubRows
+				mSubCount := min(mSubRows, mBlockRows-mSubStart)
+				blk := blocks[bIdx]
+				wCols := (blk.stripEnd - blk.stripStart) * nr
+				for kp := range numKPanels {
+					kStart := kp * params.PanelContractingSize
+					kWidth := min(params.PanelContractingSize, contractingSize-kStart)
+					//alt:f32|f16|f64 pK := kWidth
+					pK := avx512BFloat16PaddedK(kWidth) //alt:bf16
+					lhsPanel := packedLHSFlat[kp*lhsPanelElems+mSubStart*pK:]
+					accumulate := kp > 0
+					for s := blk.stripStart; s < blk.stripEnd; {
+						cpIdx := s / stripsPerColPanel
+						segEnd := min(blk.stripEnd, (cpIdx+1)*stripsPerColPanel)
+						stripInPanel := s % stripsPerColPanel
+						segCols := (segEnd - s) * nr
+						segColOff := (s - blk.stripStart) * nr
+						rhsPanel := cachedRHSPanels[kp*numColPanels+cpIdx]
+						rhsSlice := rhsPanel[stripInPanel*pK*nr:]
+						for mOff := 0; mOff < mSubCount; mOff += 256 {
+							mRows := min(256, mSubCount-mOff)
+							//alt:f32 avx512LargeKernelFloat32Asm(
+							avx512LargeKernelBFloat16AsmDispatch( //alt:bf16
+								//alt:f16  avx512LargeKernelFloat16Asm(
+								//alt:f64  avx512LargeKernelFloat64Asm(
+								lhsPanel[mOff*pK:], rhsSlice,
+								accum[mOff*wCols+segColOff:],
+								mRows, wCols,
+								kWidth,
+								mRows, segCols,
+								accumulate,
+							)
+						}
+						s = segEnd
+					}
+				}
+				rowStart := mBase + mSubStart
+				rowEnd := rowStart + mSubCount
+				if hasEpilogue {
+					matmul.ApplyEpilogueLocalTile(accum, wCols, rowStart, rowEnd, blk.colStart, blk.colStart+blk.validCols, epilogue)
+				}
+				if directStore != nil {
+					directStore(accum, wCols, rowStart, rowEnd, blk.colStart, blk.colStart+blk.validCols)
+				} else {
+					for r := range mSubCount {
+						dstOff := (rowStart+r)*rhsCrossSize + blk.colStart
+						copy(output[dstOff:dstOff+blk.validCols], accum[r*wCols:r*wCols+blk.validCols])
+					}
+					if epilogue.TilePostStore != nil {
+						epilogue.TilePostStore(output, rhsCrossSize, rowStart, rowEnd, blk.colStart, blk.colStart+blk.validCols)
+					}
+				}
+			}
+		})
+	}
+	return true
+}
+
+// avx512LargeGatedMultiFloat32 executes a fused gated 2-target MLP:
+//
+//	out = ep0(lhs @ W0) * ep1(lhs @ W1)
+//
+// for cached-RHS single-batch prefill (M >= 64), packing LHS once in parallel and multiplying
+// both targets' L2-resident accumulators in-place before storing directly (eliminating both
+// intermediate full-tensor outputs and the separate Mul op).
+//
+//alt:f32 func avx512LargeGatedMultiFloat32(
+func avx512LargeGatedMultiBFloat16( //alt:bf16
+	//alt:f16  func avx512LargeGatedMultiFloat16(
+	//alt:f64  func avx512LargeGatedMultiFloat64(
+	backend *gobackend.Backend,
+	layout dot.Layout,
+	//alt:f32 lhs []float32,
+	lhs []bfloat16.BFloat16, //alt:bf16
+	//alt:f16  lhs []float16.Float16,
+	//alt:f64  lhs []float64,
+	batchSize, lhsCrossSize, contractingSize int,
+	//alt:f32 target0, target1 matmul.MultiRHSTarget[float32, float32],
+	target0, target1 matmul.MultiRHSTarget[bfloat16.BFloat16, float32], //alt:bf16
+	//alt:f16  target0, target1 matmul.MultiRHSTarget[float16.Float16, float32],
+	//alt:f64  target0, target1 matmul.MultiRHSTarget[float64, float64],
+	out []float32, //alt:f32|bf16|f16
+	//alt:f64  out []float64,
+	directTileStore func(tile []float32, tileStride, rowStart, rowEnd, colStart, colEnd int), //alt:f32|bf16|f16
+	//alt:f64  directTileStore func(tile []float64, tileStride, rowStart, rowEnd, colStart, colEnd int),
+) bool {
+	if !AVX512UseAsm || batchSize != 1 || lhsCrossSize < 8 || backend == nil || backend.Scheduler == nil {
+		return false
+	}
+	rhsCrossSize := target0.RHSCrossSize
+	if rhsCrossSize != target1.RHSCrossSize || rhsCrossSize <= 0 || contractingSize <= 0 {
+		return false
+	}
+	if len(target0.Epilogue.Residual) > 0 || len(target1.Epilogue.Residual) > 0 {
+		return false
+	}
+	if target0.NodeData == nil || target0.NodeData.RHSConstantData == nil ||
+		target1.NodeData == nil || target1.NodeData.RHSConstantData == nil {
+		return false
+	}
+	//alt:f32 params := AVX512ParamsFloat32
+	params := AVX512ParamsBFloat16 //alt:bf16
+	//alt:f16  params := AVX512ParamsFloat16
+	//alt:f64  params := AVX512ParamsFloat64
+	mr := params.LHSL1KernelRows
+	nr := params.RHSL1KernelCols
+
+	flops := 2 * lhsCrossSize * rhsCrossSize * contractingSize
+	maxWorkers := min(
+		backend.Scheduler.AdjustedMaxParallelism(),
+		max(1, (flops+matmul.MinCachedLargeMatMulFlopsPerWorker-1)/matmul.MinCachedLargeMatMulFlopsPerWorker),
+	)
+	if maxWorkers <= 1 || (rhsCrossSize+nr-1)/nr < maxWorkers {
+		return false
+	}
+
+	//alt:f32 cachedRHS0 := gobackend.GetOrSetCachedForm(target0.NodeData.RHSConstantData, func() [][]float32 {
+	cachedRHS0 := gobackend.GetOrSetCachedForm(target0.NodeData.RHSConstantData, func() [][]bfloat16.BFloat16 { //alt:bf16
+		//alt:f16  cachedRHS0 := gobackend.GetOrSetCachedForm(target0.NodeData.RHSConstantData, func() [][]float16.Float16 {
+		//alt:f64  cachedRHS0 := gobackend.GetOrSetCachedForm(target0.NodeData.RHSConstantData, func() [][]float64 {
+		//alt:f32 _, panels := avx512PrepackRHSFloat32(backend, layout, target0.RHS, 1, rhsCrossSize, contractingSize, params, target0.NodeData.RHSConstantData)
+		_, panels := avx512PrepackRHSBFloat16(backend, layout, target0.RHS, 1, rhsCrossSize, contractingSize, params, target0.NodeData.RHSConstantData) //alt:bf16
+		//alt:f16  _, panels := avx512PrepackRHSFloat16(backend, layout, target0.RHS, 1, rhsCrossSize, contractingSize, params, target0.NodeData.RHSConstantData)
+		//alt:f64  _, panels := avx512PrepackRHSFloat64(backend, layout, target0.RHS, 1, rhsCrossSize, contractingSize, params, target0.NodeData.RHSConstantData)
+		return panels
+	})
+	//alt:f32 cachedRHS1 := gobackend.GetOrSetCachedForm(target1.NodeData.RHSConstantData, func() [][]float32 {
+	cachedRHS1 := gobackend.GetOrSetCachedForm(target1.NodeData.RHSConstantData, func() [][]bfloat16.BFloat16 { //alt:bf16
+		//alt:f16  cachedRHS1 := gobackend.GetOrSetCachedForm(target1.NodeData.RHSConstantData, func() [][]float16.Float16 {
+		//alt:f64  cachedRHS1 := gobackend.GetOrSetCachedForm(target1.NodeData.RHSConstantData, func() [][]float64 {
+		//alt:f32 _, panels := avx512PrepackRHSFloat32(backend, layout, target1.RHS, 1, rhsCrossSize, contractingSize, params, target1.NodeData.RHSConstantData)
+		_, panels := avx512PrepackRHSBFloat16(backend, layout, target1.RHS, 1, rhsCrossSize, contractingSize, params, target1.NodeData.RHSConstantData) //alt:bf16
+		//alt:f16  _, panels := avx512PrepackRHSFloat16(backend, layout, target1.RHS, 1, rhsCrossSize, contractingSize, params, target1.NodeData.RHSConstantData)
+		//alt:f64  _, panels := avx512PrepackRHSFloat64(backend, layout, target1.RHS, 1, rhsCrossSize, contractingSize, params, target1.NodeData.RHSConstantData)
+		return panels
+	})
+	if len(cachedRHS0) == 0 || len(cachedRHS1) == 0 {
+		return false
+	}
+
+	var blkBuf [256]avx512NTiledColBlock
+	blocks, maxBlkStrips := avx512BuildNTiledColBlocks(blkBuf[:0], rhsCrossSize, nr, maxWorkers)
+	if len(blocks) == 0 {
+		return false
+	}
+	maxBlkCols := maxBlkStrips * nr
+	numKPanels := (contractingSize + params.PanelContractingSize - 1) / params.PanelContractingSize
+	numColPanels := (rhsCrossSize + params.RHSPanelCrossSize - 1) / params.RHSPanelCrossSize
+	stripsPerColPanel := params.RHSPanelCrossSize / nr
+	//alt:f32|f16|f64 paddedPanelK := params.PanelContractingSize
+	paddedPanelK := avx512BFloat16PaddedK(params.PanelContractingSize) //alt:bf16
+
+	//alt:f32 inElemBytes := 4
+	inElemBytes := 2 //alt:bf16|f16
+	//alt:f64  inElemBytes := 8
+	outElemBytes := 4 //alt:f32|bf16|f16
+	//alt:f64  outElemBytes := 8
+
+	// Two L2-resident accum buffers per worker (accum0 + accum1 <= 512 KiB total).
+	mBlock := (256 * 1024) / (maxBlkCols * outElemBytes)
+	maxMByLHS := (32 * 1024 * 1024) / max(1, numKPanels*paddedPanelK*inElemBytes)
+	if maxMByLHS < mBlock {
+		mBlock = maxMByLHS
+	}
+	mBlock = (mBlock / 32) * 32
+	if mBlock < 64 {
+		mBlock = 64
+	}
+	if mBlock > lhsCrossSize {
+		mBlock = lhsCrossSize
+	}
+
+	paddedMBlockMax := ((mBlock + mr - 1) / mr) * mr
+	lhsPanelElems := paddedMBlockMax * paddedPanelK
+	//alt:f32 packedLHSRef, packedLHSFlat, ok := GetBuffer[float32](backend, numKPanels*lhsPanelElems)
+	packedLHSRef, packedLHSFlat, ok := GetBuffer[bfloat16.BFloat16](backend, numKPanels*lhsPanelElems) //alt:bf16
+	//alt:f16  packedLHSRef, packedLHSFlat, ok := GetBuffer[float16.Float16](backend, numKPanels*lhsPanelElems)
+	//alt:f64  packedLHSRef, packedLHSFlat, ok := GetBuffer[float64](backend, numKPanels*lhsPanelElems)
+	if !ok {
+		return false
+	}
+	defer ReleaseBuffer(packedLHSRef)
+
+	workers := min(maxWorkers, len(blocks))
+	accumElems := paddedMBlockMax * maxBlkCols
+	hasEp0 := target0.Epilogue.HasWork()
+	hasEp1 := target1.Epilogue.HasWork()
+
+	for mBase := 0; mBase < lhsCrossSize; mBase += mBlock {
+		mBlockRows := min(mBlock, lhsCrossSize-mBase)
+		const mTilePack = 64
+		mTiles := (mBlockRows + mTilePack - 1) / mTilePack
+		totalPack := numKPanels * mTiles
+		backend.Scheduler.ParallelizeChunksUpTo(totalPack, 1, maxWorkers, func(start, end int) {
+			for task := start; task < end; task++ {
+				kp := task / mTiles
+				mt := task % mTiles
+				kStart := kp * params.PanelContractingSize
+				kWidth := min(params.PanelContractingSize, contractingSize-kStart)
+				//alt:f32|f16|f64 pK := kWidth
+				pK := avx512BFloat16PaddedK(kWidth) //alt:bf16
+				mOff := mt * mTilePack
+				mRows := min(mTilePack, mBlockRows-mOff)
+				dst := packedLHSFlat[kp*lhsPanelElems+mOff*pK:]
+				//alt:f32|f16|f64 avx512PackLHSKernelRows4(lhs, dst, mBase+mOff, kStart, contractingSize, mRows, kWidth, mr)
+				avx512PackLHSBFloat16(lhs, dst, mBase+mOff, kStart, contractingSize, mRows, kWidth, mr) //alt:bf16
+			}
+		})
+
+		var nextBlk atomic.Int32
+		backend.Scheduler.SaturateUpTo(workers, func() {
+			firstBlk := int(nextBlk.Add(1) - 1)
+			if firstBlk >= len(blocks) {
+				return
+			}
+			accumRef, accumBoth, aOK := GetBuffer[float32](backend, 2*accumElems) //alt:f32|bf16|f16
+			//alt:f64  accumRef, accumBoth, aOK := GetBuffer[float64](backend, 2*accumElems)
+			if !aOK {
+				return
+			}
+			defer ReleaseBuffer(accumRef)
+			accum0 := accumBoth[:accumElems]
+			accum1 := accumBoth[accumElems:]
+
+			for bIdx := firstBlk; bIdx < len(blocks); bIdx = int(nextBlk.Add(1) - 1) {
+				blk := blocks[bIdx]
+				wCols := (blk.stripEnd - blk.stripStart) * nr
+				for kp := range numKPanels {
+					kStart := kp * params.PanelContractingSize
+					kWidth := min(params.PanelContractingSize, contractingSize-kStart)
+					//alt:f32|f16|f64 pK := kWidth
+					pK := avx512BFloat16PaddedK(kWidth) //alt:bf16
+					lhsPanel := packedLHSFlat[kp*lhsPanelElems:]
+					accumulate := kp > 0
+					for s := blk.stripStart; s < blk.stripEnd; {
+						cpIdx := s / stripsPerColPanel
+						segEnd := min(blk.stripEnd, (cpIdx+1)*stripsPerColPanel)
+						stripInPanel := s % stripsPerColPanel
+						segCols := (segEnd - s) * nr
+						segColOff := (s - blk.stripStart) * nr
+						rhsSlice0 := cachedRHS0[kp*numColPanels+cpIdx][stripInPanel*pK*nr:]
+						rhsSlice1 := cachedRHS1[kp*numColPanels+cpIdx][stripInPanel*pK*nr:]
+						// Keep each RHS strip L1d-resident and lhsPanel[mOff:mOff+256] L2-resident
+						// across all strips in the segment.
+						for mOff := 0; mOff < mBlockRows; mOff += 256 {
+							mRows := min(256, mBlockRows-mOff)
+							//alt:f32 avx512LargeKernelFloat32Asm(
+							avx512LargeKernelBFloat16AsmDispatch( //alt:bf16
+								//alt:f16  avx512LargeKernelFloat16Asm(
+								//alt:f64  avx512LargeKernelFloat64Asm(
+								lhsPanel[mOff*pK:], rhsSlice0,
+								accum0[mOff*wCols+segColOff:],
+								mRows, wCols,
+								kWidth,
+								mRows, segCols,
+								accumulate,
+							)
+						}
+						for mOff := 0; mOff < mBlockRows; mOff += 256 {
+							mRows := min(256, mBlockRows-mOff)
+							//alt:f32 avx512LargeKernelFloat32Asm(
+							avx512LargeKernelBFloat16AsmDispatch( //alt:bf16
+								//alt:f16  avx512LargeKernelFloat16Asm(
+								//alt:f64  avx512LargeKernelFloat64Asm(
+								lhsPanel[mOff*pK:], rhsSlice1,
+								accum1[mOff*wCols+segColOff:],
+								mRows, wCols,
+								kWidth,
+								mRows, segCols,
+								accumulate,
+							)
+						}
+						s = segEnd
+					}
+				}
+				if hasEp0 {
+					matmul.ApplyEpilogueLocalTile(accum0, wCols, mBase, mBase+mBlockRows, blk.colStart, blk.colStart+blk.validCols, target0.Epilogue)
+				}
+				if hasEp1 {
+					matmul.ApplyEpilogueLocalTile(accum1, wCols, mBase, mBase+mBlockRows, blk.colStart, blk.colStart+blk.validCols, target1.Epilogue)
+				}
+				avx512MulInPlaceFloat32(accum0[:mBlockRows*wCols], accum1[:mBlockRows*wCols]) //alt:f32|bf16|f16
+				//alt:f64  avx512MulInPlaceFloat64(accum0[:mBlockRows*wCols], accum1[:mBlockRows*wCols])
+				if directTileStore != nil {
+					directTileStore(accum0, wCols, mBase, mBase+mBlockRows, blk.colStart, blk.colStart+blk.validCols)
+				} else {
+					for r := range mBlockRows {
+						dstOff := (mBase+r)*rhsCrossSize + blk.colStart
+						copy(out[dstOff:dstOff+blk.validCols], accum0[r*wCols:r*wCols+blk.validCols])
+					}
+				}
+			}
+		})
+	}
+	return true
 }

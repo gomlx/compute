@@ -2,7 +2,11 @@
 
 package gobackend
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/gomlx/compute/dtypes/bfloat16"
+)
 
 // SDPAFloat32ArchFn is a function hook to execute Scaled Dot-Product Attention for float32
 // using architecture-specific kernels (e.g. AVX2, AVX-512, NEON).
@@ -128,4 +132,45 @@ func SetSDPADecodeSplitBlockArchDispatcher(priority RegisterPriority, fn SDPADec
 // SDPA block kernel, or nil if none is registered.
 func GetSDPADecodeSplitBlockArchDispatcher() SDPADecodeSplitBlockFn {
 	return sdpaDecodeSplitBlockArchFn
+}
+
+// SDPABFloat16ArchFn executes Scaled Dot-Product Attention natively on BFloat16 Q/K/V/output
+// tensors without converting Q/K/V/output to Float32 (using hardware BF16 dot-product instructions
+// such as AVX-512 VDPBF16PS). additiveMask and additiveBias, when non-empty, are pre-converted
+// to Float32. Returns false if the arch kernel declines the shape (caller falls back to F32).
+type SDPABFloat16ArchFn func(
+	q, k, v, output []bfloat16.BFloat16,
+	qOff, kvOff, qSeqStride, kvSeqStride, qGroupStride int,
+	additiveMask []float32,
+	booleanMask []bool,
+	maskGroupStride int,
+	additiveBias []float32,
+	biasGroupStride int,
+	scoresScratch []float32,
+	groupSize, qStart, qEnd, kvLen, headDim int,
+	scale float32, causal bool,
+	qLimit, kvLimit int,
+) bool
+
+var (
+	sdpaBFloat16ArchPriority RegisterPriority = -1
+	sdpaBFloat16ArchFn       SDPABFloat16ArchFn
+)
+
+// SetSDPABFloat16ArchDispatcher registers an architecture-specific native BFloat16 SDPA
+// dispatcher with priority (higher wins).
+func SetSDPABFloat16ArchDispatcher(priority RegisterPriority, fn SDPABFloat16ArchFn) {
+	if priority < 0 || fn == nil {
+		return
+	}
+	if priority >= sdpaBFloat16ArchPriority {
+		sdpaBFloat16ArchPriority = priority
+		sdpaBFloat16ArchFn = fn
+	}
+}
+
+// GetSDPABFloat16ArchDispatcher returns the highest-priority registered native BFloat16 SDPA
+// dispatcher, or nil if none is registered.
+func GetSDPABFloat16ArchDispatcher() SDPABFloat16ArchFn {
+	return sdpaBFloat16ArchFn
 }

@@ -402,6 +402,22 @@ func makeHalfTilePostStore[T float16.Float16 | bfloat16.BFloat16](
 	}
 }
 
+func makeHalfDirectTileStore[T float16.Float16 | bfloat16.BFloat16](
+	outHalf []T,
+	rhsCrossSize int,
+	fromF32 func([]T, []float32),
+) func(tileF32 []float32, tileStride, rowStart, rowEnd, colStart, colEnd int) {
+	return func(tileF32 []float32, tileStride, rowStart, rowEnd, colStart, colEnd int) {
+		width := colEnd - colStart
+		numRows := rowEnd - rowStart
+		for r := range numRows {
+			srcOff := r * tileStride
+			dstOff := (rowStart+r)*rhsCrossSize + colStart
+			convertF32ToHalfSlice(outHalf[dstOff:dstOff+width], tileF32[srcOff:srcOff+width], fromF32)
+		}
+	}
+}
+
 // execFusedDenseHalf executes FusedDense for half-precision inputs (Float16 or BFloat16):
 // matmul accumulates into a pooled Float32 buffer and applies bias, activation, and
 // Float32 -> Half conversion inline per tile while hot in L1/L2 cache (eliminating the
@@ -474,6 +490,7 @@ func execFusedDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 	}
 	if fuseHalfStore {
 		epilogue.TilePostStore = makeHalfTilePostStore(outHalf, fromF32)
+		epilogue.DirectTileStore = makeHalfDirectTileStore(outHalf, data.rhsCrossSize, fromF32)
 	}
 
 	if err := matmul.ExecuteWithEpilogue(

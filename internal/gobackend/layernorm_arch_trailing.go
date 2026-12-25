@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
 )
 
 // LayerNormTrailingArchFn is a function hook to execute LayerNorm on trailing contiguous axes
@@ -154,4 +155,38 @@ func rebuildLayerNormResidualTrailingArchFn() {
 // GetLayerNormResidualTrailingArchDispatcher returns the registered architecture-specific fused residual+LayerNorm dispatcher, if any.
 func GetLayerNormResidualTrailingArchDispatcher() LayerNormResidualTrailingArchFn {
 	return layerNormResidualTrailingArchFn
+}
+
+// RMSNormBFloat16RowsArchFn executes fused BFloat16->BFloat16 RMSNorm over numRows contiguous
+// rows of length normSize, computing sum-of-squares and normalization in Float32 without
+// intermediate Float32 row buffers. scale is optional (nil or length >= normSize, pre-converted
+// to Float32 with any scaleOffset already applied). Returns false if the arch kernel declines.
+type RMSNormBFloat16RowsArchFn func(
+	in, out []bfloat16.BFloat16,
+	scale []float32,
+	numRows, normSize int,
+	epsilon float64,
+) bool
+
+var (
+	rmsNormBFloat16RowsArchPriority RegisterPriority = -1
+	rmsNormBFloat16RowsArchFn       RMSNormBFloat16RowsArchFn
+)
+
+// SetRMSNormBFloat16RowsArchDispatcher registers an architecture-specific fused BFloat16 RMSNorm
+// row-batch kernel with priority (higher wins).
+func SetRMSNormBFloat16RowsArchDispatcher(priority RegisterPriority, fn RMSNormBFloat16RowsArchFn) {
+	if priority < 0 || fn == nil {
+		return
+	}
+	if priority >= rmsNormBFloat16RowsArchPriority {
+		rmsNormBFloat16RowsArchPriority = priority
+		rmsNormBFloat16RowsArchFn = fn
+	}
+}
+
+// GetRMSNormBFloat16RowsArchDispatcher returns the highest-priority registered fused BFloat16
+// RMSNorm kernel, or nil if none is registered.
+func GetRMSNormBFloat16RowsArchDispatcher() RMSNormBFloat16RowsArchFn {
+	return rmsNormBFloat16RowsArchFn
 }

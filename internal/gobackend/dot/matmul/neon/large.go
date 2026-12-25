@@ -171,6 +171,12 @@ func neonLargeWithParamsAndEpilogueFloat32( //alt:f32
 	} else if isSMEKernel && !useM1Direct && maxWorkers > 1 && smeShouldUseSingleWorker(flops, backend.Scheduler.IsWholeChipHeld()) {
 		maxWorkers = 1
 	}
+	if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+		elemBytes := 4 //alt:f32
+		//alt:bf16|f16 elemBytes := 2
+		//alt:f64 elemBytes := 8
+		maxWorkers = min(maxWorkers, backend.DRAMWorkers(rhsCrossSize*contractingSize*elemBytes))
+	}
 	// Note: fineNc must NOT depend on maxWorkers (which varies dynamically with smeCallerOnFastCluster()
 	// and EffectiveParallelism()), because cachedRHSPanels is persisted on nodeData.RHSConstantData
 	// across calls and its panel count (numKPanels * numColPanels) must remain invariant.
@@ -1270,6 +1276,12 @@ func neonLargeMultiWithParamsFloat32( //alt:f32
 		)
 	} else if isSMEKernel && !useM1Direct && maxWorkers > 1 && smeShouldUseSingleWorker(flops, backend.Scheduler.IsWholeChipHeld()) {
 		maxWorkers = 1
+	}
+	if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+		elemBytes := 4 //alt:f32
+		//alt:bf16|f16 elemBytes := 2
+		//alt:f64 elemBytes := 8
+		maxWorkers = min(maxWorkers, backend.DRAMWorkers(totalRHSCrossSize*contractingSize*elemBytes))
 	}
 
 	numKPanels := (contractingSize + params.PanelContractingSize - 1) / params.PanelContractingSize

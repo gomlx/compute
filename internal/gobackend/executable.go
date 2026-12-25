@@ -293,10 +293,11 @@ func newFunctionExecutable(f *Function) (*FunctionExecutable, error) {
 	}
 
 	// Fuse gated-FFN patterns Mul(sib0, sib1) (e.g. SwiGLU/GeGLU: Mul(act(gate_proj), up_proj))
-	// where both operands are the sole-use outputs of a 2-sibling FusedMultiQuantizedDense node.
-	if fusedQDense && fe.fuseGatedMultiQuantizedDenseMul() {
+	// where both operands are the sole-use outputs of a 2-sibling FusedMultiDense or
+	// FusedMultiQuantizedDense node.
+	if (fusedDense || fusedQDense) && fe.fuseGatedMultiDenseMul() {
 		if err := f.DAGSort(); err != nil {
-			return nil, errors.WithMessage(err, "DAG sorting after gated FusedMultiQuantizedDense Mul fusion failed")
+			return nil, errors.WithMessage(err, "DAG sorting after gated FusedMultiDense Mul fusion failed")
 		}
 		numNodesToProcess = 0
 		for _, output := range f.Outputs {
@@ -778,18 +779,17 @@ type FusedQuantizedDenseMultiSibling interface {
 }
 
 // FusedMultiQuantizedDenseGatedMulTarget is implemented by nodeFusedMultiQuantizedDense
-// so compile-time graph optimization can fuse gated-FFN patterns Mul(sib0, sib1)
-// (such as SwiGLU/GeGLU: Mul(act(gate_proj), up_proj)) directly into the 2-sibling
-// quantized dense node, eliminating intermediate full-tensor buffers and DRAM round-trips.
+// and nodeFusedMultiDense so compile-time graph optimization can fuse gated-FFN patterns
+// Mul(sib0, sib1) (such as SwiGLU/GeGLU: Mul(act(gate_proj), up_proj)) directly into the
+// 2-sibling leader node, eliminating intermediate full-tensor buffers and DRAM round-trips.
 type FusedMultiQuantizedDenseGatedMulTarget interface {
 	TryFuseGatedMul() bool
 }
 
-// fuseGatedMultiQuantizedDenseMul matches Mul(s0, s1) where s0 and s1 are the two
-// sole-use select outputs of the same 2-sibling FusedQuantizedDense leader node with
-// identical shapes, folding the elementwise multiply into the leader node and reducing
-// it to a single output.
-func (fe *FunctionExecutable) fuseGatedMultiQuantizedDenseMul() bool {
+// fuseGatedMultiDenseMul matches Mul(s0, s1) where s0 and s1 are the two sole-use select
+// outputs of the same 2-sibling FusedDense or FusedQuantizedDense leader node with identical
+// shapes, folding the elementwise multiply into the leader node and reducing it to a single output.
+func (fe *FunctionExecutable) fuseGatedMultiDenseMul() bool {
 	f := fe.Function
 	rewired := false
 	for nodeIdx := range fe.NumNodesToProcess {
@@ -808,7 +808,9 @@ func (fe *FunctionExecutable) fuseGatedMultiQuantizedDenseMul() bool {
 			continue
 		}
 		leader := in0.Inputs[0]
-		if leader == nil || in1.Inputs[0] != leader || leader.OpType != compute.OpTypeFusedQuantizedDense || len(leader.MultiOutputsNodes) != 2 {
+		if leader == nil || in1.Inputs[0] != leader ||
+			(leader.OpType != compute.OpTypeFusedQuantizedDense && leader.OpType != compute.OpTypeFusedDense) ||
+			len(leader.MultiOutputsNodes) != 2 {
 			continue
 		}
 		if in0.SelectOutputIdx == in1.SelectOutputIdx {

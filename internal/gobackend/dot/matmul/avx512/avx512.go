@@ -83,9 +83,9 @@ func init() {
 		AVX512ParamsBFloat16.LHSL1KernelRows = 4
 		AVX512ParamsFloat64.LHSL1KernelRows = 4
 	} else if AVX512UseBF16 {
-		// With native VDPBF16PS (K2-interleaved panels), Kc=256 & Nc=512 keeps packedLHS (16 KB)
-		// + active RHS strip (16 KB) in L1D and packedRHS (256 KB) in L2 while halving K-panel merges.
-		AVX512ParamsBFloat16.PanelContractingSize = 256
+		// With native VDPBF16PS (K2-interleaved panels), Kc=512 & Nc=512 keeps each active 32-col
+		// RHS strip (32 KB) resident in L1D while halving K-panel merges and L2 accum traffic.
+		AVX512ParamsBFloat16.PanelContractingSize = 512
 		AVX512ParamsBFloat16.RHSPanelCrossSize = 512
 	}
 	if kc := envutil.MustReadInt(envutil.GoBackendAVX512_KC, 0); kc > 0 {
@@ -124,21 +124,29 @@ func registerAVX512(forTests bool) {
 	dot.RegisterImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float32, dtypes.Float32, avx512RouterFloat32, matmul.PriorityAVX512, forTests)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float32, dtypes.Float32, avx512LargeMultiFloat32)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float32, dtypes.Float32, avx512LargeMultiFloat32)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float32, dtypes.Float32, avx512LargeGatedMultiFloat32)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float32, dtypes.Float32, avx512LargeGatedMultiFloat32)
 
 	dot.RegisterImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.BFloat16, dtypes.Float32, avx512RouterBFloat16, matmul.PriorityAVX512, forTests)
 	dot.RegisterImplementation("simd:avx512", dot.LayoutTransposed, dtypes.BFloat16, dtypes.Float32, avx512RouterBFloat16, matmul.PriorityAVX512, forTests)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.BFloat16, dtypes.Float32, avx512LargeMultiBFloat16)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.BFloat16, dtypes.Float32, avx512LargeMultiBFloat16)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.BFloat16, dtypes.Float32, avx512LargeGatedMultiBFloat16)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.BFloat16, dtypes.Float32, avx512LargeGatedMultiBFloat16)
 
 	dot.RegisterImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float16, dtypes.Float32, avx512RouterFloat16, matmul.PriorityAVX512, forTests)
 	dot.RegisterImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float16, dtypes.Float32, avx512RouterFloat16, matmul.PriorityAVX512, forTests)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float16, dtypes.Float32, avx512LargeMultiFloat16)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float16, dtypes.Float32, avx512LargeMultiFloat16)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float16, dtypes.Float32, avx512LargeGatedMultiFloat16)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float16, dtypes.Float32, avx512LargeGatedMultiFloat16)
 
 	dot.RegisterImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float64, dtypes.Float64, avx512RouterFloat64, matmul.PriorityAVX512, forTests)
 	dot.RegisterImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float64, dtypes.Float64, avx512RouterFloat64, matmul.PriorityAVX512, forTests)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float64, dtypes.Float64, avx512LargeMultiFloat64)
 	matmul.RegisterMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float64, dtypes.Float64, avx512LargeMultiFloat64)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutNonTransposed, dtypes.Float64, dtypes.Float64, avx512LargeGatedMultiFloat64)
+	matmul.RegisterGatedMultiRHSImplementation("simd:avx512", dot.LayoutTransposed, dtypes.Float64, dtypes.Float64, avx512LargeGatedMultiFloat64)
 }
 
 // avx512ReduceSumFloat32x16 performs a horizontal reduction of a Float32x16 vector.
@@ -154,6 +162,105 @@ func avx512ReduceSumFloat64x8(x8 archsimd.Float64x8) float64 {
 	x4 := x8.GetHi().Add(x8.GetLo())
 	x2 := x4.GetHi().Add(x4.GetLo())
 	return x2.GetElem(0) + x2.GetElem(1)
+}
+
+// avx512NTiledColBlock describes a contiguous strip range along N for the cached-RHS
+// N-partitioned K-outer prefill fast path.
+type avx512NTiledColBlock struct {
+	stripStart int
+	stripEnd   int
+	colStart   int
+	validCols  int
+}
+
+// avx512BuildNTiledColBlocks partitions N (in units of nr-column microkernel strips) into
+// balanced blocks sized for L2-resident private accumulation with zero worker stragglers.
+func avx512BuildNTiledColBlocks(
+	dst []avx512NTiledColBlock,
+	rhsCrossSize, nr, maxWorkers int,
+) (blocks []avx512NTiledColBlock, maxBlkStrips int) {
+	totalStrips := (rhsCrossSize + nr - 1) / nr
+	if totalStrips < 2 {
+		return nil, 0
+	}
+	if totalStrips < maxWorkers {
+		// Small N (e.g. N=256 -> 8 strips): emit single-strip blocks and rely on M sub-tiling
+		// in avx512LargeNTiledCachedRHS to saturate all workers.
+		for s0 := range totalStrips {
+			c0 := s0 * nr
+			vc := min(nr, rhsCrossSize-c0)
+			dst = append(dst, avx512NTiledColBlock{
+				stripStart: s0,
+				stripEnd:   s0 + 1,
+				colStart:   c0,
+				validCols:  vc,
+			})
+		}
+		return dst, 1
+	}
+	if totalStrips < 4*maxWorkers {
+		for w := range maxWorkers {
+			s0 := (w * totalStrips) / maxWorkers
+			s1 := ((w + 1) * totalStrips) / maxWorkers
+			if s0 >= s1 {
+				continue
+			}
+			c0 := s0 * nr
+			vc := min((s1-s0)*nr, rhsCrossSize-c0)
+			dst = append(dst, avx512NTiledColBlock{
+				stripStart: s0,
+				stripEnd:   s1,
+				colStart:   c0,
+				validCols:  vc,
+			})
+			if s1-s0 > maxBlkStrips {
+				maxBlkStrips = s1 - s0
+			}
+		}
+		return dst, maxBlkStrips
+	}
+	const blockStrips = 2
+	for s0 := 0; s0 < totalStrips; s0 += blockStrips {
+		s1 := min(totalStrips, s0+blockStrips)
+		c0 := s0 * nr
+		vc := min((s1-s0)*nr, rhsCrossSize-c0)
+		dst = append(dst, avx512NTiledColBlock{
+			stripStart: s0,
+			stripEnd:   s1,
+			colStart:   c0,
+			validCols:  vc,
+		})
+		if s1-s0 > maxBlkStrips {
+			maxBlkStrips = s1 - s0
+		}
+	}
+	return dst, maxBlkStrips
+}
+
+func avx512MulInPlaceFloat32(dst, src []float32) {
+	n := len(dst)
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		a := archsimd.LoadFloat32x16(dst[i : i+16])
+		b := archsimd.LoadFloat32x16(src[i : i+16])
+		a.Mul(b).Store(dst[i : i+16])
+	}
+	for ; i < n; i++ {
+		dst[i] *= src[i]
+	}
+}
+
+func avx512MulInPlaceFloat64(dst, src []float64) {
+	n := len(dst)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		a := archsimd.LoadFloat64x8(dst[i : i+8])
+		b := archsimd.LoadFloat64x8(src[i : i+8])
+		a.Mul(b).Store(dst[i : i+8])
+	}
+	for ; i < n; i++ {
+		dst[i] *= src[i]
+	}
 }
 
 // castToArray16 is just a shortcut to help cast a pointer to a pointer to an array used by SIMD loaders.
