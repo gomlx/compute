@@ -1,5 +1,9 @@
 ## Next
 
+- 2026-12-25:
+  - `internal/gobackend/fusedops`:
+    - Fixed an out-of-bounds panic (`outputs[1]` with `len(outputs) == 1`) in `execFusedMultiQuantizedDense` (`quantizeddense_multi.go`) when `gatedMul` fusion (`Mul(act(gate_proj), up_proj)`) executes through the sequential fallback path (e.g., uncached parameter weights or single-group shapes); added regression test `TestFusedMultiQuantizedDenseGatedMulFallback` (`quantizeddense_half_test.go`).
+
 - 2026-12-23:
   - `internal/gobackend`, `internal/gobackend/ops`, `internal/gobackend/ops/{avx512,avx2}`, `internal/gobackend/fusedops`, `internal/gobackend/fusedops/{avx512,avx2,neon}`:
     - **Speculative Decoding (`DFlash-2`) & `Float16` CPU Optimizations** (for `Muse-Glimmer-1.5-30B-GGUF` `Q4_K` + DFlash-2 `-dtype=f16`):
