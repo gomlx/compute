@@ -1475,6 +1475,138 @@ func sdpaMultiHeadHalf[T any](
 		keyValueSeqLen = effKVLimits
 	}
 
+	// Native BFloat16 hardware fast path (e.g. AVX512_BF16 VDPBF16PS):
+	// Operates directly on BFloat16 Q/K/V/output with zero Float32 tensor allocations or conversions.
+	if query.RawShape.DType == dtypes.BFloat16 && info.headDim >= 32 && info.headDim%32 == 0 {
+		if bf16ArchFn := gobackend.GetSDPABFloat16ArchDispatcher(); bf16ArchFn != nil {
+			var maskF32 *gobackend.Buffer = mask
+			var biasF32 *gobackend.Buffer = bias
+			var convPairs [2]sdpaHalfToF32Pair[T]
+			nPairs := 0
+			if mask != nil && mask.RawShape.DType != dtypes.Bool && mask.RawShape.DType != dtypes.Float32 {
+				var err error
+				maskF32, err = sdpaAllocF32Buffer(backend, mask)
+				if err != nil {
+					return err
+				}
+				defer backend.PutBuffer(maskF32)
+				convPairs[nPairs] = sdpaHalfToF32Pair[T]{dst: maskF32.Flat.([]float32), src: mask.Flat.([]T)}
+				nPairs++
+			}
+			if bias != nil && bias.RawShape.DType != dtypes.Float32 {
+				var err error
+				biasF32, err = sdpaAllocF32Buffer(backend, bias)
+				if err != nil {
+					return err
+				}
+				defer backend.PutBuffer(biasF32)
+				convPairs[nPairs] = sdpaHalfToF32Pair[T]{dst: biasF32.Flat.([]float32), src: bias.Flat.([]T)}
+				nPairs++
+			}
+			if nPairs > 0 {
+				sdpaConvertHalfInputsToF32(backend, toF32, convPairs[:nPairs]...)
+			}
+			var additiveMask []float32
+			var booleanMask []bool
+			if maskF32 != nil {
+				if maskF32.RawShape.DType == dtypes.Bool {
+					booleanMask = maskF32.Flat.([]bool)
+				} else {
+					additiveMask = maskF32.Flat.([]float32)
+				}
+			}
+			var additiveBias []float32
+			if biasF32 != nil {
+				additiveBias = biasF32.Flat.([]float32)
+			}
+
+			qBF := query.Flat.([]bfloat16.BFloat16)
+			kBF := key.Flat.([]bfloat16.BFloat16)
+			vBF := value.Flat.([]bfloat16.BFloat16)
+			outBF := output.Flat.([]bfloat16.BFloat16)
+			scale := float32(data.scale)
+			causal := data.causal
+
+			scoreScratchElems := max(6*((maxEffKV+31)&^15), 192)
+			workerStrideElems := (scoreScratchElems + 15) &^ 15
+			maxWorkers := 1
+			if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && info.totalTasks > 1 {
+				maxWorkers = min(info.totalTasks, backend.Scheduler.EffectiveParallelism())
+			}
+			var sharedScratchBuf *gobackend.Buffer
+			var sharedScratch []float32
+			if backend != nil {
+				if b, bErr := backend.GetBuffer(shapes.Make(dtypes.Float32, maxWorkers*workerStrideElems)); bErr == nil && b != nil {
+					sharedScratchBuf = b
+					defer backend.PutBuffer(sharedScratchBuf)
+					sharedScratch = b.Flat.([]float32)
+				}
+			}
+			var workerSlotCounter atomic.Int32
+			var allHandled atomic.Bool
+			allHandled.Store(true)
+
+			runSDPATasks(
+				backend,
+				info,
+				causal && info.numQBlocks > 1,
+				func() []float32 {
+					slot := int(workerSlotCounter.Add(1) - 1)
+					if sharedScratch != nil && slot < maxWorkers {
+						base := slot * workerStrideElems
+						return sharedScratch[base : base+scoreScratchElems : base+scoreScratchElems]
+					}
+					return make([]float32, scoreScratchElems)
+				},
+				nil,
+				func(scores []float32, batchIdx, kvHeadIdx, gStart, gEnd, qStart, qEnd int) {
+					gLen := gEnd - gStart
+					qLimit := info.seqLen
+					kvLimit := info.kvLen
+					if len(querySeqLen) > 0 {
+						qLimit = max(0, min(int(querySeqLen[batchIdx]), info.seqLen))
+					}
+					if len(keyValueSeqLen) > 0 {
+						kvLimit = max(0, min(int(keyValueSeqLen[batchIdx]), info.kvLen))
+					}
+					qHeadStart := kvHeadIdx*info.groupSize + gStart
+					qOff := batchIdx*info.qBatchStride + qHeadStart*info.qHeadStride
+					kvOff := batchIdx*info.kvBatchStride + kvHeadIdx*info.kvHeadStride
+
+					additiveMaskSlice, maskGroupStride := sdpaMaskBiasGroupSlice(additiveMask, batchIdx, qHeadStart, gLen, maskBatchStride, maskHeadStride, maskSliceLen)
+					booleanMaskSlice, boolGroupStride := sdpaMaskBiasGroupSlice(booleanMask, batchIdx, qHeadStart, gLen, maskBatchStride, maskHeadStride, maskSliceLen)
+					if len(booleanMaskSlice) > 0 {
+						maskGroupStride = boolGroupStride
+					}
+					if maskSeqStride == 0 && maskGroupStride == 0 && kvLimit > 0 {
+						if len(additiveMaskSlice) > 0 {
+							additiveMaskSlice, kvLimit = sdpaTrimAdditiveKeyMaskFloat(additiveMaskSlice, kvLimit)
+						} else if len(booleanMaskSlice) > 0 {
+							booleanMaskSlice, kvLimit = sdpaTrimBoolKeyMask(booleanMaskSlice, kvLimit)
+						}
+					}
+					additiveBiasSlice, biasGroupStride := sdpaMaskBiasGroupSlice(additiveBias, batchIdx, qHeadStart, gLen, biasBatchStride, biasHeadStride, biasSliceLen)
+
+					if !bf16ArchFn(
+						qBF, kBF, vBF, outBF,
+						qOff, kvOff, info.qSeqStride, info.kvSeqStride, info.qHeadStride,
+						additiveMaskSlice, booleanMaskSlice, maskGroupStride,
+						additiveBiasSlice, biasGroupStride,
+						scores,
+						gLen, qStart, qEnd, info.kvLen, info.headDim,
+						scale, causal,
+						qLimit, kvLimit,
+					) {
+						allHandled.Store(false)
+					}
+				},
+			)
+			if allHandled.Load() {
+				return nil
+			}
+		}
+	}
+
 	// Sparse boolean mask compaction for head-invariant batch=1 attention (e.g. DFlash-2 draft
 	// concatenating [ctxKV | selfKV] where most middle KV slots are masked FALSE across all rows).
 	var sparseKVIndices []int

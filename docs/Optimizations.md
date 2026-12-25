@@ -1488,3 +1488,60 @@ Verification: `GOEXPERIMENT=simd go test ./...`, `GOEXPERIMENT=none go test ./go
 
 
 
+
+
+---
+
+## 2026-12-25: Gemma 4 E2B (BF16) & Qwen 3.5 4B (Q4_K_M) CPU Optimizations (`ollame` Go Backend)
+
+### Target & Baseline (AMD Ryzen 9 9950X3D 16c/32t, AVX-512 / AVX-512 BF16 / AVX-512 VNNI, Go `1.27.4`, `GOEXPERIMENT=simd`)
+
+Comparing `ollame` (`go` CPU backend, `--kv-max-disk 0`) against Ollama (`llama.cpp` CPU) on GSM8K:
+- **`google/gemma-4-E2B-it` (`BF16`, 35 layers, 20 double-wide `FFN=12288` layers, 28 sliding-window `headDim=256` + 7 global `headDim=512` layers)**:
+  - Baseline `ollame` (`--limit 20` / `--limit 3`): prefill `1,131.4 / 1,138.9 tok/s` (vs Ollama `2,102.6 tok/s`), decode `11.5 / 11.9 tok/s` (vs Ollama `12.0 tok/s`).
+  - Baseline standalone `1000`-token profile (`prof`): prefill `854.6 ms` (`1,170.2 tok/s`: `FusedDense` `707.1 ms`, `SDPA` `88.3–93.2 ms`, `Mul` `29.1 ms`, `FusedLayerNorm` `23.7 ms`), decode `85.3 ms/tok` (`11.7 tok/s`, `63s` CPU for 63 tokens).
+- **`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` (`Q4_K` + `Q8_0`, `2.88 GiB` weights, `Float32` KV cache = `3.15 GiB` `/api/ps` vs Ollama's `2.93 GiB` `Float16` KV cache)**:
+  - Baseline `ollame` (`--limit 20` / `--limit 3`): prefill `896.4 / 891.5 tok/s` (already `1.91×` faster than Ollama `470.3 tok/s`), decode `17.4 tok/s` (vs Ollama `18.4 tok/s`).
+
+### Implemented Optimizations
+
+1. **M=1 Decode MatMul `DRAMWorkers` Cap & `PREFETCHNTA` (AVX-512, AVX2, ARM64 NEON)**:
+   - Added `PREFETCHNTA` lookahead to M=1 streaming assembly kernels (`internal/gobackend/dot/matmul/{avx512,avx2}/large_m1_amd64_*.s`) and capped `batchSize == 1 && lhsCrossSize == 1` worker count to `backend.DRAMWorkers(streamingBytes)` in both single-RHS and multi-RHS paths across `avx512/large.go`, `avx2/large.go`, and `neon/large.go` (plus regenerated `gen_large_{bf16,f16,f64}.go`).
+   - **Result (Gemma 4 E2B decode)**: `11.7 → 12.1 tok/s`, CPU time dropped **`3.1×`** (`63s → 20.1s` for 63 tokens), and decode SDPA dropped **`2.24×`** (`190.2 → 84.9 ms`) because non-temporal weight streaming stopped evicting the KV cache from L3.
+
+2. **AVX-512 N-Tiled Cached-RHS Prefill GEMM (`M >= 8`), `DirectTileStore`, Gated-MLP (`GeGLU`/`SwiGLU`) Fusion, & `Kc=512` Tuning**:
+   - Added `Epilogue.DirectTileStore` + `ApplyEpilogueLocalTile` (`matmul/epilogue.go`), `GatedMultiRHSExecFn` (`matmul/matmul.go`), generalized `fuseGatedMultiDenseMul` (`executable.go`) to fuse `Mul(sib0, sib1)` on `OpTypeFusedDense` as well as `OpTypeFusedQuantizedDense`, and implemented `nodeFusedMultiDense.TryFuseGatedMul()` + `execFusedMultiDense*Gated` (`fusedops/dense/{dense,multidense}.go`).
+   - Added `avx512LargeNTiledCachedRHS*` and `avx512LargeGatedMulti*` (`matmul/avx512/{avx512,large}.go`, `M >= 8`): packs LHS once in parallel, partitions N into balanced disjoint strip blocks (with M sub-tiling when `len(blocks) < 3*maxWorkers`), accumulates all K-panels into private L2-resident tiles (eliminating 4 KiB stride aliasing and full `[M, N]` Float32 scratch traffic), applies epilogue/gated multiply in L2, and writes directly to BF16/F16 output via `DirectTileStore`. Raised `AVX512ParamsBFloat16.PanelContractingSize` (`Kc`) from `256` to `512` when `AVX512UseBF16` is enabled (32 KiB RHS strip fits in 48 KiB L1d, halving K-panel `accum` round-trips).
+   - **Result (Gemma 4 E2B)**: Prefill `Mul` dropped **`9.4×`** (`29.1 → 2.8 ms`), `FusedDense` dropped `707.1 → 572.8–590.5 ms`, `M=42` prefill sped up **`1.55×`** (`152.9 → 98.5 ms`), and decode improved further to **`12.6 tok/s`** (`79.6 ms/tok`).
+
+3. **SDPA Leading+Trailing Boolean Mask Trimming (`uint64` Scan), AVX-512 `4×4` F32 QKT, & Native AVX-512 BFloat16 `VDPBF16PS` SDPA**:
+   - Upgraded `sdpaActiveKVRangeForBlock` across AVX-512 (`fusedops/avx512/sdpa.go`), AVX2 (`fusedops/avx2/sdpa.go`), and ARM64 NEON (`dot/matmul/neon/sdpa_arm64.go`) with 8-byte `uint64` `firstTrueBoolIdx`/`lastTrueBoolEnd` to skip both leading sliding-window and trailing causal `false` spans.
+   - Added 4-query × 4-key `VFMADD231PS` loop (`16` ZMM accumulators) to `sdpaQKT4RowsAVX512Asm` (`fusedops/avx512/sdpa_amd64.s`), cutting Gemma 4 prefill SDPA from `93.2 → 73.9 ms`.
+   - Added native BFloat16 SDPA hook (`sdpa_arch.go`, `fusedops/sdpa.go`) and `DispatchSDPABFloat16AVX512` (`fusedops/avx512/sdpa_bf16{,_amd64.s,_test.go}`) executing `Q@K^T` via `4×4` `VDPBF16PS` and `P@V` via `VPUNPCKLWD`/`VPUNPCKHWD` + `VDPBF16PS` + `VCVTNE2PS2BF16` + `VPERMQ` directly on BFloat16 Q/K/V/output with zero Float32 tensor copies.
+   - **Result (Gemma 4 E2B prefill SDPA)**: `93.2 → 73.9 →` **`34.3 ms`** (**`2.72×` faster**).
+
+4. **Fused AVX-512 BFloat16 `RMSNorm` & Hardware `VCVTNE2PS2BF16` Converter**:
+   - Added `RMSNormBFloat16RowsArchFn` (`layernorm_arch_trailing.go`, `fusedops/rmsnorm.go`) and `DispatchRMSNormBFloat16RowsAVX512BF16` (`fusedops/avx512/rmsnorm_bf16{,_amd64.s}`): computes Pass 1 sum-of-squares via 4×-unrolled `VDPBF16PS` (`128` BF16s/iter) and Pass 2 normalize+scale+store via `VPMOVZXWD`+`VPSLLD`+`VMULPS`+`VCVTNE2PS2BF16` with zero per-row Float32 scratch (`FusedLayerNorm` `25.2 → 21.0 ms`, now DRAM-bandwidth bound at ~68 GB/s across 1.43 GB read+write).
+   - Upgraded `avx512Float32ToBFloat16Slice` (`internal/gobackend/avx512/half_conv_amd64.{go,s}`) to hardware `VCVTNE2PS2BF16` (`128` elements/iter) / `VCVTNEPS2BF16` when `IsAVX512BF16Allowed`.
+
+### Discarded Experiments & Analysis Notes
+
+- **`PREFETCHT0` inside `large_amd64_bfloat16_bf16.s` (`k_pair_loop_vdpbf16`)**: Adding 5 `PREFETCHT0` instructions per 2 K-pairs regressed Gemma 4 prefill `FusedDense` by `+24 ms` (`577 → 601 ms`) because the RHS strip is already L1d-hot across 31/32 passes and extra prefetch uops slowed the tight `VDPBF16PS` loop. Reverted.
+- **Raw unpacked `[M,K]@[N,K]^T` `4×4` `VDPBF16PS` (no `PackLHS`)**: Benchmarked `avx512SmallTransposedTile4x4BFloat16BF16Asm` tiled `32×32` on Gemma 4 shapes: achieved only `4.25 TFLOP/s` on `down_proj` (`1000×12288×1536`) and `5.24 TFLOP/s` on `gate_proj` (`1000×1536×12288`) vs `6.4–8.2 TFLOP/s` for K2-interleaved packed `8×32`. Discarded.
+- **Single-strip N-blocks for `N=1536` `down_proj`**: Switching `N=1536` (`48` strips) from 16×3-strip blocks to 48×1-strip blocks eliminated M-splitting but tripled `packedLHS` (`24.6 MiB`) sweeps (`48×` vs `16×`), regressing `FusedDense` `577 → 592 ms` (`+14 ms`). Reverted for `totalStrips >= maxWorkers` (kept single-strip blocks only for small `N < maxWorkers`, e.g., `N=256`).
+- **Interleaving `rhsSlice0`/`rhsSlice1` inside `mOff += 128` (`+30 ms`) & removing `mOff += 256` (`+35 ms`)**: At `Kc=512`, alternating two 64 KiB RHS strips evicted both from 48 KiB L1d; removing `mOff += 256` caused `1000×512×2B = 1 MiB` `lhsPanel` to spill L2 across strips. Both reverted; keeping `mOff += 256` separate per RHS matrix was optimal.
+- **`M-outer` tiling (`mc=64/128/256`) & `targetMSubs=2`**: Regressed prefill (`0.78–1.19×` vs `1.48×` for K-outer, and `+38 ms` for `targetMSubs=2`). Reverted.
+- **Qwen 3.5 4B (`Q4_K_M`) decode bandwidth analysis**: `FusedQuantizedDense` streams `3.021 GB` weights (`1.56 GiB` `Q4_K` + `1.32 GiB` `Q8_0`) in `54.0 ms/tok` (`56.0 GB/s`), close to dual-channel DDR5 physical ceiling (`58.8–62.3 GB/s` in `hw_probe_v1.json`). Pinning 4 workers to CCD0 (`taskset -c 0,1,2,3`) reached `18.8 tok/s` (`prompt=200`) / `17.9 tok/s` (`prompt=1000`); the remaining gap vs Ollama's `18.4 tok/s` is largely due to `Float32` vs `Float16` KV cache (`3.15 GiB` vs Ollama's `2.93 GiB` `/api/ps` size; `FusedScaledDotProductAttention` takes `1.55 ms/tok` on 64 MiB Float32 KV).
+
+### Results Summary (AMD Ryzen 9 9950X3D, AVX-512)
+
+| Benchmark | Model | Metric | Baseline | Optimized | Ollama CPU (`ollama-cpu.md`) |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| **Standalone `prof`** (`1000` tok) | `gemma-4-E2B-it` (`BF16`) | Prefill | `1,170.2 tok/s` (`854.6 ms`) | **`1,522–1,580 tok/s`** (`633–657 ms`, **`+33%`**) | — |
+| **Standalone `prof`** (`64` tok) | `gemma-4-E2B-it` (`BF16`) | Decode | `11.7 tok/s` (`85.3 ms/tok`) | **`12.6 tok/s`** (`79.6 ms/tok`, `3.1×` less CPU) | — |
+| **`ollame` GSM8K** (`--limit 3`/`5`, `--kv-max-disk 0`) | `gemma-4-E2B-it` (`BF16`) | Prefill | `1,131.4 / 1,138.9 tok/s` | **`1,355.0 tok/s`** (`--limit 5`, **`+19.8%`**) | `2,102.6 tok/s` |
+| **`ollame` GSM8K** (`--limit 3`/`5`, `--kv-max-disk 0`) | `gemma-4-E2B-it` (`BF16`) | Decode | `11.5 / 11.9 tok/s` | **`12.0 tok/s`** (**parity with Ollama**) | `12.0 tok/s` |
+| **`ollame` GSM8K** (`--limit 5`, `--kv-max-disk 0`) | `Qwen3.5-4B:Q4_K_M` | Prefill | `896.4 tok/s` | **`872.6 tok/s`** (`1.86×` faster than Ollama) | `470.3 tok/s` |
+| **`ollame` GSM8K** (`--limit 5`, `--kv-max-disk 0`) | `Qwen3.5-4B:Q4_K_M` | Decode | `17.4 tok/s` | **`17.1–17.6 tok/s`** (`100%` GSM8K on 5Q) | `18.4 tok/s` |
+
+Verification: `GOEXPERIMENT=simd go test ./...`, `go build ./...` (no-SIMD), `GOEXPERIMENT=simd go test -race ./internal/gobackend/avx512 ./internal/gobackend/dot/matmul/{avx512,avx2} ./internal/gobackend/fusedops/{avx512,avx2,dense}`, `GOMLX_GO_SIMD_AVX512=0` AVX2 fallback tests, native AVX2 tests on `wallabi` (Intel i9-12900K), and ARM64 NEON/SME tests on `pea` (Apple M6) all pass.

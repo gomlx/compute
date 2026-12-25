@@ -30,6 +30,9 @@ func float16ToFloat32AVX512Asm(dst, src unsafe.Pointer, n int)
 //go:noescape
 func float32ToFloat16AVX512Asm(dst, src unsafe.Pointer, n int)
 
+//go:noescape
+func float32ToBFloat16AVX512BF16Asm(dst, src unsafe.Pointer, n int)
+
 func avx512Float16ToFloat32Slice(dst []float32, src []float16.Float16) {
 	n := min(len(dst), len(src))
 	if n == 0 {
@@ -85,6 +88,14 @@ func avx512BFloat16ToFloat32Slice(dst []float32, src []bfloat16.BFloat16) {
 func avx512Float32ToBFloat16Slice(dst []bfloat16.BFloat16, src []float32) {
 	n := min(len(dst), len(src))
 	if n == 0 {
+		return
+	}
+	if gobackend.IsAVX512BF16Allowed && n >= 16 {
+		vecN := n &^ 15
+		float32ToBFloat16AVX512BF16Asm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), vecN)
+		for i := vecN; i < n; i++ {
+			dst[i].SetFloat32(src[i])
+		}
 		return
 	}
 	dstU16 := unsafe.Slice((*uint16)(unsafe.Pointer(&dst[0])), n)

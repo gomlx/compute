@@ -228,47 +228,103 @@ func DispatchSDPAARM64(
 	return true
 }
 
-// sdpaActiveKVLenForBlock returns the highest unmasked key index + 1 across activeRows query rows
-// starting at qIdx, accounting for both causal masking and booleanMask.
-func sdpaActiveKVLenForBlock(
+func firstTrueBoolIdx(b []bool, limit int) int {
+	i := 0
+	if limit >= 8 {
+		ptr := unsafe.Pointer(&b[0])
+		for ; i+8 <= limit; i += 8 {
+			if *(*uint64)(unsafe.Add(ptr, i)) != 0 {
+				break
+			}
+		}
+	}
+	for ; i < limit; i++ {
+		if b[i] {
+			return i
+		}
+	}
+	return limit
+}
+
+func lastTrueBoolEnd(b []bool, start, limit int) int {
+	if limit <= start {
+		return start
+	}
+	i := limit
+	if i-start >= 8 {
+		ptr := unsafe.Pointer(&b[0])
+		for i-8 >= start {
+			if *(*uint64)(unsafe.Add(ptr, i-8)) != 0 {
+				break
+			}
+			i -= 8
+		}
+	}
+	for i > start {
+		if b[i-1] {
+			return i
+		}
+		i--
+	}
+	return start
+}
+
+// sdpaActiveKVRangeForBlock returns [kvStart, kvEnd) covering all unmasked key positions
+// across activeRows query rows starting at qIdx, accounting for both causal masking and
+// booleanMask (trimming both leading sliding-window false prefixes and trailing causal false suffixes).
+func sdpaActiveKVRangeForBlock(
 	qIdx, activeRows, kvLenUnmaskedBase int,
 	causal bool,
 	booleanMask []bool,
 	maskIdxBase, maskSeqStride int,
-) int {
+) (kvStart, kvEnd int) {
 	limit := kvLenUnmaskedBase
 	if causal && qIdx+activeRows < limit {
 		limit = qIdx + activeRows
 	}
 	if limit <= 0 {
-		return 0
+		return 0, 0
 	}
 	if len(booleanMask) == 0 {
-		return limit
+		return 0, limit
 	}
 	if maskSeqStride == 0 {
-		for ki := limit - 1; ki >= 0; ki-- {
-			if booleanMask[maskIdxBase+ki] {
-				return ki + 1
-			}
+		row := booleanMask[maskIdxBase : maskIdxBase+limit]
+		s := firstTrueBoolIdx(row, limit)
+		if s >= limit {
+			return 0, 0
 		}
-		return 0
+		e := lastTrueBoolEnd(row, s, limit)
+		return s, e
 	}
-	maxActive := 0
-	for r := activeRows - 1; r >= 0; r-- {
+	minStart := limit
+	maxEnd := 0
+	for r := range activeRows {
 		rowLim := limit
 		if causal && qIdx+r+1 < rowLim {
 			rowLim = qIdx + r + 1
 		}
+		if rowLim <= 0 {
+			continue
+		}
 		mStart := maskIdxBase + r*maskSeqStride
-		for ki := rowLim - 1; ki >= maxActive; ki-- {
-			if booleanMask[mStart+ki] {
-				maxActive = ki + 1
-				break
+		row := booleanMask[mStart : mStart+rowLim]
+		if minStart > 0 {
+			searchEnd := min(rowLim, minStart)
+			if s := firstTrueBoolIdx(row, searchEnd); s < minStart {
+				minStart = s
+			}
+		}
+		if rowLim > maxEnd {
+			if e := lastTrueBoolEnd(row, maxEnd, rowLim); e > maxEnd {
+				maxEnd = e
 			}
 		}
 	}
-	return maxActive
+	if maxEnd <= minStart {
+		return 0, 0
+	}
+	return minStart, maxEnd
 }
 
 // sdpaSMEBlockFloat32 computes activeRows (1..32) query rows of SDPA using SME 32x32 FMOPA microkernels
@@ -285,7 +341,7 @@ func sdpaSMEBlockFloat32(
 	kvLen, kvLenUnmaskedBase, headDim int,
 	scale float32, causal bool,
 ) bool {
-	blockKVLen := sdpaActiveKVLenForBlock(qIdx, activeRows, kvLenUnmaskedBase, causal, booleanMask, maskIdxBase, maskSeqStride)
+	_, blockKVLen := sdpaActiveKVRangeForBlock(qIdx, activeRows, kvLenUnmaskedBase, causal, booleanMask, maskIdxBase, maskSeqStride)
 	if blockKVLen <= 0 {
 		for r := range activeRows {
 			clear(output[qBase+r*qSeqStride : qBase+r*qSeqStride+headDim])
@@ -547,13 +603,17 @@ func sdpaNEONBlockFloat32(
 	kvLen, kvLenUnmaskedBase, headDim int,
 	scale float32, causal bool,
 ) {
-	blockKVLen := sdpaActiveKVLenForBlock(qIdx, activeRows, kvLenUnmaskedBase, causal, booleanMask, maskIdxBase, maskSeqStride)
+	kvStart, kvEnd := sdpaActiveKVRangeForBlock(qIdx, activeRows, kvLenUnmaskedBase, causal, booleanMask, maskIdxBase, maskSeqStride)
+	blockKVLen := kvEnd - kvStart
 	if blockKVLen <= 0 {
 		for r := range activeRows {
 			clear(output[qBase+r*qSeqStride : qBase+r*qSeqStride+headDim])
 		}
 		return
 	}
+	kvOff += kvStart * kvSeqStride
+	maskIdxBase += kvStart
+	biasIdxBase += kvStart
 
 	qRow0 := unsafe.Pointer(&q[qBase+0*qSeqStride])
 	qRow1 := qRow0
@@ -602,16 +662,16 @@ func sdpaNEONBlockFloat32(
 	anyActiveRow := false
 	for r := range activeRows {
 		rowKVLen := blockKVLen
-		if causal && qIdx+r+1 < rowKVLen {
-			rowKVLen = qIdx + r + 1
+		if causal {
+			if causalSpan := qIdx + r + 1 - kvStart; causalSpan < rowKVLen {
+				rowKVLen = causalSpan
+			}
 		}
 		var boolMaskRow []bool
 		if len(booleanMask) > 0 && rowKVLen > 0 {
 			mStart := maskIdxBase + r*maskSeqStride
 			boolMaskRow = booleanMask[mStart : mStart+rowKVLen]
-			for rowKVLen > 0 && !boolMaskRow[rowKVLen-1] {
-				rowKVLen--
-			}
+			rowKVLen = lastTrueBoolEnd(boolMaskRow, 0, rowKVLen)
 			boolMaskRow = boolMaskRow[:rowKVLen]
 		}
 		if rowKVLen < blockKVLen {

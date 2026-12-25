@@ -37,15 +37,35 @@ type nodeFusedMultiDense struct {
 	batchSize       int
 	lhsCrossSize    int
 	contractingSize int
+	gatedMul        bool // true when fused with Mul(sib0, sib1) -> single output
 	siblings        []multiDenseSibling
 	slotToSibling   map[int]int // weightInputSlot -> sibling index
 }
 
-// Compile-time checks that *nodeFusedMultiDense implements caching & dynamic specialization hooks.
+// Compile-time checks that *nodeFusedMultiDense implements caching, dynamic specialization,
+// and gated-FFN Mul fusion hooks.
 var (
-	_ gobackend.ConstantCacheNodeData = (*nodeFusedMultiDense)(nil)
-	_ gobackend.RecomputableNodeData  = (*nodeFusedMultiDense)(nil)
+	_ gobackend.ConstantCacheNodeData                  = (*nodeFusedMultiDense)(nil)
+	_ gobackend.RecomputableNodeData                   = (*nodeFusedMultiDense)(nil)
+	_ gobackend.FusedMultiQuantizedDenseGatedMulTarget = (*nodeFusedMultiDense)(nil)
 )
+
+// TryFuseGatedMul folds Mul(sib0, sib1) (e.g. SwiGLU/GeGLU) into a 2-sibling FusedMultiDense node.
+func (d *nodeFusedMultiDense) TryFuseGatedMul() bool {
+	if d == nil || d.gatedMul || len(d.siblings) != 2 || d.batchSize != 1 {
+		return false
+	}
+	if d.siblings[0].rhsCrossSize != d.siblings[1].rhsCrossSize || d.siblings[0].rhsCrossSize <= 0 {
+		return false
+	}
+	switch d.inputDType {
+	case dtypes.Float32, dtypes.Float64, dtypes.BFloat16, dtypes.Float16:
+		d.gatedMul = true
+		return true
+	default:
+		return false
+	}
+}
 
 func buildFusedMultiDenseData(siblings []*gobackend.Node, weightInputSlots, biasInputSlots []int) any {
 	if len(siblings) < 2 || len(weightInputSlots) != len(siblings) || len(biasInputSlots) != len(siblings) {
@@ -119,8 +139,13 @@ func (d *nodeFusedMultiDense) Recompute(
 ) (any, error) {
 	resolvedX := resolvedNodes[originalNode.Inputs[0].Index].Shape
 	inFeatures := resolvedX.Dimensions[resolvedX.Rank()-1]
-	if len(originalNode.MultiOutputsShapes) == len(d.siblings) {
-		for i, sib := range d.siblings {
+	numOut := len(d.siblings)
+	if d.gatedMul {
+		numOut = 1
+	}
+	if len(originalNode.MultiOutputsShapes) == numOut {
+		for i := range numOut {
+			sib := d.siblings[i]
 			resolvedW := resolvedNodes[originalNode.Inputs[sib.weightInputSlot].Index].Shape
 			var biasShape shapes.Shape
 			if sib.biasInputSlot >= 0 {
@@ -145,6 +170,7 @@ func (d *nodeFusedMultiDense) Recompute(
 		batchSize:       d.batchSize,
 		lhsCrossSize:    resolvedX.Size() / inFeatures,
 		contractingSize: d.contractingSize,
+		gatedMul:        d.gatedMul,
 		siblings:        d.siblings,
 		slotToSibling:   d.slotToSibling,
 	}, nil
@@ -160,8 +186,11 @@ func execFusedMultiDense(
 ) ([]*gobackend.Buffer, error) {
 	data := node.Data.(*nodeFusedMultiDense)
 	x := inputs[0]
-	numSibs := len(data.siblings)
-	outputs := make([]*gobackend.Buffer, numSibs)
+	numOut := len(data.siblings)
+	if data.gatedMul {
+		numOut = 1
+	}
+	outputs := make([]*gobackend.Buffer, numOut)
 
 	releaseOutputs := func(count int) {
 		for i := range count {
@@ -172,7 +201,8 @@ func execFusedMultiDense(
 	}
 
 	allEmpty := true
-	for i, sib := range data.siblings {
+	for i := range numOut {
+		sib := data.siblings[i]
 		outShape := node.MultiOutputsShapes[i]
 		if outShape.IsDynamic() {
 			xShape := node.Inputs[0].Shape
@@ -231,7 +261,7 @@ func execFusedMultiDense(
 		err = errors.Wrapf(compute.ErrNotImplemented, "FusedMultiDense: dtype %s", data.inputDType)
 	}
 	if err != nil {
-		releaseOutputs(numSibs)
+		releaseOutputs(numOut)
 		return nil, err
 	}
 	return outputs, nil
@@ -301,10 +331,14 @@ func execFusedMultiDenseFloat[T float32 | float64](
 			biasTileFn = activations.GetBiasTileForConfig[T](sib.options.Activation)
 			rowPostOpFn = activations.GetRowPostOpForConfig[T](sib.options.Activation)
 		}
+		var outSlice []T
+		if !data.gatedMul {
+			outSlice = outputs[i].Flat.([]T)
+		}
 		targets[i] = matmul.MultiRHSTarget[T, T]{
 			RHS:          wFlat,
 			RHSCrossSize: sib.rhsCrossSize,
-			Output:       outputs[i].Flat.([]T),
+			Output:       outSlice,
 			Epilogue: matmul.Epilogue[T]{
 				Bias:                       biasFlat,
 				Activation:                 actFn,
@@ -314,6 +348,49 @@ func execFusedMultiDenseFloat[T float32 | float64](
 			},
 			NodeData: sib.dotNodeData,
 		}
+	}
+
+	if data.gatedMul {
+		outFlat := outputs[0].Flat.([]T)
+		if matmul.ExecuteGatedMultiRHSWithEpilogue[T, T](
+			backend, data.layout, xFlat,
+			data.batchSize, data.lhsCrossSize, data.contractingSize,
+			targets[0], targets[1], outFlat, nil,
+		) {
+			return nil
+		}
+		// Fallback (M == 1 decode, AVX2, NEON, small M, or uncached weights):
+		// compute target0 directly into outFlat and target1 into a temporary buffer, then multiply.
+		tmpBuf, err := backend.GetBuffer(outputs[0].RawShape)
+		if err != nil {
+			return err
+		}
+		defer backend.PutBuffer(tmpBuf)
+		tmp1 := tmpBuf.Flat.([]T)
+		targets[0].Output = outFlat
+		targets[1].Output = tmp1
+		if shouldExecuteMultiRHSTogether(data) {
+			if err := matmul.ExecuteMultiRHSWithEpilogue[T, T](
+				backend, data.layout, xFlat,
+				data.batchSize, data.lhsCrossSize, data.contractingSize,
+				targets,
+			); err != nil {
+				return err
+			}
+		} else {
+			for i := range targets {
+				t := &targets[i]
+				if err := matmul.ExecuteWithEpilogue[T, T](
+					backend, data.layout, xFlat, t.RHS,
+					data.batchSize, data.lhsCrossSize, t.RHSCrossSize, data.contractingSize,
+					t.Output, t.Epilogue, t.NodeData,
+				); err != nil {
+					return err
+				}
+			}
+		}
+		mulSlicesInPlace(backend, outFlat, tmp1)
+		return nil
 	}
 
 	if !shouldExecuteMultiRHSTogether(data) {
@@ -352,9 +429,13 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 	numSibs := len(data.siblings)
 	fuseHalfStore := data.batchSize == 1
 
+	if data.gatedMul {
+		return execFusedMultiDenseHalfGated(backend, data, inputs, outputs[0], toF32, fromF32)
+	}
+
 	// For large-weight prefill (M > 1), execute each sibling sequentially so only one weight
 	// matrix and one tmpF32 scratch buffer occupy L3/SLC at a time, while still using inline
-	// TilePostStore (Float32 -> Half) conversion per tile.
+	// TilePostStore / DirectTileStore (Float32 -> Half) conversion per tile.
 	if !shouldExecuteMultiRHSTogether(data) {
 		for i, sib := range data.siblings {
 			var wFlat []T
@@ -417,6 +498,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 			outHalf := outputs[i].Flat.([]T)
 			if fuseHalfStore {
 				epilogue.TilePostStore = makeHalfTilePostStore(outHalf, fromF32)
+				epilogue.DirectTileStore = makeHalfDirectTileStore(outHalf, sib.rhsCrossSize, fromF32)
 			}
 
 			err = matmul.ExecuteWithEpilogue[T, float32](
@@ -524,6 +606,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 		if fuseHalfStore {
 			outHalf := outputs[i].Flat.([]T)
 			epilogue.TilePostStore = makeHalfTilePostStore(outHalf, fromF32)
+			epilogue.DirectTileStore = makeHalfDirectTileStore(outHalf, sib.rhsCrossSize, fromF32)
 		}
 
 		targets[i] = matmul.MultiRHSTarget[T, float32]{
@@ -550,5 +633,150 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 			gobackend.ParallelConvertSlice(backend, outHalf, tmpF32, fromF32)
 		}
 	}
+	return nil
+}
+
+func mulSlicesInPlace[T float32 | float64](backend *gobackend.Backend, dst, src []T) {
+	n := len(dst)
+	const minChunk = 16384
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() && n > 2*minChunk {
+		backend.Scheduler.ParallelizeChunks(n, minChunk, func(start, end int) {
+			for i := start; i < end; i++ {
+				dst[i] *= src[i]
+			}
+		})
+		return
+	}
+	for i := range n {
+		dst[i] *= src[i]
+	}
+}
+
+func execFusedMultiDenseHalfGated[T float16.Float16 | bfloat16.BFloat16](
+	backend *gobackend.Backend,
+	data *nodeFusedMultiDense,
+	inputs []*gobackend.Buffer,
+	output *gobackend.Buffer,
+	toF32 func([]float32, []T),
+	fromF32 func([]T, []float32),
+) error {
+	var xFlat []T
+	if x := inputs[0]; x != nil && x.Flat != nil {
+		xFlat = x.Flat.([]T)
+	}
+	outHalf := output.Flat.([]T)
+	rhsCrossSize := data.siblings[0].rhsCrossSize
+
+	var targets [2]matmul.MultiRHSTarget[T, float32]
+	var biasF32Bufs []*gobackend.Buffer
+	defer func() {
+		for _, b := range biasF32Bufs {
+			if b != nil {
+				backend.PutBuffer(b)
+			}
+		}
+	}()
+
+	for i, sib := range data.siblings {
+		var wFlat []T
+		if w := inputs[sib.weightInputSlot]; w != nil && w.Flat != nil {
+			wFlat = w.Flat.([]T)
+		}
+		var biasF32 []float32
+		if sib.biasInputSlot >= 0 {
+			if bias := inputs[sib.biasInputSlot]; bias != nil {
+				if biasHalf, ok := bias.Flat.([]T); ok && len(biasHalf) > 0 {
+					biasBuf, err := backend.GetBuffer(shapes.Make(dtypes.Float32, len(biasHalf)))
+					if err != nil {
+						return err
+					}
+					biasF32Bufs = append(biasF32Bufs, biasBuf)
+					biasF32 = biasBuf.Flat.([]float32)
+					toF32(biasF32, biasHalf)
+				} else if bF32, ok := bias.Flat.([]float32); ok {
+					biasF32 = bF32
+				}
+			}
+		}
+		var actFn activations.InPlaceFn[float32]
+		var biasTileFn activations.BiasTileFn[float32]
+		var rowPostOpFn activations.RowPostOpFn[float32]
+		var actMinChunk int
+		if sib.options.Activation.Type != compute.ActivationNone {
+			var actMeta *activations.KernelMetadata
+			actFn, actMeta = activations.GetForConfig[float32](sib.options.Activation)
+			if actFn == nil {
+				return errors.Wrapf(compute.ErrNotImplemented,
+					"FusedMultiDense: activation %s not implemented for %s",
+					sib.options.Activation.Type, data.inputDType)
+			}
+			actMinChunk = actMeta.EffectiveMinParallelChunk()
+			biasTileFn = activations.GetBiasTileForConfig[float32](sib.options.Activation)
+			rowPostOpFn = activations.GetRowPostOpForConfig[float32](sib.options.Activation)
+		}
+		targets[i] = matmul.MultiRHSTarget[T, float32]{
+			RHS:          wFlat,
+			RHSCrossSize: sib.rhsCrossSize,
+			Epilogue: matmul.Epilogue[float32]{
+				Bias:                       biasF32,
+				Activation:                 actFn,
+				RowPostOp:                  rowPostOpFn,
+				BiasTileActivation:         biasTileFn,
+				ActivationMinParallelChunk: actMinChunk,
+			},
+			NodeData: sib.dotNodeData,
+		}
+	}
+
+	// Fast path: L2-resident fused gated prefill (zero tmpF32 allocation, zero intermediate writes).
+	directStore := makeHalfDirectTileStore(outHalf, rhsCrossSize, fromF32)
+	if matmul.ExecuteGatedMultiRHSWithEpilogue[T, float32](
+		backend, data.layout, xFlat,
+		data.batchSize, data.lhsCrossSize, data.contractingSize,
+		targets[0], targets[1], nil, directStore,
+	) {
+		return nil
+	}
+
+	// Fallback (M == 1 decode, AVX2, NEON, small M, or uncached weights):
+	// accumulate both targets in Float32, multiply in Float32, and convert once to Half.
+	tmpF32Shape := shapes.Make(dtypes.Float32, output.RawShape.Dimensions...)
+	tmp0Buf, err := backend.GetBuffer(tmpF32Shape)
+	if err != nil {
+		return err
+	}
+	defer backend.PutBuffer(tmp0Buf)
+	tmp1Buf, err := backend.GetBuffer(tmpF32Shape)
+	if err != nil {
+		return err
+	}
+	defer backend.PutBuffer(tmp1Buf)
+	tmp0 := tmp0Buf.Flat.([]float32)
+	tmp1 := tmp1Buf.Flat.([]float32)
+	targets[0].Output = tmp0
+	targets[1].Output = tmp1
+
+	if shouldExecuteMultiRHSTogether(data) {
+		if err := matmul.ExecuteMultiRHSWithEpilogue[T, float32](
+			backend, data.layout, xFlat,
+			data.batchSize, data.lhsCrossSize, data.contractingSize,
+			targets[:],
+		); err != nil {
+			return err
+		}
+	} else {
+		for i := range targets {
+			t := &targets[i]
+			if err := matmul.ExecuteWithEpilogue[T, float32](
+				backend, data.layout, xFlat, t.RHS,
+				data.batchSize, data.lhsCrossSize, t.RHSCrossSize, data.contractingSize,
+				t.Output, t.Epilogue, t.NodeData,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	mulSlicesInPlace(backend, tmp0, tmp1)
+	gobackend.ParallelConvertSlice(backend, outHalf, tmp0, fromF32)
 	return nil
 }

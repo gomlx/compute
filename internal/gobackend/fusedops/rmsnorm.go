@@ -336,6 +336,26 @@ func execFusedRMSNorm(backend *gobackend.Backend, node *gobackend.Node, data *no
 		return output, nil
 	}
 
+	// Fused native BFloat16->BFloat16 hardware fast path (zero intermediate Float32 row buffers).
+	if inDType == dtypes.BFloat16 && outDType == dtypes.BFloat16 && normSize >= 32 && normSize%32 == 0 {
+		if archBF16Fn := gobackend.GetRMSNormBFloat16RowsArchDispatcher(); archBF16Fn != nil {
+			inBF := input.Flat.([]bfloat16.BFloat16)
+			outBF := output.Flat.([]bfloat16.BFloat16)
+			runBF16Rows := func(rStart, rEnd int) {
+				off := rStart * normSize
+				endOff := rEnd * normSize
+				archBF16Fn(inBF[off:endOff], outBF[off:endOff], scale, rEnd-rStart, normSize, data.epsilon)
+			}
+			if canParallel {
+				minRows := max(1, (rmsNormMinParallelLen/2)/max(1, normSize))
+				backend.Scheduler.ParallelizeChunks(outerSize, minRows, runBF16Rows)
+			} else {
+				runBF16Rows(0, outerSize)
+			}
+			return output, nil
+		}
+	}
+
 	// Half-precision input (BFloat16 or Float16), output either same half-precision or Float32.
 	runHalfRows := func(rStart, rEnd int) {
 		var pRow *[]float32

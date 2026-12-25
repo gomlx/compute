@@ -411,6 +411,219 @@ func TestSiblingFusedMultiDenseCycleSafety(t *testing.T) {
 	}
 }
 
+// TestGatedFusedMultiDenseAndNTiledCachedRHS verifies compile-time gated-MLP Mul fusion
+// (Mul(FusedDense(x, W0, act0), FusedDense(x, W1, act1))) and cached-RHS N-tiled prefill GEMM
+// across all supported float/half dtypes, decode (M=1), small M, and large M (>= 64), including
+// non-multiple dimensions and optional bias/activations.
+func TestGatedFusedMultiDenseAndNTiledCachedRHS(t *testing.T) {
+	type testCase struct {
+		name       string
+		dtype      dtypes.DType
+		M, K, N    int
+		act0, act1 compute.ActivationType
+		withBias   bool
+	}
+	cases := []testCase{
+		{"F32_M1_K64_N256_Gelu", dtypes.Float32, 1, 64, 256, compute.ActivationGeluApproximate, compute.ActivationNone, true},
+		{"F32_M73_K129_N513_Silu", dtypes.Float32, 73, 129, 513, compute.ActivationSilu, compute.ActivationNone, true},
+		{"BF16_M1_K256_N512_Gelu", dtypes.BFloat16, 1, 256, 512, compute.ActivationGeluApproximate, compute.ActivationNone, false},
+		{"BF16_M65_K513_N544_Gelu", dtypes.BFloat16, 65, 513, 544, compute.ActivationGeluApproximate, compute.ActivationNone, true},
+		{"BF16_M130_K512_N640_Silu", dtypes.BFloat16, 130, 512, 640, compute.ActivationSilu, compute.ActivationNone, false},
+		{"F16_M67_K130_N513_Gelu", dtypes.Float16, 67, 130, 513, compute.ActivationGeluApproximate, compute.ActivationNone, true},
+		{"F64_M65_K64_N260_Silu", dtypes.Float64, 65, 64, 260, compute.ActivationSilu, compute.ActivationNone, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			xF32 := make([]float32, tc.M*tc.K)
+			w0F32 := make([]float32, tc.K*tc.N)
+			w1F32 := make([]float32, tc.K*tc.N)
+			b0F32 := make([]float32, tc.N)
+			b1F32 := make([]float32, tc.N)
+			for i := range xF32 {
+				xF32[i] = float32((i*7)%19-9) * 0.05
+			}
+			for i := range w0F32 {
+				w0F32[i] = float32((i*11)%17-8) * 0.04
+			}
+			for i := range w1F32 {
+				w1F32[i] = float32((i*13)%15-7) * 0.04
+			}
+			for i := range b0F32 {
+				b0F32[i] = float32((i%9)-4) * 0.05
+				b1F32[i] = float32((i%7)-3) * 0.05
+			}
+
+			toTyped := func(src []float32) any {
+				switch tc.dtype {
+				case dtypes.Float32:
+					out := make([]float32, len(src))
+					copy(out, src)
+					return out
+				case dtypes.Float64:
+					out := make([]float64, len(src))
+					for i, v := range src {
+						out[i] = float64(v)
+					}
+					return out
+				case dtypes.BFloat16:
+					out := make([]bfloat16.BFloat16, len(src))
+					for i, v := range src {
+						out[i] = bfloat16.FromFloat32(v)
+					}
+					return out
+				case dtypes.Float16:
+					out := make([]float16.Float16, len(src))
+					for i, v := range src {
+						out[i] = float16.FromFloat32(v)
+					}
+					return out
+				default:
+					t.Fatalf("unsupported dtype %s", tc.dtype)
+					return nil
+				}
+			}
+
+			fromBuf := func(buf compute.Buffer) []float32 {
+				n := tc.M * tc.N
+				switch tc.dtype {
+				case dtypes.Float32:
+					out := make([]float32, n)
+					_ = buf.ToFlatData(out)
+					return out
+				case dtypes.Float64:
+					raw := make([]float64, n)
+					_ = buf.ToFlatData(raw)
+					out := make([]float32, n)
+					for i, v := range raw {
+						out[i] = float32(v)
+					}
+					return out
+				case dtypes.BFloat16:
+					raw := make([]bfloat16.BFloat16, n)
+					_ = buf.ToFlatData(raw)
+					out := make([]float32, n)
+					for i, v := range raw {
+						out[i] = v.Float32()
+					}
+					return out
+				case dtypes.Float16:
+					raw := make([]float16.Float16, n)
+					_ = buf.ToFlatData(raw)
+					out := make([]float32, n)
+					for i, v := range raw {
+						out[i] = v.Float32()
+					}
+					return out
+				default:
+					return nil
+				}
+			}
+
+			runGraph := func(allowFusion bool) []float32 {
+				b, err := gobackend.NewBackend()
+				if err != nil {
+					t.Fatalf("NewBackend: %+v", err)
+				}
+				defer b.Finalize()
+
+				saved := gobackend.BuildFusedMultiDenseDataFn
+				if !allowFusion {
+					gobackend.BuildFusedMultiDenseDataFn = nil
+				}
+				defer func() { gobackend.BuildFusedMultiDenseDataFn = saved }()
+
+				builder := b.Builder("gated_test")
+				f := builder.Main()
+				xParam, err := f.Parameter("x", shapes.Make(tc.dtype, tc.M, tc.K), nil)
+				if err != nil {
+					t.Fatalf("Parameter x: %+v", err)
+				}
+				w0Const, err := f.Constant(toTyped(w0F32), tc.K, tc.N)
+				if err != nil {
+					t.Fatalf("Constant w0: %+v", err)
+				}
+				w1Const, err := f.Constant(toTyped(w1F32), tc.K, tc.N)
+				if err != nil {
+					t.Fatalf("Constant w1: %+v", err)
+				}
+				var b0Val, b1Val compute.Value
+				if tc.withBias {
+					b0Val, err = f.Constant(toTyped(b0F32), tc.N)
+					if err != nil {
+						t.Fatalf("Constant b0: %+v", err)
+					}
+					b1Val, err = f.Constant(toTyped(b1F32), tc.N)
+					if err != nil {
+						t.Fatalf("Constant b1: %+v", err)
+					}
+				}
+				y0, err := f.FusedDense(xParam, w0Const, b0Val, compute.DenseConfig{
+					WeightLayout: compute.DenseLayoutInputOutputs,
+					Activation:   compute.ActivationConfig{Type: tc.act0},
+				})
+				if err != nil {
+					t.Fatalf("FusedDense 0: %+v", err)
+				}
+				y1, err := f.FusedDense(xParam, w1Const, b1Val, compute.DenseConfig{
+					WeightLayout: compute.DenseLayoutInputOutputs,
+					Activation:   compute.ActivationConfig{Type: tc.act1},
+				})
+				if err != nil {
+					t.Fatalf("FusedDense 1: %+v", err)
+				}
+				outVal, err := f.Mul(y0, y1)
+				if err != nil {
+					t.Fatalf("Mul: %+v", err)
+				}
+				if err := f.Return([]compute.Value{outVal}, nil); err != nil {
+					t.Fatalf("Return: %+v", err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer exec.Finalize()
+
+				xBuf, err := b.BufferFromFlatData(0, toTyped(xF32), shapes.Make(tc.dtype, tc.M, tc.K))
+				if err != nil {
+					t.Fatalf("BufferFromFlatData: %+v", err)
+				}
+				defer xBuf.Finalize()
+
+				// Run twice to exercise cached-RHS prepacked fast path.
+				var res []float32
+				for range 2 {
+					outs, err := exec.Execute([]compute.Buffer{xBuf}, nil, 0)
+					if err != nil {
+						t.Fatalf("Execute: %+v", err)
+					}
+					res = fromBuf(outs[0])
+					outs[0].Finalize()
+				}
+				return res
+			}
+
+			want := runGraph(false)
+			got := runGraph(true)
+
+			tol := 1e-3
+			switch tc.dtype {
+			case dtypes.BFloat16:
+				tol = 5e-2
+			case dtypes.Float16:
+				tol = 1e-2
+			}
+			for i := range want {
+				diff := math.Abs(float64(got[i] - want[i]))
+				if diff > tol {
+					t.Fatalf("idx %d: got=%v, want=%v (diff=%v > tol=%v)", i, got[i], want[i], diff, tol)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkSiblingFusedMultiDense(b *testing.B) {
 	cases := []struct {
 		name string

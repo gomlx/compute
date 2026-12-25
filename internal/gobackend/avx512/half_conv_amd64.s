@@ -166,3 +166,89 @@ f32_to_f16_scalar_loop:
 f32_to_f16_done:
 	VZEROUPPER
 	RET
+
+// VCVTNE2PS2BF16 Zsrc2, Zsrc1, Zdst  (Intel: vcvtne2ps2bf16 zmm_dst, zmm_src1, zmm_src2)
+// Encoding: EVEX.512.F2.0F38.W0 72 /r
+#define VCVTNE2PS2BF16(src2, src1, dst) \
+	BYTE $0x62; \
+	BYTE $(((1^(((dst)>>3)&1))<<7) | ((1^(((src2)>>4)&1))<<6) | ((1^(((src2)>>3)&1))<<5) | ((1^(((dst)>>4)&1))<<4) | 0x02); \
+	BYTE $(((15-((src1)&15))<<3) | 0x07); \
+	BYTE $(0x40 | ((1^(((src1)>>4)&1))<<3)); \
+	BYTE $0x72; \
+	BYTE $(0xC0 | (((dst)&7)<<3) | ((src2)&7))
+
+// VCVTNEPS2BF16 Zsrc, Ydst  (Intel: vcvtneps2bf16 ymm_dst, zmm_src)
+// Encoding: EVEX.512.F3.0F38.W0 72 /r
+#define VCVTNEPS2BF16(src, dst) \
+	BYTE $0x62; \
+	BYTE $(((1^(((dst)>>3)&1))<<7) | ((1^(((src)>>4)&1))<<6) | ((1^(((src)>>3)&1))<<5) | ((1^(((dst)>>4)&1))<<4) | 0x02); \
+	BYTE $0x7E; \
+	BYTE $0x48; \
+	BYTE $0x72; \
+	BYTE $(0xC0 | (((dst)&7)<<3) | ((src)&7))
+
+// func float32ToBFloat16AVX512BF16Asm(dst, src unsafe.Pointer, n int)
+// Converts floor(n/16)*16 float32 values from src to BFloat16 in dst using AVX512_BF16
+// VCVTNE2PS2BF16 (128 elements/iter) and VCVTNEPS2BF16 (16 elements/iter).
+TEXT ·float32ToBFloat16AVX512BF16Asm(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+
+	CMPQ CX, $16
+	JL   f32_to_bf16_done
+
+	PCALIGN $32
+f32_to_bf16_loop128:
+	CMPQ CX, $128
+	JL   f32_to_bf16_loop32
+
+	VMOVUPS 0(SI), Z0
+	VMOVUPS 64(SI), Z1
+	VMOVUPS 128(SI), Z2
+	VMOVUPS 192(SI), Z3
+	VMOVUPS 256(SI), Z4
+	VMOVUPS 320(SI), Z5
+	VMOVUPS 384(SI), Z6
+	VMOVUPS 448(SI), Z7
+
+	VCVTNE2PS2BF16(0, 1, 8)
+	VCVTNE2PS2BF16(2, 3, 9)
+	VCVTNE2PS2BF16(4, 5, 10)
+	VCVTNE2PS2BF16(6, 7, 11)
+
+	VMOVDQU32 Z8, 0(DI)
+	VMOVDQU32 Z9, 64(DI)
+	VMOVDQU32 Z10, 128(DI)
+	VMOVDQU32 Z11, 192(DI)
+
+	ADDQ $512, SI
+	ADDQ $256, DI
+	SUBQ $128, CX
+	JMP  f32_to_bf16_loop128
+
+f32_to_bf16_loop32:
+	CMPQ CX, $32
+	JL   f32_to_bf16_check16
+
+	VMOVUPS 0(SI), Z0
+	VMOVUPS 64(SI), Z1
+	VCVTNE2PS2BF16(0, 1, 8)
+	VMOVDQU32 Z8, 0(DI)
+
+	ADDQ $128, SI
+	ADDQ $64, DI
+	SUBQ $32, CX
+	JMP  f32_to_bf16_loop32
+
+f32_to_bf16_check16:
+	CMPQ CX, $16
+	JL   f32_to_bf16_done
+
+	VMOVUPS 0(SI), Z0
+	VCVTNEPS2BF16(0, 8)
+	VMOVDQU32 Y8, 0(DI)
+
+f32_to_bf16_done:
+	VZEROUPPER
+	RET

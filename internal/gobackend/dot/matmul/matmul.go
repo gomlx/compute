@@ -187,6 +187,83 @@ func RegisterMultiRHSImplementation[I, O interface {
 	registeredMultiRHSImplementations[key] = implFn
 }
 
+// GatedMultiRHSExecFn executes a fused gated 2-target MLP:
+//
+//	out = ep0(lhs @ W0) * ep1(lhs @ W1)
+//
+// sharing packed LHS panels and multiplying both targets' L2-resident accumulators before
+// storing directly via directTileStore (if non-nil) or into out.
+// Returns false if the caller should fall back to executing the two targets separately.
+type GatedMultiRHSExecFn[I, O interface {
+	gotype.Numeric | gotype.AnyHalfPrecision
+}] func(
+	backend *gobackend.Backend,
+	layout dot.Layout,
+	lhs []I,
+	batchSize, lhsCrossSize, contractingSize int,
+	target0, target1 MultiRHSTarget[I, O],
+	out []O,
+	directTileStore func(tile []O, tileStride, rowStart, rowEnd, colStart, colEnd int),
+) bool
+
+var registeredGatedMultiRHSImplementations = make(map[multiRHSKey]any)
+
+// RegisterGatedMultiRHSImplementation registers a fused gated 2-target matmul implementation
+// associated with a dot registration name.
+func RegisterGatedMultiRHSImplementation[I, O interface {
+	gotype.Numeric | gotype.AnyHalfPrecision
+}](
+	name string,
+	layout dot.Layout,
+	inputDType, outputDType dtypes.DType,
+	implFn GatedMultiRHSExecFn[I, O],
+) {
+	key := multiRHSKey{
+		name:        name,
+		layout:      layout,
+		inputDType:  inputDType,
+		outputDType: outputDType,
+	}
+	registeredGatedMultiRHSImplementations[key] = implFn
+}
+
+// ExecuteGatedMultiRHSWithEpilogue attempts to execute out = ep0(lhs @ W0) * ep1(lhs @ W1)
+// in a single L2-fused pass sharing packed LHS panels. Returns true if handled, false if the
+// caller should fall back to separate executions.
+func ExecuteGatedMultiRHSWithEpilogue[I, O interface {
+	gotype.Numeric | gotype.AnyHalfPrecision
+}](
+	backend *gobackend.Backend,
+	layout dot.Layout,
+	lhs []I,
+	batchSize, lhsCrossSize, contractingSize int,
+	target0, target1 MultiRHSTarget[I, O],
+	out []O,
+	directTileStore func(tile []O, tileStride, rowStart, rowEnd, colStart, colEnd int),
+) bool {
+	if backend.NoOps {
+		return true
+	}
+	inDType := dtypes.FromGenericsType[I]()
+	outDType := dtypes.FromGenericsType[O]()
+	reg := dot.FindRegisteredImplementation(layout, inDType, outDType)
+	if reg == nil {
+		return false
+	}
+	key := multiRHSKey{
+		name:        reg.Name(),
+		layout:      layout,
+		inputDType:  inDType,
+		outputDType: outDType,
+	}
+	if implAny, ok := registeredGatedMultiRHSImplementations[key]; ok {
+		if implFn, ok := implAny.(GatedMultiRHSExecFn[I, O]); ok {
+			return implFn(backend, layout, lhs, batchSize, lhsCrossSize, contractingSize, target0, target1, out, directTileStore)
+		}
+	}
+	return false
+}
+
 // ExecuteMultiRHSWithEpilogue multiplies the same LHS matrix against multiple RHS targets (e.g., Q, K, V
 // in FusedAttentionQKVProjection), packing LHS panels only once per row-chunk in L2 cache and applying
 // each target's epilogue inline while the output rows are hot in L1/L2 cache.
