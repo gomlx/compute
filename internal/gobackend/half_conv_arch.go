@@ -12,10 +12,11 @@ import (
 // HalfSliceConverters holds optional architecture-optimized slice conversion kernels
 // between Float16/BFloat16 and Float32.
 type HalfSliceConverters struct {
-	Float16ToFloat32  func(dst []float32, src []float16.Float16)
-	BFloat16ToFloat32 func(dst []float32, src []bfloat16.BFloat16)
-	Float32ToFloat16  func(dst []float16.Float16, src []float32)
-	Float32ToBFloat16 func(dst []bfloat16.BFloat16, src []float32)
+	Float16ToFloat32      func(dst []float32, src []float16.Float16)
+	BFloat16ToFloat32     func(dst []float32, src []bfloat16.BFloat16)
+	Float32ToFloat16      func(dst []float16.Float16, src []float32)
+	Float32ToBFloat16     func(dst []bfloat16.BFloat16, src []float32)
+	Float32ToBFloat16Tile func(dst []bfloat16.BFloat16, dstStride int, src []float32, srcStride, rows, cols int)
 }
 
 type halfSliceConvertersEntry struct {
@@ -63,6 +64,9 @@ func rebuildHalfSliceConverters() {
 		}
 		if merged.Float32ToBFloat16 == nil {
 			merged.Float32ToBFloat16 = entry.conv.Float32ToBFloat16
+		}
+		if merged.Float32ToBFloat16Tile == nil {
+			merged.Float32ToBFloat16Tile = entry.conv.Float32ToBFloat16Tile
 		}
 	}
 	halfSliceConverters = merged

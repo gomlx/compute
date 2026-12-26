@@ -1545,3 +1545,57 @@ Comparing `ollame` (`go` CPU backend, `--kv-max-disk 0`) against Ollama (`llama.
 | **`ollame` GSM8K** (`--limit 5`, `--kv-max-disk 0`) | `Qwen3.5-4B:Q4_K_M` | Decode | `17.4 tok/s` | **`17.1–17.6 tok/s`** (`100%` GSM8K on 5Q) | `18.4 tok/s` |
 
 Verification: `GOEXPERIMENT=simd go test ./...`, `go build ./...` (no-SIMD), `GOEXPERIMENT=simd go test -race ./internal/gobackend/avx512 ./internal/gobackend/dot/matmul/{avx512,avx2} ./internal/gobackend/fusedops/{avx512,avx2,dense}`, `GOMLX_GO_SIMD_AVX512=0` AVX2 fallback tests, native AVX2 tests on `wallabi` (Intel i9-12900K), and ARM64 NEON/SME tests on `pea` (Apple M6) all pass.
+
+---
+
+## 2026-12-25 (Round 2): Gemma 4 E2B (BF16) Prefill — Physical-Core Pinning & Zero-Pack Direct-LHS `6×64` AVX512_BF16
+
+### Root-Cause Diagnosis (Why Gemma 4 E2B Prefill Was `1,458–1,521 tok/s` vs Ollama `2,103 tok/s`)
+
+Verified GGUF tensor metadata of Ollama's `gemma4:e2b-it-bf16` matches `google/gemma-4-E2B-it` 1-to-1 (`35` layers, `1.87B` active BF16 matmul params, `~3,754 GFLOP` for `M=1000`). Deep profiling on AMD Ryzen 9 9950X3D (16 physical cores / 32 threads: CCD0 cores `0..7` w/ 96 MiB 3D V-Cache, CCD1 cores `8..15` w/ 32 MiB L3) revealed four bottlenecks:
+
+1. **OS Scheduler SMT-Sibling Collisions & Cross-CCD Worker Migration (Biggest Bottleneck)**:
+   - Probing `SYS_getcpu` across 5 waves of `SaturateUpTo(16)` with unpinned Go workers showed only **`9–15 / 16` distinct physical cores** active per wave (**up to 7 SMT sibling collisions**, 1–3 mid-wave migrations, and uneven CCD0/CCD1 splits like `11/5`).
+   - L1-hot 16-core `Packed8x32` dropped from **`9.91 TF/s` (pinned `0..15`)** to **`6.73 TF/s` (unpinned)**.
+   - Even after pinning `EnterExecution()`'s main goroutine to core `0`, `executeParallel` handed ~65% of transformer layer execution to an unpinned `interOpWorkerLoop` goroutine (leaving core `0` parked in `wg.Wait()` while the unpinned inter-op worker collided with cores `1..15`), costing **`50.6 ms`** (`593.2 → 542.6 ms` when compared against `go:ops_sequential`).
+2. **Redundant `PackLHS` + M-Split Weight Re-Reads in `avx512LargeNTiledCachedRHS`**:
+   - For `N=1536` (`down_proj`, `o_proj`), `len(blocks) = 16 < 3*maxWorkers` triggered `targetMSubs = 3`, streaming the `36 MiB` `down_proj` weight matrix from DRAM **3×** (`+1.34 ms/layer = +27 ms`), while Step-1 `PackLHS` cost `~0.85 ms` (`47 MiB` DRAM R+W) and a full-chip barrier per call.
+   - `avx512LargeMultiBFloat16` (`Q+K+V`) still fell through to the legacy per-worker `PackLHS` + `8×32` path (`~350 ms` CPU / run).
+3. **`8×32` Register Blocking (`16` ZMM accumulators) vs. `6×64` (`24` ZMM accumulators) Direct-LHS**:
+   - In row-major `[M, K]` BFloat16 LHS, consecutive K-pairs `(lhs[r, 2p], lhs[r, 2p+1])` are **already contiguous 32-bit dwords** for `VPBROADCASTD` — no K2 transposition is needed on LHS.
+   - A `6×64` microkernel (`24` ZMM accumulators, `4` RHS loads + `6` LHS broadcasts per K-pair) raises compute intensity from `1.60` → **`2.40` FMAs/load**, halves LHS L2/L3 traffic, and uses existing `Nr=32` K2-packed cached RHS panels directly (with `subK=256` keeping paired 64-col RHS strips = `32 KiB` inside 48 KiB L1d).
+4. **Per-Row Call / `VZEROUPPER` Overhead in `DirectTileStore`**:
+   - Calling `avx512Float32ToBFloat16Slice` once per 64-element row across `M=1000` × 192 tiles × 35 layers incurred `6.7M` calls (`1.19s` CPU across 5 runs, `0.67s` flat in Go wrapper).
+
+### Implemented Optimizations
+
+1. **Linux Physical-Core Worker Thread Pinning (`internal/gobackend/scheduler/topology_linux.go`, `scheduler.go`, `GOMLX_GO_PIN_WORKERS=true`)**:
+   - `detectPhysicalCoreCPUs()` respects the process's `sched_getaffinity` mask, sorts online allowed CPUs by `(pkg, die, L3/CCD, core, cpuID)`, and emits one logical CPU per unique physical core first (keeping CCD0 `0..7` and CCD1 `8..15` contiguous, and on hybrid Intel CPUs like i9-12900K placing all 8 P-cores + 8 E-cores ahead of P-core SMT siblings).
+   - Persistent `workerLoop(workerID)` goroutines lock their OS thread (`runtime.LockOSThread`) and pin to `physCoreCPUs[workerID]` (`1..N-1`), restoring affinity on `Close()`. `EnterExecution()` pins worker 0 to `physCoreCPUs[0]` (leaving SMT siblings free for Go runtime/GC/OS threads), and `fanOutWithID()` pins an active `interOpWorkerLoop` leader to `physCoreCPUs[0]` during waves (fast-path zero-syscall when already on core 0).
+2. **Zero-Pack Direct-LHS `6×64` & `6×32` AVX512_BF16 Microkernels (`internal/gobackend/dot/matmul/avx512/large_direct_bf16{,_amd64.s,_test.go}`)**:
+   - Implemented `avx512DirectLHS6x64BFloat16BF16Asm` (24 ZMM accumulators, 2×-unrolled K-pair loop, `1..5`-row remainder tail, odd-K `MOVWLZX` zero-extension) and `avx512DirectLHS6x32BFloat16BF16Asm` (12 ZMM accumulators for odd trailing 32-col strips).
+   - Wired `avx512LargeNTiledCachedRHSBFloat16Direct`, `avx512LargeGatedMultiBFloat16Direct`, and `avx512LargeMultiBFloat16Direct` (`Q+K+V`) with worker-affine `ParallelizeChunksUpTo`, eliminating `PackLHS` (`0.00%` in pprof) and `packedLHS` allocations.
+   - Upgraded `avx512LargeNTiledCachedRHS*` and `avx512LargeGatedMulti*` (`large.go` + generated `bf16`/`f16`/`f64`) to worker-affine `ParallelizeChunksUpTo` and removed redundant M-splitting when `len(blocks) >= maxWorkers`.
+3. **2D Tile `Float32→BFloat16` Converter & Fused Final-K `DirectOut` BF16 Store (`matmul/epilogue.go`, `half_conv_arch.go`, `avx512/half_conv_amd64.{go,s}`, `avx512/large_direct_bf16_store_amd64.s`, `fusedops/dense/{dense,multidense}.go`)**:
+   - Added `Float32ToBFloat16Tile` (specialized `cols == 64` `VCVTNE2PS2BF16` loop) as a fast fallback for `DirectTileStore`, and added `Epilogue.DirectOut` + `HasValueWork()` so `avx512DirectLHS6x64ToBF16Asm` fuses final-K `VADDPS`, optional gated `VMULPS` (`up_proj * act(gate_proj)`), and `VCVTNE2PS2BF16` direct BFloat16 store straight from ZMM registers into `outBF16` across single-target (`down_proj`, `o_proj`, `q_proj`, `per_layer_proj`, `ple_proj`), multi-target (`Q+K+V`), and gated-MLP (`gate+up`) prefill (`float32ToBFloat16TileAVX512BF16Asm` `1.03s → 0.00%`, `avx512MulInPlaceFloat32` `0.08s → 0.00%`, standalone `1000`-token prefill `539.6 → 535.4 ms` = **`1,867.7 tok/s`**, `5`-run pprof `2.72 → 2.68 s`).
+
+### Discarded Experiments & Notes
+
+- **Direct-LHS `8×32` on 4K-aliased `K=12288` (`stride = 24 KiB`)**: Collapsed from `623.5 → 322.3 GF/s/core` (`-48%`) due to 8 rows aliasing the same 12-way 48 KiB L1d set + DTLB thrashing (`down_proj_12288` `10.59 ms`). Replaced by `6×64` (only 6 rows in 12-way L1d, half the LHS traffic, and `4.5–4.6 ms` in-model!).
+- **Row-major `memcpy` `[M, K] → [numKP, M, 512]` / K-chunked 4-panel `rmChunk` copy**: Adding a `0.83 ms` copy wave regressed `down_proj_12288` (`7.93–9.28 ms` vs `5.31 ms` / `4.55 ms` in-model Direct `6×64`). Discarded.
+- **`Packed 6×64` vs `Direct 6×64` on `down_proj_12288`**: `Packed 6×64` (`0.82 ms` pack + `4.57 ms` GEMM = `5.39 ms`) did not beat `Direct 6×64` (`5.31 ms` cold, `4.55 ms` in-model with L3-warm `gate+up` output). Discarded.
+- **`go:parallelism=32` (SMT) after pinning**: With physical-core pinning + `6×64` saturating all 16 Zen 5 AVX-512 pipes (`9.12 TFLOP/s`), `parallelism=32` regressed Gemma 4 prefill `539.6 → 662.9 ms` (`-18.6%`), confirming default physical-core parallelism (`16`) is strictly optimal.
+
+### Results Summary (AMD Ryzen 9 9950X3D, AVX-512, `--kv-max-disk 0`, `cached_prompt_tokens=0`)
+
+| Benchmark | Model | Metric | Original Baseline | Round 1 (PR #131) | **Round 2 (Pinned + Direct `6×64`)** | Ollama CPU (`ollama-cpu.md`) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **Standalone `prof`** (`1000` tok) | `gemma-4-E2B-it` (`BF16`) | Prefill | `1,170.2 tok/s` (`854.6 ms`) | `1,521.4 tok/s` (`657.3 ms`) | **`1,867.7 tok/s` (`535.4 ms`, `+59.6%`)** | — |
+| **Standalone `prof`** (ablation) | `gemma-4-E2B-it` (`BF16`) | `PIN_WORKERS=0` vs `1` | — | — | `716.0 ms` → **`539.6 ms` (`+32.7%`)** | — |
+| **`ollame` GSM8K** (`--limit 5`) | `gemma-4-E2B-it` (`BF16`) | Prefill | `1,131.4 tok/s` | `1,355.0 tok/s` | **`1,804.2 tok/s` (`+59.5%`, `0.86×` Ollama)** | `2,102.6 tok/s` |
+| **`ollame` GSM8K** (`--limit 5`) | `gemma-4-E2B-it` (`BF16`) | Decode | `11.5 tok/s` | `12.0 tok/s` | **`12.7 tok/s` (`1.06×` faster than Ollama)** | `12.0 tok/s` |
+| **Standalone `prof`** (`1000` tok) | `Qwen3.5-4B:Q4_K_M` | Prefill | — | `902.1 tok/s` (`1,108.5 ms`) | **`1,012.2 tok/s` (`987.9 ms`, `+12.2%`)** | — |
+| **`ollame` GSM8K** (`--limit 5`) | `Qwen3.5-4B:Q4_K_M` | Prefill | `896.4 tok/s` | `872.6 tok/s` | **`1,009.9 tok/s` (`2.15×` faster than Ollama)** | `470.3 tok/s` |
+| **`ollame` GSM8K** (`--limit 5`) | `Qwen3.5-4B:Q4_K_M` | Decode | `17.4 tok/s` | `17.1–17.6 tok/s` | **`17.5 tok/s`** (`100%` GSM8K on 5Q) | `18.4 tok/s` |
+
+Verification: `GOEXPERIMENT=simd go test ./...`, `go test` (no-SIMD), `GOEXPERIMENT=simd go test -race ./internal/gobackend/{scheduler,avx512,dot/matmul/avx512,fusedops/dense} ./gobackend`, `GOMLX_GO_SIMD_AVX512=0` AVX2 fallback tests, native AVX2 + hybrid P/E Linux pinning tests on `wallabi` (Intel i9-12900K), and ARM64 Darwin tests on `pea` (Apple M6) all pass.

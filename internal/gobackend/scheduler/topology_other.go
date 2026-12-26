@@ -10,3 +10,11 @@ import "runtime"
 func detectPhysicalCores() int {
 	return max(runtime.NumCPU(), 1)
 }
+
+func detectPhysicalCoreCPUs() []int {
+	return nil
+}
+
+func pinCurrentThreadToCPU(int) (func(), bool) {
+	return nil, false
+}

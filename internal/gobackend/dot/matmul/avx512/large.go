@@ -848,6 +848,14 @@ func avx512LargeMultiFloat32( //alt:f32
 		return true
 	}
 
+	// Fast path for AVX512_BF16 cached-RHS multi-target prefill (e.g. Q+K+V projections):
+	// zero-pack direct-LHS 6x64/6x32 microkernel across all targets in a single affine wave.
+	//alt:bf16 if batchSize == 1 && !needPackedRHS && maxWorkers > 1 && lhsCrossSize >= 8 {
+	//alt:bf16 	if avx512LargeMultiBFloat16Direct(backend, lhs, lhsCrossSize, contractingSize, params, maxWorkers, targets, cachedRHSPanels) {
+	//alt:bf16 		return true
+	//alt:bf16 	}
+	//alt:bf16 }
+
 	var targetSizesBuf [8]int
 	targetSizes := targetSizesBuf[:0]
 	for tIdx := range numTargets {
@@ -1863,6 +1871,12 @@ func avx512LargeNTiledCachedRHSFloat32( //alt:f32
 	epilogue matmul.Epilogue[float32], //alt:f32|bf16|f16
 	//alt:f64 epilogue matmul.Epilogue[float64],
 ) bool {
+	// Fast path for AVX512_BF16: direct-LHS 6x64/6x32 microkernel reads raw row-major BF16 LHS
+	// with zero PackLHS, zero packedLHS allocation, and worker-affine ParallelizeChunksUpTo.
+	//alt:bf16 if avx512LargeNTiledCachedRHSBFloat16Direct(backend, lhs, output, lhsCrossSize, rhsCrossSize, contractingSize, params, maxWorkers, cachedRHSPanels, epilogue) {
+	//alt:bf16 	return true
+	//alt:bf16 }
+
 	mr := params.LHSL1KernelRows
 	nr := params.RHSL1KernelCols
 	var blkBuf [256]avx512NTiledColBlock
@@ -1908,15 +1922,14 @@ func avx512LargeNTiledCachedRHSFloat32( //alt:f32
 	}
 	defer ReleaseBuffer(packedLHSRef)
 
-	// When there are fewer N-blocks than 3*maxWorkers (e.g. down_proj with 16 blocks on 16 cores),
-	// sub-tile M into ~256-row chunks inside the single SaturateUpTo wave so dynamic work stealing
-	// absorbs SMT/CCD0-CCD1 asymmetry instead of stalling on a single 1/16 straggler block.
+	// Sub-tile M only when N has fewer blocks than maxWorkers (e.g. N=256 -> 8 strips on 16 cores)
+	// so every worker is saturated without re-streaming large weight matrices multiple times from DRAM.
 	mSubRows := mBlock
-	if len(blocks) < 3*maxWorkers && mBlock >= 256 {
-		targetMSubs := min(4, (3*maxWorkers+len(blocks)-1)/len(blocks))
+	if len(blocks) < maxWorkers && mBlock >= 64 {
+		targetMSubs := min(max(1, mBlock/32), (maxWorkers+len(blocks)-1)/len(blocks))
 		sub := ((mBlock/targetMSubs + 31) / 32) * 32
-		if sub < 128 {
-			sub = 128
+		if sub < 32 {
+			sub = 32
 		}
 		if sub < mBlock {
 			mSubRows = sub
@@ -1951,15 +1964,11 @@ func avx512LargeNTiledCachedRHSFloat32( //alt:f32
 			}
 		})
 
-		// Step 2: Stream (mSub, colBlock) tasks with K outer and L1-sized M inner chunks into private L2 accum.
+		// Step 2: Stream (colBlock, mSub) tasks with worker-affine partitioning and K outer
+		// into private L2 accum so consecutive layers preserve L2/L3 locality and weights stay hot.
 		numMSubs := (mBlockRows + mSubRows - 1) / mSubRows
 		totalTasks := numMSubs * len(blocks)
-		var nextTask atomic.Int32
-		backend.Scheduler.SaturateUpTo(min(workers, totalTasks), func() {
-			firstTask := int(nextTask.Add(1) - 1)
-			if firstTask >= totalTasks {
-				return
-			}
+		backend.Scheduler.ParallelizeChunksUpTo(totalTasks, 1, min(workers, totalTasks), func(start, end int) {
 			accumRef, accum, aOK := GetBuffer[float32](backend, accumElems) //alt:f32|bf16|f16
 			//alt:f64 accumRef, accum, aOK := GetBuffer[float64](backend, accumElems)
 			if !aOK {
@@ -1967,9 +1976,9 @@ func avx512LargeNTiledCachedRHSFloat32( //alt:f32
 			}
 			defer ReleaseBuffer(accumRef)
 
-			for taskIdx := firstTask; taskIdx < totalTasks; taskIdx = int(nextTask.Add(1) - 1) {
-				mSubIdx := taskIdx / len(blocks)
-				bIdx := taskIdx % len(blocks)
+			for taskIdx := start; taskIdx < end; taskIdx++ {
+				bIdx := taskIdx / numMSubs
+				mSubIdx := taskIdx % numMSubs
 				mSubStart := mSubIdx * mSubRows
 				mSubCount := min(mSubRows, mBlockRows-mSubStart)
 				blk := blocks[bIdx]
@@ -2109,6 +2118,12 @@ func avx512LargeGatedMultiFloat32( //alt:f32
 		return false
 	}
 
+	// Fast path for AVX512_BF16: direct-LHS 6x64/6x32 microkernel reads raw row-major BF16 LHS
+	// with zero PackLHS and worker-affine ParallelizeChunksUpTo scheduling.
+	//alt:bf16 if avx512LargeGatedMultiBFloat16Direct(backend, lhs, lhsCrossSize, rhsCrossSize, contractingSize, params, maxWorkers, cachedRHS0, cachedRHS1, target0.Epilogue, target1.Epilogue, out, directTileStore) {
+	//alt:bf16 	return true
+	//alt:bf16 }
+
 	var blkBuf [256]avx512NTiledColBlock
 	blocks, maxBlkStrips := avx512BuildNTiledColBlocks(blkBuf[:0], rhsCrossSize, nr, maxWorkers)
 	if len(blocks) == 0 {
@@ -2178,12 +2193,7 @@ func avx512LargeGatedMultiFloat32( //alt:f32
 			}
 		})
 
-		var nextBlk atomic.Int32
-		backend.Scheduler.SaturateUpTo(workers, func() {
-			firstBlk := int(nextBlk.Add(1) - 1)
-			if firstBlk >= len(blocks) {
-				return
-			}
+		backend.Scheduler.ParallelizeChunksUpTo(len(blocks), 1, workers, func(start, end int) {
 			accumRef, accumBoth, aOK := GetBuffer[float32](backend, 2*accumElems) //alt:f32|bf16|f16
 			//alt:f64 accumRef, accumBoth, aOK := GetBuffer[float64](backend, 2*accumElems)
 			if !aOK {
@@ -2193,7 +2203,7 @@ func avx512LargeGatedMultiFloat32( //alt:f32
 			accum0 := accumBoth[:accumElems]
 			accum1 := accumBoth[accumElems:]
 
-			for bIdx := firstBlk; bIdx < len(blocks); bIdx = int(nextBlk.Add(1) - 1) {
+			for bIdx := start; bIdx < end; bIdx++ {
 				blk := blocks[bIdx]
 				wCols := (blk.stripEnd - blk.stripStart) * nr
 				for kp := range numKPanels {

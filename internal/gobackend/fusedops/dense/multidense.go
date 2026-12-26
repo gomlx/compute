@@ -499,6 +499,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 			if fuseHalfStore {
 				epilogue.TilePostStore = makeHalfTilePostStore(outHalf, fromF32)
 				epilogue.DirectTileStore = makeHalfDirectTileStore(outHalf, sib.rhsCrossSize, fromF32)
+				epilogue.DirectOut = outHalf
 			}
 
 			err = matmul.ExecuteWithEpilogue[T, float32](
@@ -607,6 +608,7 @@ func execFusedMultiDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 			outHalf := outputs[i].Flat.([]T)
 			epilogue.TilePostStore = makeHalfTilePostStore(outHalf, fromF32)
 			epilogue.DirectTileStore = makeHalfDirectTileStore(outHalf, sib.rhsCrossSize, fromF32)
+			epilogue.DirectOut = outHalf
 		}
 
 		targets[i] = matmul.MultiRHSTarget[T, float32]{
@@ -730,6 +732,7 @@ func execFusedMultiDenseHalfGated[T float16.Float16 | bfloat16.BFloat16](
 
 	// Fast path: L2-resident fused gated prefill (zero tmpF32 allocation, zero intermediate writes).
 	directStore := makeHalfDirectTileStore(outHalf, rhsCrossSize, fromF32)
+	targets[0].Epilogue.DirectOut = outHalf
 	if matmul.ExecuteGatedMultiRHSWithEpilogue[T, float32](
 		backend, data.layout, xFlat,
 		data.batchSize, data.lhsCrossSize, data.contractingSize,

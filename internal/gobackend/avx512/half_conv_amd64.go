@@ -15,12 +15,16 @@ import (
 
 func init() {
 	if gobackend.IsAVX512Allowed {
-		gobackend.SetHalfSliceConverters(gobackend.PriorityArch+1, gobackend.HalfSliceConverters{
+		conv := gobackend.HalfSliceConverters{
 			Float16ToFloat32:  avx512Float16ToFloat32Slice,
 			BFloat16ToFloat32: avx512BFloat16ToFloat32Slice,
 			Float32ToFloat16:  avx512Float32ToFloat16Slice,
 			Float32ToBFloat16: avx512Float32ToBFloat16Slice,
-		})
+		}
+		if gobackend.IsAVX512BF16Allowed {
+			conv.Float32ToBFloat16Tile = avx512Float32ToBFloat16Tile
+		}
+		gobackend.SetHalfSliceConverters(gobackend.PriorityArch+1, conv)
 	}
 }
 
@@ -32,6 +36,35 @@ func float32ToFloat16AVX512Asm(dst, src unsafe.Pointer, n int)
 
 //go:noescape
 func float32ToBFloat16AVX512BF16Asm(dst, src unsafe.Pointer, n int)
+
+//go:noescape
+func float32ToBFloat16TileAVX512BF16Asm(dst, src unsafe.Pointer, dstStrideBytes, srcStrideBytes uintptr, rows, cols int)
+
+func avx512Float32ToBFloat16Tile(dst []bfloat16.BFloat16, dstStride int, src []float32, srcStride, rows, cols int) {
+	if rows <= 0 || cols <= 0 {
+		return
+	}
+	vecCols := cols &^ 15
+	if vecCols > 0 {
+		float32ToBFloat16TileAVX512BF16Asm(
+			unsafe.Pointer(&dst[0]),
+			unsafe.Pointer(&src[0]),
+			uintptr(dstStride*2),
+			uintptr(srcStride*4),
+			rows,
+			vecCols,
+		)
+	}
+	if vecCols < cols {
+		for r := range rows {
+			dOff := r*dstStride + vecCols
+			sOff := r*srcStride + vecCols
+			for c := range cols - vecCols {
+				dst[dOff+c].SetFloat32(src[sOff+c])
+			}
+		}
+	}
+}
 
 func avx512Float16ToFloat32Slice(dst []float32, src []float16.Float16) {
 	n := min(len(dst), len(src))
