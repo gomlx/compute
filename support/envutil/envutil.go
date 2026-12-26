@@ -33,6 +33,7 @@ const (
 	GoBackendActivationArena = "GOMLX_GO_ACTIVATION_ARENA"
 	GoBackendSpinPool        = "GOMLX_GO_SPIN_POOL"
 	GoBackendAffineSched     = "GOMLX_GO_AFFINE_SCHED"
+	GoBackendPinWorkers      = "GOMLX_GO_PIN_WORKERS"
 	GoBackendNoProbe       = "GOMLX_GO_NO_PROBE"
 	GoBackendDRAMWorkers   = "GOMLX_GO_DRAM_WORKERS"
 	GoBackendAVX512_ASM  = "GOMLX_GO_AVX512_ASM"

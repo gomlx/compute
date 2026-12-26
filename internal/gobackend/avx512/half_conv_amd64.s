@@ -252,3 +252,82 @@ f32_to_bf16_check16:
 f32_to_bf16_done:
 	VZEROUPPER
 	RET
+
+// func float32ToBFloat16TileAVX512BF16Asm(
+//     dst, src unsafe.Pointer,
+//     dstStrideBytes, srcStrideBytes uintptr,
+//     rows, cols int)
+// Converts a [rows, cols] float32 tile (cols > 0, multiple of 16) to BFloat16 in a single
+// assembly call with one VZEROUPPER, eliminating per-row call overhead in DirectTileStore.
+TEXT ·float32ToBFloat16TileAVX512BF16Asm(SB), NOSPLIT, $0-48
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ dstStrideBytes+16(FP), R8
+	MOVQ srcStrideBytes+24(FP), R9
+	MOVQ rows+32(FP), R10
+	MOVQ cols+40(FP), R11
+
+	TESTQ R10, R10
+	JLE   f32_to_bf16_tile_done
+	CMPQ  R11, $16
+	JL    f32_to_bf16_tile_done
+
+	// Specialized fast loop for cols == 64 (the 6x64 microkernel tile width).
+	CMPQ R11, $64
+	JNE  f32_to_bf16_tile_row
+
+	PCALIGN $32
+f32_to_bf16_tile_row64:
+	VMOVUPS 0(SI), Z0
+	VMOVUPS 64(SI), Z1
+	VMOVUPS 128(SI), Z2
+	VMOVUPS 192(SI), Z3
+	VCVTNE2PS2BF16(0, 1, 8)
+	VCVTNE2PS2BF16(2, 3, 9)
+	VMOVDQU32 Z8, 0(DI)
+	VMOVDQU32 Z9, 64(DI)
+
+	ADDQ R9, SI
+	ADDQ R8, DI
+	DECQ R10
+	JNZ  f32_to_bf16_tile_row64
+	VZEROUPPER
+	RET
+
+	PCALIGN $32
+f32_to_bf16_tile_row:
+	MOVQ DI, DX
+	MOVQ SI, BX
+	MOVQ R11, CX
+
+f32_to_bf16_tile_c32:
+	CMPQ CX, $32
+	JL   f32_to_bf16_tile_c16
+
+	VMOVUPS 0(BX), Z0
+	VMOVUPS 64(BX), Z1
+	VCVTNE2PS2BF16(0, 1, 8)
+	VMOVDQU32 Z8, 0(DX)
+
+	ADDQ $128, BX
+	ADDQ $64, DX
+	SUBQ $32, CX
+	JMP  f32_to_bf16_tile_c32
+
+f32_to_bf16_tile_c16:
+	CMPQ CX, $16
+	JL   f32_to_bf16_tile_next
+
+	VMOVUPS 0(BX), Z0
+	VCVTNEPS2BF16(0, 8)
+	VMOVDQU32 Y8, 0(DX)
+
+f32_to_bf16_tile_next:
+	ADDQ R9, SI
+	ADDQ R8, DI
+	DECQ R10
+	JNZ  f32_to_bf16_tile_row
+
+f32_to_bf16_tile_done:
+	VZEROUPPER
+	RET

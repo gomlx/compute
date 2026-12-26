@@ -407,6 +407,18 @@ func makeHalfDirectTileStore[T float16.Float16 | bfloat16.BFloat16](
 	rhsCrossSize int,
 	fromF32 func([]T, []float32),
 ) func(tileF32 []float32, tileStride, rowStart, rowEnd, colStart, colEnd int) {
+	if outBF16, ok := any(outHalf).([]bfloat16.BFloat16); ok {
+		if tileConv := gobackend.GetHalfSliceConverters().Float32ToBFloat16Tile; tileConv != nil {
+			return func(tileF32 []float32, tileStride, rowStart, rowEnd, colStart, colEnd int) {
+				width := colEnd - colStart
+				numRows := rowEnd - rowStart
+				if numRows <= 0 || width <= 0 {
+					return
+				}
+				tileConv(outBF16[rowStart*rhsCrossSize+colStart:], rhsCrossSize, tileF32, tileStride, numRows, width)
+			}
+		}
+	}
 	return func(tileF32 []float32, tileStride, rowStart, rowEnd, colStart, colEnd int) {
 		width := colEnd - colStart
 		numRows := rowEnd - rowStart
@@ -491,6 +503,7 @@ func execFusedDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 	if fuseHalfStore {
 		epilogue.TilePostStore = makeHalfTilePostStore(outHalf, fromF32)
 		epilogue.DirectTileStore = makeHalfDirectTileStore(outHalf, data.rhsCrossSize, fromF32)
+		epilogue.DirectOut = outHalf
 	}
 
 	if err := matmul.ExecuteWithEpilogue(

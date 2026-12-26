@@ -72,13 +72,25 @@ type Epilogue[T any] struct {
 	// When non-nil, those implementations apply Bias/Activation in-place on the local tile and invoke
 	// DirectTileStore directly without ever reading or writing the full-size outputMatrix buffer.
 	DirectTileStore func(tile []T, tileStride, rowStart, rowEnd, colStart, colEnd int)
+
+	// DirectOut optionally exposes the underlying destination slice (e.g., []bfloat16.BFloat16 or
+	// []float16.Float16) backing DirectTileStore so microkernels can fuse the final K-panel
+	// accumulation, gated multiply, and dtype conversion directly from SIMD registers into
+	// DirectOut without an intermediate Float32 store/reload pass.
+	DirectOut any
+}
+
+// HasValueWork returns true if the epilogue transforms output values (bias, residual,
+// activation, or clamp), excluding pure store/conversion hooks (TilePostStore, DirectTileStore,
+// DirectOut).
+func (e Epilogue[T]) HasValueWork() bool {
+	return len(e.Bias) > 0 || len(e.RowBias) > 0 || len(e.Residual) > 0 ||
+		e.Activation != nil || e.RowPostOp != nil || e.HasClamp || e.BiasTileActivation != nil
 }
 
 // HasWork returns true if the epilogue contains any bias, residual, activation, clamp, or post-store hook.
 func (e Epilogue[T]) HasWork() bool {
-	return len(e.Bias) > 0 || len(e.RowBias) > 0 || len(e.Residual) > 0 ||
-		e.Activation != nil || e.RowPostOp != nil || e.HasClamp || e.BiasTileActivation != nil ||
-		e.TilePostStore != nil || e.DirectTileStore != nil
+	return e.HasValueWork() || e.TilePostStore != nil || e.DirectTileStore != nil || e.DirectOut != nil
 }
 
 // ApplyEpilogue applies the epilogue across output.

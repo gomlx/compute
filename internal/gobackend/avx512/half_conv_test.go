@@ -81,3 +81,43 @@ func TestHalfSliceConvertersAVX512(t *testing.T) {
 		}
 	}
 }
+
+func TestFloat32ToBFloat16TileAVX512(t *testing.T) {
+	if !gobackend.IsAVX512Allowed || !gobackend.IsAVX512BF16Allowed {
+		t.Skip("AVX512_BF16 is not supported or allowed on this machine")
+	}
+	for _, tc := range []struct {
+		rows, cols, srcStride, dstStride int
+	}{
+		{1, 16, 16, 32},
+		{5, 32, 32, 48},
+		{7, 64, 64, 128},
+		{9, 65, 96, 128},
+		{4, 113, 128, 256},
+		{3, 7, 16, 32},
+	} {
+		src := make([]float32, tc.rows*tc.srcStride)
+		dst := make([]bfloat16.BFloat16, tc.rows*tc.dstStride)
+		for i := range src {
+			src[i] = float32(math.Sin(float64(i)*0.17) * 100.0)
+		}
+		sentinel := bfloat16.FromFloat32(42.0)
+		for i := range dst {
+			dst[i] = sentinel
+		}
+		avx512Float32ToBFloat16Tile(dst, tc.dstStride, src, tc.srcStride, tc.rows, tc.cols)
+		for r := range tc.rows {
+			for c := range tc.dstStride {
+				got := dst[r*tc.dstStride+c]
+				if c < tc.cols {
+					want := bfloat16.FromFloat32(src[r*tc.srcStride+c])
+					if got != want {
+						t.Fatalf("case %+v (%d,%d): got 0x%04x want 0x%04x", tc, r, c, uint16(got), uint16(want))
+					}
+				} else if got != sentinel {
+					t.Fatalf("case %+v (%d,%d): overwrote padding sentinel", tc, r, c)
+				}
+			}
+		}
+	}
+}

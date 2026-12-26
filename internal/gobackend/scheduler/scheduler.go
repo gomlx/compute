@@ -43,6 +43,7 @@ var emptyLabelCtx = context.Background()
 const defaultQueueSize = 1024
 
 var cachedPhysicalCores = sync.OnceValue(detectPhysicalCores)
+var cachedPhysicalCoreCPUs = sync.OnceValue(detectPhysicalCoreCPUs)
 
 // PhysicalCores returns the detected number of online physical CPU cores on this machine
 // (excluding SMT/Hyper-Threading sibling threads on Linux and macOS; falls back to runtime.NumCPU()
@@ -114,6 +115,15 @@ type Scheduler struct {
 	// fallback, preserving per-core L2 / local-CCD L3 cache affinity across consecutive layers.
 	affinePartitioning bool
 
+	// pinWorkers pins persistent intra-op worker threads (and worker 0 during EnterExecution)
+	// 1-to-1 to distinct physical CPU cores (grouped by L3/CCD) on Linux, preventing the OS
+	// scheduler from co-scheduling workers onto SMT siblings or migrating them across CCDs
+	// while leaving remaining logical CPUs free for Go runtime/GC/OS threads.
+	pinWorkers          bool
+	physCoreCPUs        []int
+	worker0Pinned       atomic.Bool
+	fanOutWorker0Pinned atomic.Bool
+
 	// fastAffineSlots is a pre-allocated, zero-alloc slot array used by ParallelizeChunksUpTo
 	// when uncontended (acquired via fastAffineInUse CAS); concurrent/nested calls fall back
 	// to affineSlotsPool.
@@ -141,9 +151,12 @@ func (s *Scheduler) SetWaveProfileHook(hook *WaveProfileHook) *WaveProfileHook {
 // New returns a new Scheduler with the default parallelism set to runtime.GOMAXPROCS(0).
 func New() *Scheduler {
 	procs := max(runtime.GOMAXPROCS(0), 1)
+	physCPUs := cachedPhysicalCoreCPUs()
 	s := &Scheduler{
 		spinPoolEnabled:    envutil.MustReadBool(envutil.GoBackendSpinPool, xsync.DefaultSpinEnabled),
 		affinePartitioning: envutil.MustReadBool(envutil.GoBackendAffineSched, true),
+		pinWorkers:         len(physCPUs) > 1 && envutil.MustReadBool(envutil.GoBackendPinWorkers, true),
+		physCoreCPUs:       physCPUs,
 	}
 	s.maxParallelism.Store(int32(procs))
 	s.gomaxprocs.Store(int32(procs))
@@ -222,6 +235,20 @@ func (s *Scheduler) ensureWorkersStarted() {
 // (task() returned true); workers that received a cancelled helper park immediately so
 // unneeded workers on partial-width waves do not burn CPU/power headroom.
 func (s *Scheduler) workerLoop(workerID int) {
+	if s.pinWorkers && workerID > 0 && workerID < len(s.physCoreCPUs) {
+		runtime.LockOSThread()
+		restore, ok := pinCurrentThreadToCPU(s.physCoreCPUs[workerID])
+		if ok {
+			defer func() {
+				if restore != nil {
+					restore()
+				}
+				runtime.UnlockOSThread()
+			}()
+		} else {
+			runtime.UnlockOSThread()
+		}
+	}
 	participated := false
 	for {
 		var (
@@ -321,6 +348,29 @@ func (s *Scheduler) maxInterCallParallelism() int {
 	return min(max(maxP, 1), procs)
 }
 
+func (s *Scheduler) pinCaller() func() {
+	if !s.pinWorkers || len(s.physCoreCPUs) <= 1 || !s.IsEnabled() || s.maxInterCallParallelism() <= 1 {
+		return nil
+	}
+	if !s.worker0Pinned.CompareAndSwap(false, true) {
+		return nil
+	}
+	runtime.LockOSThread()
+	restore, ok := pinCurrentThreadToCPU(s.physCoreCPUs[0])
+	if !ok {
+		runtime.UnlockOSThread()
+		s.worker0Pinned.Store(false)
+		return nil
+	}
+	return func() {
+		if restore != nil {
+			restore()
+		}
+		runtime.UnlockOSThread()
+		s.worker0Pinned.Store(false)
+	}
+}
+
 // EnterExecution registers the start of a top-level Executable.Execute() call (inter-call tracking).
 // When maxParallelism > 0, it also throttles concurrent active executions to maxInterCallParallelism()
 // so callers launching more concurrent requests than available cores do not oversubscribe the CPU.
@@ -338,7 +388,11 @@ func (s *Scheduler) EnterExecution() func() {
 		s.activeExecs++
 		s.execGateMu.Unlock()
 		s.numActiveCalls.Add(1)
+		unpin := s.pinCaller()
 		return func() {
+			if unpin != nil {
+				unpin()
+			}
 			s.numActiveCalls.Add(-1)
 			s.execGateMu.Lock()
 			s.activeExecs--
@@ -347,7 +401,11 @@ func (s *Scheduler) EnterExecution() func() {
 		}
 	}
 	s.numActiveCalls.Add(1)
+	unpin := s.pinCaller()
 	return func() {
+		if unpin != nil {
+			unpin()
+		}
 		s.numActiveCalls.Add(-1)
 	}
 }
@@ -697,6 +755,20 @@ func (s *Scheduler) fanOutWithID(numHelpers int, workerFn func(workerID int)) {
 	if numHelpers <= 0 {
 		workerFn(0)
 		return
+	}
+	// If an inter-op branch goroutine (not the caller pinned in EnterExecution) initiates a
+	// parallel wave while the main caller is parked on wg.Wait(), pin it to physical core 0
+	// for the wave so worker 0 never collides with pinned helpers on cores 1..N-1.
+	if s.pinWorkers && len(s.physCoreCPUs) > 1 && s.activeInterOpWorkers.Load() > 0 && s.fanOutWorker0Pinned.CompareAndSwap(false, true) {
+		runtime.LockOSThread()
+		restore, _ := pinCurrentThreadToCPU(s.physCoreCPUs[0])
+		defer func() {
+			if restore != nil {
+				restore()
+			}
+			runtime.UnlockOSThread()
+			s.fanOutWorker0Pinned.Store(false)
+		}()
 	}
 	s.activeIntraOp.Add(1)
 	defer s.activeIntraOp.Add(-1)

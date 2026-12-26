@@ -1,0 +1,515 @@
+// Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+//go:build amd64 && goexperiment.simd && go1.27
+
+#include "textflag.h"
+
+// VDPBF16PS Zsrc2, Zsrc1, Zdst  (Intel: vdpbf16ps zmm_dst, zmm_src1, zmm_src2)
+// Encoding: EVEX.512.F3.0F38.W0 52 /r
+#define VDPBF16PS(src2, src1, dst) \
+	BYTE $0x62; \
+	BYTE $(((1^(((dst)>>3)&1))<<7) | ((1^(((src2)>>4)&1))<<6) | ((1^(((src2)>>3)&1))<<5) | ((1^(((dst)>>4)&1))<<4) | 0x02); \
+	BYTE $(((15-((src1)&15))<<3) | 0x06); \
+	BYTE $(0x40 | ((1^(((src1)>>4)&1))<<3)); \
+	BYTE $0x52; \
+	BYTE $(0xC0 | (((dst)&7)<<3) | ((src2)&7))
+
+// VCVTNE2PS2BF16 Zsrc2_lo, Zsrc1_hi, Zdst  (Intel: vcvtne2ps2bf16 zmm_dst, zmm_src1, zmm_src2)
+// Packs 16 FP32 from src2 into low 16 BF16 lanes and 16 FP32 from src1 into high 16 BF16 lanes.
+// Encoding: EVEX.512.F2.0F38.W0 72 /r
+#define VCVTNE2PS2BF16(src2, src1, dst) \
+	BYTE $0x62; \
+	BYTE $(((1^(((dst)>>3)&1))<<7) | ((1^(((src2)>>4)&1))<<6) | ((1^(((src2)>>3)&1))<<5) | ((1^(((dst)>>4)&1))<<4) | 0x02); \
+	BYTE $(((15-((src1)&15))<<3) | 0x07); \
+	BYTE $(0x40 | ((1^(((src1)>>4)&1))<<3)); \
+	BYTE $0x72; \
+	BYTE $(0xC0 | (((dst)&7)<<3) | ((src2)&7))
+
+// func avx512DirectLHS6x64ToBF16Asm(
+//     lhsPtr, rhs0Ptr, rhs1Ptr, accumPtr, gatePtr, bf16OutPtr unsafe.Pointer,
+//     lhsStrideBytes, accumStrideBytes, bf16OutStrideBytes uintptr,
+//     kWidth, numRows int,
+//     accumulate bool)
+//
+// Final-K fused-store variant of avx512DirectLHS6x64BFloat16BF16Asm:
+// Computes 6x64 VDPBF16PS directly from raw row-major BF16 LHS against two K2-packed
+// 32-col RHS strips, optionally adds prior K-panel Float32 sums from accumPtr
+// (when accumulate == true), optionally multiplies elementwise by gatePtr (when
+// gatePtr != nil, for fused SwiGLU/GeGLU gated-MLP up_proj), and converts directly
+// from ZMM registers to BFloat16 via VCVTNE2PS2BF16 into bf16OutPtr — eliminating
+// final accum writeback, separate Mul, and separate Float32->BFloat16 conversion passes.
+TEXT ·avx512DirectLHS6x64ToBF16Asm(SB), NOSPLIT, $8-89
+	MOVQ lhsPtr+0(FP), R8          // R8 = lhsRow0Ptr (current strip)
+	MOVQ bf16OutPtr+40(FP), R9     // R9 = bf16OutRow0Ptr (current strip)
+	MOVQ accumPtr+24(FP), R10      // R10 = accumRow0Ptr (current strip, unused if !accumulate)
+	MOVQ lhsStrideBytes+48(FP), R11
+	MOVQ accumStrideBytes+56(FP), R14
+	MOVQ kWidth+72(FP), R12        // R12 = kWidth
+	MOVQ numRows+80(FP), R13       // R13 = rowsLeft
+	MOVB accumulate+88(FP), R15    // R15 = accumulate
+
+	MOVQ gatePtr+32(FP), AX
+	MOVQ AX, 0(SP)                 // 0(SP) = gateCurPtr (nil if non-gated)
+
+	TESTQ R13, R13
+	JLE done_bf16s
+	TESTQ R12, R12
+	JLE done_bf16s
+
+	SHRQ $1, R12                   // R12 = fullKPairs = kWidth >> 1
+	LEAQ (R11)(R11*2), AX          // AX = 3 * lhsStrideBytes
+
+loop_rows_bf16s:
+	CMPQ R13, $6
+	JL rem_rows_bf16s
+
+	// Zero 24 accumulators (Z0..Z23: 6 rows x 4 ZMMs = 6 x 64 float32)
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+	VXORPS Z2, Z2, Z2
+	VXORPS Z3, Z3, Z3
+	VXORPS Z4, Z4, Z4
+	VXORPS Z5, Z5, Z5
+	VXORPS Z6, Z6, Z6
+	VXORPS Z7, Z7, Z7
+	VXORPS Z8, Z8, Z8
+	VXORPS Z9, Z9, Z9
+	VXORPS Z10, Z10, Z10
+	VXORPS Z11, Z11, Z11
+	VXORPS Z12, Z12, Z12
+	VXORPS Z13, Z13, Z13
+	VXORPS Z14, Z14, Z14
+	VXORPS Z15, Z15, Z15
+	VXORPS Z16, Z16, Z16
+	VXORPS Z17, Z17, Z17
+	VXORPS Z18, Z18, Z18
+	VXORPS Z19, Z19, Z19
+	VXORPS Z20, Z20, Z20
+	VXORPS Z21, Z21, Z21
+	VXORPS Z22, Z22, Z22
+	VXORPS Z23, Z23, Z23
+
+	MOVQ R8, SI                    // SI = row 0 ptr
+	LEAQ (R8)(R11*4), DX           // DX = row 4 ptr
+	MOVQ rhs0Ptr+8(FP), DI         // DI = rhs strip 0
+	MOVQ rhs1Ptr+16(FP), BX        // BX = rhs strip 1
+
+	MOVQ R12, CX
+	SHRQ $1, CX                    // CX = fullKPairs / 2
+	JZ k_odd_pair_bf16s
+
+	PCALIGN $64
+k_loop2_bf16s:
+	// --- K-pair 0 ---
+	VMOVDQU32 0(DI), Z24
+	VMOVDQU32 64(DI), Z25
+	VMOVDQU32 0(BX), Z26
+	VMOVDQU32 64(BX), Z27
+
+	VPBROADCASTD 0(SI), Z28
+	VPBROADCASTD 0(SI)(R11*1), Z29
+	VDPBF16PS(24, 28, 0)
+	VDPBF16PS(25, 28, 1)
+	VDPBF16PS(26, 28, 2)
+	VDPBF16PS(27, 28, 3)
+
+	VPBROADCASTD 0(SI)(R11*2), Z30
+	VDPBF16PS(24, 29, 4)
+	VDPBF16PS(25, 29, 5)
+	VDPBF16PS(26, 29, 6)
+	VDPBF16PS(27, 29, 7)
+
+	VPBROADCASTD 0(SI)(AX*1), Z31
+	VDPBF16PS(24, 30, 8)
+	VDPBF16PS(25, 30, 9)
+	VDPBF16PS(26, 30, 10)
+	VDPBF16PS(27, 30, 11)
+
+	VPBROADCASTD 0(DX), Z28
+	VDPBF16PS(24, 31, 12)
+	VDPBF16PS(25, 31, 13)
+	VDPBF16PS(26, 31, 14)
+	VDPBF16PS(27, 31, 15)
+
+	VPBROADCASTD 0(DX)(R11*1), Z29
+	VDPBF16PS(24, 28, 16)
+	VDPBF16PS(25, 28, 17)
+	VDPBF16PS(26, 28, 18)
+	VDPBF16PS(27, 28, 19)
+
+	VDPBF16PS(24, 29, 20)
+	VDPBF16PS(25, 29, 21)
+	VDPBF16PS(26, 29, 22)
+	VDPBF16PS(27, 29, 23)
+
+	// --- K-pair 1 ---
+	VMOVDQU32 128(DI), Z24
+	VMOVDQU32 192(DI), Z25
+	VMOVDQU32 128(BX), Z26
+	VMOVDQU32 192(BX), Z27
+
+	VPBROADCASTD 4(SI), Z28
+	VPBROADCASTD 4(SI)(R11*1), Z29
+	VDPBF16PS(24, 28, 0)
+	VDPBF16PS(25, 28, 1)
+	VDPBF16PS(26, 28, 2)
+	VDPBF16PS(27, 28, 3)
+
+	VPBROADCASTD 4(SI)(R11*2), Z30
+	VDPBF16PS(24, 29, 4)
+	VDPBF16PS(25, 29, 5)
+	VDPBF16PS(26, 29, 6)
+	VDPBF16PS(27, 29, 7)
+
+	VPBROADCASTD 4(SI)(AX*1), Z31
+	VDPBF16PS(24, 30, 8)
+	VDPBF16PS(25, 30, 9)
+	VDPBF16PS(26, 30, 10)
+	VDPBF16PS(27, 30, 11)
+
+	VPBROADCASTD 4(DX), Z28
+	VDPBF16PS(24, 31, 12)
+	VDPBF16PS(25, 31, 13)
+	VDPBF16PS(26, 31, 14)
+	VDPBF16PS(27, 31, 15)
+
+	VPBROADCASTD 4(DX)(R11*1), Z29
+	VDPBF16PS(24, 28, 16)
+	VDPBF16PS(25, 28, 17)
+	VDPBF16PS(26, 28, 18)
+	VDPBF16PS(27, 28, 19)
+
+	VDPBF16PS(24, 29, 20)
+	VDPBF16PS(25, 29, 21)
+	VDPBF16PS(26, 29, 22)
+	VDPBF16PS(27, 29, 23)
+
+	ADDQ $8, SI
+	ADDQ $8, DX
+	ADDQ $256, DI
+	ADDQ $256, BX
+	DECQ CX
+	JNZ k_loop2_bf16s
+
+k_odd_pair_bf16s:
+	TESTQ $1, R12
+	JZ k_odd_elem_bf16s
+
+	VMOVDQU32 0(DI), Z24
+	VMOVDQU32 64(DI), Z25
+	VMOVDQU32 0(BX), Z26
+	VMOVDQU32 64(BX), Z27
+
+	VPBROADCASTD 0(SI), Z28
+	VPBROADCASTD 0(SI)(R11*1), Z29
+	VDPBF16PS(24, 28, 0)
+	VDPBF16PS(25, 28, 1)
+	VDPBF16PS(26, 28, 2)
+	VDPBF16PS(27, 28, 3)
+
+	VPBROADCASTD 0(SI)(R11*2), Z30
+	VDPBF16PS(24, 29, 4)
+	VDPBF16PS(25, 29, 5)
+	VDPBF16PS(26, 29, 6)
+	VDPBF16PS(27, 29, 7)
+
+	VPBROADCASTD 0(SI)(AX*1), Z31
+	VDPBF16PS(24, 30, 8)
+	VDPBF16PS(25, 30, 9)
+	VDPBF16PS(26, 30, 10)
+	VDPBF16PS(27, 30, 11)
+
+	VPBROADCASTD 0(DX), Z28
+	VDPBF16PS(24, 31, 12)
+	VDPBF16PS(25, 31, 13)
+	VDPBF16PS(26, 31, 14)
+	VDPBF16PS(27, 31, 15)
+
+	VPBROADCASTD 0(DX)(R11*1), Z29
+	VDPBF16PS(24, 28, 16)
+	VDPBF16PS(25, 28, 17)
+	VDPBF16PS(26, 28, 18)
+	VDPBF16PS(27, 28, 19)
+
+	VDPBF16PS(24, 29, 20)
+	VDPBF16PS(25, 29, 21)
+	VDPBF16PS(26, 29, 22)
+	VDPBF16PS(27, 29, 23)
+
+	ADDQ $4, SI
+	ADDQ $4, DX
+	ADDQ $128, DI
+	ADDQ $128, BX
+
+k_odd_elem_bf16s:
+	TESTQ $1, kWidth+72(FP)
+	JZ epilogue_bf16s
+
+	VMOVDQU32 0(DI), Z24
+	VMOVDQU32 64(DI), Z25
+	VMOVDQU32 0(BX), Z26
+	VMOVDQU32 64(BX), Z27
+
+	MOVWLZX 0(SI), CX
+	VMOVD CX, X28
+	VPBROADCASTD X28, Z28
+	VDPBF16PS(24, 28, 0)
+	VDPBF16PS(25, 28, 1)
+	VDPBF16PS(26, 28, 2)
+	VDPBF16PS(27, 28, 3)
+
+	MOVWLZX 0(SI)(R11*1), CX
+	VMOVD CX, X28
+	VPBROADCASTD X28, Z28
+	VDPBF16PS(24, 28, 4)
+	VDPBF16PS(25, 28, 5)
+	VDPBF16PS(26, 28, 6)
+	VDPBF16PS(27, 28, 7)
+
+	MOVWLZX 0(SI)(R11*2), CX
+	VMOVD CX, X28
+	VPBROADCASTD X28, Z28
+	VDPBF16PS(24, 28, 8)
+	VDPBF16PS(25, 28, 9)
+	VDPBF16PS(26, 28, 10)
+	VDPBF16PS(27, 28, 11)
+
+	MOVWLZX 0(SI)(AX*1), CX
+	VMOVD CX, X28
+	VPBROADCASTD X28, Z28
+	VDPBF16PS(24, 28, 12)
+	VDPBF16PS(25, 28, 13)
+	VDPBF16PS(26, 28, 14)
+	VDPBF16PS(27, 28, 15)
+
+	MOVWLZX 0(DX), CX
+	VMOVD CX, X28
+	VPBROADCASTD X28, Z28
+	VDPBF16PS(24, 28, 16)
+	VDPBF16PS(25, 28, 17)
+	VDPBF16PS(26, 28, 18)
+	VDPBF16PS(27, 28, 19)
+
+	MOVWLZX 0(DX)(R11*1), CX
+	VMOVD CX, X28
+	VPBROADCASTD X28, Z28
+	VDPBF16PS(24, 28, 20)
+	VDPBF16PS(25, 28, 21)
+	VDPBF16PS(26, 28, 22)
+	VDPBF16PS(27, 28, 23)
+
+epilogue_bf16s:
+	// 1. Optional accumulate from prior K-panels (read-only: never writes back to accum!).
+	TESTB R15, R15
+	JZ check_gate_bf16s
+
+	VADDPS 0(R10), Z0, Z0
+	VADDPS 64(R10), Z1, Z1
+	VADDPS 128(R10), Z2, Z2
+	VADDPS 192(R10), Z3, Z3
+	ADDQ R14, R10
+
+	VADDPS 0(R10), Z4, Z4
+	VADDPS 64(R10), Z5, Z5
+	VADDPS 128(R10), Z6, Z6
+	VADDPS 192(R10), Z7, Z7
+	ADDQ R14, R10
+
+	VADDPS 0(R10), Z8, Z8
+	VADDPS 64(R10), Z9, Z9
+	VADDPS 128(R10), Z10, Z10
+	VADDPS 192(R10), Z11, Z11
+	ADDQ R14, R10
+
+	VADDPS 0(R10), Z12, Z12
+	VADDPS 64(R10), Z13, Z13
+	VADDPS 128(R10), Z14, Z14
+	VADDPS 192(R10), Z15, Z15
+	ADDQ R14, R10
+
+	VADDPS 0(R10), Z16, Z16
+	VADDPS 64(R10), Z17, Z17
+	VADDPS 128(R10), Z18, Z18
+	VADDPS 192(R10), Z19, Z19
+	ADDQ R14, R10
+
+	VADDPS 0(R10), Z20, Z20
+	VADDPS 64(R10), Z21, Z21
+	VADDPS 128(R10), Z22, Z22
+	VADDPS 192(R10), Z23, Z23
+	ADDQ R14, R10
+
+check_gate_bf16s:
+	// 2. Optional elementwise multiply with activated gate tile (fused SwiGLU/GeGLU).
+	MOVQ 0(SP), BX
+	TESTQ BX, BX
+	JZ convert_store_bf16s
+
+	VMULPS 0(BX), Z0, Z0
+	VMULPS 64(BX), Z1, Z1
+	VMULPS 128(BX), Z2, Z2
+	VMULPS 192(BX), Z3, Z3
+	ADDQ R14, BX
+
+	VMULPS 0(BX), Z4, Z4
+	VMULPS 64(BX), Z5, Z5
+	VMULPS 128(BX), Z6, Z6
+	VMULPS 192(BX), Z7, Z7
+	ADDQ R14, BX
+
+	VMULPS 0(BX), Z8, Z8
+	VMULPS 64(BX), Z9, Z9
+	VMULPS 128(BX), Z10, Z10
+	VMULPS 192(BX), Z11, Z11
+	ADDQ R14, BX
+
+	VMULPS 0(BX), Z12, Z12
+	VMULPS 64(BX), Z13, Z13
+	VMULPS 128(BX), Z14, Z14
+	VMULPS 192(BX), Z15, Z15
+	ADDQ R14, BX
+
+	VMULPS 0(BX), Z16, Z16
+	VMULPS 64(BX), Z17, Z17
+	VMULPS 128(BX), Z18, Z18
+	VMULPS 192(BX), Z19, Z19
+	ADDQ R14, BX
+
+	VMULPS 0(BX), Z20, Z20
+	VMULPS 64(BX), Z21, Z21
+	VMULPS 128(BX), Z22, Z22
+	VMULPS 192(BX), Z23, Z23
+	ADDQ R14, BX
+	MOVQ BX, 0(SP)
+
+convert_store_bf16s:
+	// 3. Convert Z0..Z23 directly to BFloat16 (VCVTNE2PS2BF16) and store to bf16OutPtr.
+	MOVQ bf16OutStrideBytes+64(FP), DI
+
+	VCVTNE2PS2BF16(0, 1, 24)
+	VCVTNE2PS2BF16(2, 3, 25)
+	VMOVDQU32 Z24, 0(R9)
+	VMOVDQU32 Z25, 64(R9)
+	ADDQ DI, R9
+
+	VCVTNE2PS2BF16(4, 5, 26)
+	VCVTNE2PS2BF16(6, 7, 27)
+	VMOVDQU32 Z26, 0(R9)
+	VMOVDQU32 Z27, 64(R9)
+	ADDQ DI, R9
+
+	VCVTNE2PS2BF16(8, 9, 28)
+	VCVTNE2PS2BF16(10, 11, 29)
+	VMOVDQU32 Z28, 0(R9)
+	VMOVDQU32 Z29, 64(R9)
+	ADDQ DI, R9
+
+	VCVTNE2PS2BF16(12, 13, 24)
+	VCVTNE2PS2BF16(14, 15, 25)
+	VMOVDQU32 Z24, 0(R9)
+	VMOVDQU32 Z25, 64(R9)
+	ADDQ DI, R9
+
+	VCVTNE2PS2BF16(16, 17, 26)
+	VCVTNE2PS2BF16(18, 19, 27)
+	VMOVDQU32 Z26, 0(R9)
+	VMOVDQU32 Z27, 64(R9)
+	ADDQ DI, R9
+
+	VCVTNE2PS2BF16(20, 21, 28)
+	VCVTNE2PS2BF16(22, 23, 29)
+	VMOVDQU32 Z28, 0(R9)
+	VMOVDQU32 Z29, 64(R9)
+	ADDQ DI, R9
+
+	LEAQ (R8)(AX*2), R8            // R8 += 6 * lhsStrideBytes
+	SUBQ $6, R13
+	JMP loop_rows_bf16s
+
+// Remainder 1..5 rows: process 1 row x 64 cols at a time.
+rem_rows_bf16s:
+	TESTQ R13, R13
+	JLE done_bf16s
+
+	VXORPS Z0, Z0, Z0
+	VXORPS Z1, Z1, Z1
+	VXORPS Z2, Z2, Z2
+	VXORPS Z3, Z3, Z3
+
+	MOVQ R8, SI
+	MOVQ rhs0Ptr+8(FP), DI
+	MOVQ rhs1Ptr+16(FP), BX
+	MOVQ R12, CX
+	TESTQ CX, CX
+	JZ rem_odd_elem_bf16s
+
+rem_k_loop_bf16s:
+	VMOVDQU32 0(DI), Z24
+	VMOVDQU32 64(DI), Z25
+	VMOVDQU32 0(BX), Z26
+	VMOVDQU32 64(BX), Z27
+	VPBROADCASTD 0(SI), Z28
+	VDPBF16PS(24, 28, 0)
+	VDPBF16PS(25, 28, 1)
+	VDPBF16PS(26, 28, 2)
+	VDPBF16PS(27, 28, 3)
+
+	ADDQ $4, SI
+	ADDQ $128, DI
+	ADDQ $128, BX
+	DECQ CX
+	JNZ rem_k_loop_bf16s
+
+rem_odd_elem_bf16s:
+	TESTQ $1, kWidth+72(FP)
+	JZ rem_epilogue_bf16s
+
+	VMOVDQU32 0(DI), Z24
+	VMOVDQU32 64(DI), Z25
+	VMOVDQU32 0(BX), Z26
+	VMOVDQU32 64(BX), Z27
+	MOVWLZX 0(SI), CX
+	VMOVD CX, X28
+	VPBROADCASTD X28, Z28
+	VDPBF16PS(24, 28, 0)
+	VDPBF16PS(25, 28, 1)
+	VDPBF16PS(26, 28, 2)
+	VDPBF16PS(27, 28, 3)
+
+rem_epilogue_bf16s:
+	TESTB R15, R15
+	JZ rem_check_gate_bf16s
+
+	VADDPS 0(R10), Z0, Z0
+	VADDPS 64(R10), Z1, Z1
+	VADDPS 128(R10), Z2, Z2
+	VADDPS 192(R10), Z3, Z3
+	ADDQ R14, R10
+
+rem_check_gate_bf16s:
+	MOVQ 0(SP), BX
+	TESTQ BX, BX
+	JZ rem_convert_store_bf16s
+
+	VMULPS 0(BX), Z0, Z0
+	VMULPS 64(BX), Z1, Z1
+	VMULPS 128(BX), Z2, Z2
+	VMULPS 192(BX), Z3, Z3
+	ADDQ R14, BX
+	MOVQ BX, 0(SP)
+
+rem_convert_store_bf16s:
+	MOVQ bf16OutStrideBytes+64(FP), DI
+	VCVTNE2PS2BF16(0, 1, 24)
+	VCVTNE2PS2BF16(2, 3, 25)
+	VMOVDQU32 Z24, 0(R9)
+	VMOVDQU32 Z25, 64(R9)
+
+	ADDQ R11, R8
+	ADDQ DI, R9
+	DECQ R13
+	JMP rem_rows_bf16s
+
+done_bf16s:
+	VZEROUPPER
+	RET
