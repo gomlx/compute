@@ -192,7 +192,12 @@ func (c *convNode) Recompute(backend *gobackend.Backend, resolvedNodes []*goback
 		inputShape = concatShape
 	}
 	kernelShape := resolvedNodes[originalNode.Inputs[1].Index].Shape
-	outputShape, err := shapeinference.ConvGeneral(inputShape, kernelShape, c.axes, c.strides, c.paddings, c.inputDilations, c.kernelDilations, c.channelGroupCount, c.batchGroupCount)
+	inferKernelShape := kernelShape
+	if inputShape.DType.IsHalfPrecision() && kernelShape.DType == dtypes.Float32 {
+		inferKernelShape = kernelShape.Clone()
+		inferKernelShape.DType = inputShape.DType
+	}
+	outputShape, err := shapeinference.ConvGeneral(inputShape, inferKernelShape, c.axes, c.strides, c.paddings, c.inputDilations, c.kernelDilations, c.channelGroupCount, c.batchGroupCount)
 	if err != nil {
 		return nil, err
 	}

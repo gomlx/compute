@@ -141,10 +141,21 @@ const (
 	// Parameters in [ActivationConfig]:
 	//   - Beta: sharpness multiplier (> 0). Defaults to 1.0 when 0.
 	ActivationSoftplus
+
+	// ActivationRelu2 (also known as Squared ReLU) computes the squared Rectified Linear Unit activation:
+	//
+	//	y = max(x, 0)^2
+	//
+	// Introduced in "Primer: Searching for Efficient Transformers for Language Modeling"
+	// (David R. So et al., NeurIPS 2021), https://arxiv.org/abs/2109.08668.
+	ActivationRelu2
 )
 
 // ActivationSwish is an alias for ActivationSilu.
 const ActivationSwish = ActivationSilu
+
+// ActivationSquaredRelu is an alias for ActivationRelu2.
+const ActivationSquaredRelu = ActivationRelu2
 
 // VJPRequiresInput indicates whether the VJP of the activation requires the forward input `x`
 // when the forward output `y` is already available.
@@ -166,6 +177,7 @@ const ActivationSwish = ActivationSilu
 //   - ActivationLeakyRelu: dy/dx = 1 if y >= 0 else 0.3 (since alpha=0.3 > 0 preserves sign).
 //   - ActivationSelu: dy/dx = scale if y > 0 else y + scale*alpha.
 //   - ActivationTanh: dy/dx = 1 - y^2.
+//   - ActivationRelu2: dy/dx = 2 * sqrt(y) if y > 0 else 0 (since y = x^2 > 0 <=> x > 0).
 //   - ActivationSilu, ActivationHardSwish, ActivationGelu, ActivationGeluApproximate,
 //     ActivationSwiGLU, ActivationSoftplus:
 //     require x for the derivative computation.
@@ -177,7 +189,8 @@ func (a ActivationType) VJPRequiresInput() bool {
 		ActivationHardSigmoid,
 		ActivationLeakyRelu,
 		ActivationSelu,
-		ActivationTanh:
+		ActivationTanh,
+		ActivationRelu2:
 		return false
 	default:
 		return true
@@ -189,10 +202,10 @@ func (a ActivationType) VJPRequiresInput() bool {
 // Only Type is required. Optional parameter fields are shared across activation types and
 // interpreted according to Type (zero values select each activation's standard default):
 //
-//   - ActivationNone, ActivationRelu, ActivationSigmoid, ActivationHardSigmoid,
-//     ActivationLeakyRelu (fixed negative slope 0.3), ActivationSelu (fixed alpha/scale),
-//     ActivationSilu (ActivationSwish), ActivationHardSwish, ActivationTanh,
-//     ActivationGelu, ActivationGeluApproximate, ActivationSwiGLU:
+//   - ActivationNone, ActivationRelu, ActivationRelu2 (ActivationSquaredRelu),
+//     ActivationSigmoid, ActivationHardSigmoid, ActivationLeakyRelu (fixed negative slope 0.3),
+//     ActivationSelu (fixed alpha/scale), ActivationSilu (ActivationSwish), ActivationHardSwish,
+//     ActivationTanh, ActivationGelu, ActivationGeluApproximate, ActivationSwiGLU:
 //     no extra parameters (all optional fields are ignored and should be left as 0).
 //   - ActivationSoftplus:
 //     uses Beta as the sharpness multiplier in y = (1/beta) * log(1 + exp(beta * x))

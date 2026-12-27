@@ -143,3 +143,150 @@ func TestFoldedConstantSubgraphCaching(t *testing.T) {
 
 	exec.Finalize()
 }
+
+func TestFoldedConstantPureDenseMultiFrontier(t *testing.T) {
+	b, err := gobackend.New("")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	defer b.Finalize()
+
+	builder := b.Builder("test_folded_dense_multi_frontier")
+	fn := builder.Main()
+
+	// Mimic a looped transformer conditioning DAG:
+	//   c0 [1, 4] -> FusedDense(w0 [4, 4]) -> shared cond [1, 4]
+	//     -> FusedDense(wGamma [8, 4], bGamma [8]) -> scale [1, 8]
+	//     -> FusedDense(wBeta  [8, 4], bBeta  [8]) -> shift [1, 8]
+	//   out = x * scale + shift
+	c0, err := fn.Constant([]float32{1, 2, -1, 0.5}, 1, 4)
+	if err != nil {
+		t.Fatalf("Constant c0: %+v", err)
+	}
+	w0Data := []float32{
+		1, 0, 0, 0,
+		0, 1, 0, 0,
+		0, 0, 1, 0,
+		0, 0, 0, 2,
+	}
+	w0, err := fn.Constant(w0Data, 4, 4)
+	if err != nil {
+		t.Fatalf("Constant w0: %+v", err)
+	}
+	denseCfg := compute.DenseConfig{WeightLayout: compute.DenseLayoutOutputsInput}
+	cond, err := fn.FusedDense(c0, w0, nil, denseCfg) // [1, 4] = [1, 2, -1, 1]
+	if err != nil {
+		t.Fatalf("FusedDense cond: %+v", err)
+	}
+
+	wGammaData := make([]float32, 8*4)
+	wBetaData := make([]float32, 8*4)
+	bGammaData := make([]float32, 8)
+	bBetaData := make([]float32, 8)
+	for o := range 8 {
+		wGammaData[o*4+(o%4)] = 1.0
+		wBetaData[o*4+((o+1)%4)] = 0.5
+		bGammaData[o] = 1.0
+		bBetaData[o] = float32(o) * 0.25
+	}
+	wGamma, err := fn.Constant(wGammaData, 8, 4)
+	if err != nil {
+		t.Fatalf("Constant wGamma: %+v", err)
+	}
+	bGamma, err := fn.Constant(bGammaData, 8)
+	if err != nil {
+		t.Fatalf("Constant bGamma: %+v", err)
+	}
+	wBeta, err := fn.Constant(wBetaData, 8, 4)
+	if err != nil {
+		t.Fatalf("Constant wBeta: %+v", err)
+	}
+	bBeta, err := fn.Constant(bBetaData, 8)
+	if err != nil {
+		t.Fatalf("Constant bBeta: %+v", err)
+	}
+
+	scale, err := fn.FusedDense(cond, wGamma, bGamma, denseCfg) // [1, 8]
+	if err != nil {
+		t.Fatalf("FusedDense scale: %+v", err)
+	}
+	shift, err := fn.FusedDense(cond, wBeta, bBeta, denseCfg) // [1, 8]
+	if err != nil {
+		t.Fatalf("FusedDense shift: %+v", err)
+	}
+
+	x, err := fn.Parameter("x", shapes.Make(dtypes.Float32, 1, 8), nil)
+	if err != nil {
+		t.Fatalf("Parameter x: %+v", err)
+	}
+	scaled, err := fn.Mul(x, scale)
+	if err != nil {
+		t.Fatalf("Mul: %+v", err)
+	}
+	out, err := fn.Add(scaled, shift)
+	if err != nil {
+		t.Fatalf("Add: %+v", err)
+	}
+	if err := fn.Return([]compute.Value{out}, nil); err != nil {
+		t.Fatalf("Return: %+v", err)
+	}
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+
+	condVals := []float32{1, 2, -1, 1}
+	wantScale := make([]float32, 8)
+	wantShift := make([]float32, 8)
+	for o := range 8 {
+		wantScale[o] = condVals[o%4] + 1.0
+		wantShift[o] = 0.5*condVals[(o+1)%4] + float32(o)*0.25
+	}
+
+	const numGoroutines = 8
+	const numIters = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, numGoroutines)
+	for g := range numGoroutines {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for iter := range numIters {
+				inData := make([]float32, 8)
+				for i := range inData {
+					inData[i] = float32(gid*10+iter) + float32(i)*0.1
+				}
+				inBuf, err := b.BufferFromFlatData(0, inData, shapes.Make(dtypes.Float32, 1, 8))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{true}, 0)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				got := make([]float32, 8)
+				if err := outs[0].ToFlatData(got); err != nil {
+					errCh <- err
+					return
+				}
+				_ = outs[0].Finalize()
+				for i := range 8 {
+					want := inData[i]*wantScale[i] + wantShift[i]
+					if math.Abs(float64(got[i]-want)) > 1e-5 {
+						t.Errorf("got[%d]=%v, want %v", i, got[i], want)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Execute error: %+v", err)
+	}
+
+	exec.Finalize()
+}

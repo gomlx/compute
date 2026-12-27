@@ -9,6 +9,8 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	internalgb "github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/shapes"
 )
@@ -225,6 +227,7 @@ func TestConvPostOpFusion(t *testing.T) {
 		{"GeluApprox", compute.ActivationConfig{Type: compute.ActivationGeluApproximate}},
 		{"Softplus", compute.ActivationConfig{Type: compute.ActivationSoftplus}},
 		{"SoftplusBeta2_5", compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: 2.5}},
+		{"Relu2", compute.ActivationConfig{Type: compute.ActivationRelu2}},
 	} {
 		cases = append(cases, testCase{
 			name:     "Pointwise1x1_Bias_Res_" + actTC.name,
@@ -420,6 +423,204 @@ func TestConvPostOpFusion(t *testing.T) {
 				}
 			}
 			t.Logf("%s: fused cleanly, maxDiff=%.2e", tc.name, maxDiff)
+		})
+	}
+}
+
+func TestConv1DDepthwiseHalfSandwichAndSiluFusion(t *testing.T) {
+	backend, err := New("")
+	if err != nil {
+		t.Fatalf("gobackend.New: %+v", err)
+	}
+	defer backend.Finalize()
+
+	axes1DCL := compute.ConvolveAxesConfig{
+		InputBatch:           0,
+		InputSpatial:         []int{1},
+		InputChannels:        2,
+		KernelSpatial:        []int{0},
+		KernelInputChannels:  1,
+		KernelOutputChannels: 2,
+		OutputBatch:          0,
+		OutputSpatial:        []int{1},
+		OutputChannels:       2,
+	}
+
+	rng := rand.New(rand.NewPCG(2026, 1227))
+	randF32 := func(n int, scale float32) []float32 {
+		s := make([]float32, n)
+		for i := range s {
+			s[i] = (rng.Float32()*2 - 1) * scale
+		}
+		return s
+	}
+
+	type testCase struct {
+		name     string
+		dtype    dtypes.DType
+		B, S, C  int
+		K        int
+		padLeft  int
+		actCfg   compute.ActivationConfig
+		dynamicS bool
+	}
+	cases := []testCase{
+		{"BF16_K4_C73_Silu_Unpadded", dtypes.BFloat16, 2, 17, 73, 4, 0, compute.ActivationConfig{Type: compute.ActivationSilu}, false},
+		{"BF16_K4_C128_Silu_PadLeft3_Dynamic", dtypes.BFloat16, 1, 25, 128, 4, 3, compute.ActivationConfig{Type: compute.ActivationSilu}, true},
+		{"BF16_K4_C67_None_PadLeft3", dtypes.BFloat16, 1, 9, 67, 4, 3, compute.ActivationConfig{Type: compute.ActivationNone}, false},
+		{"F16_K4_C70_Silu_Unpadded", dtypes.Float16, 1, 15, 70, 4, 0, compute.ActivationConfig{Type: compute.ActivationSilu}, false},
+		{"BF16_K4_C64_Relu2_Unpadded", dtypes.BFloat16, 1, 11, 64, 4, 0, compute.ActivationConfig{Type: compute.ActivationRelu2}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inS := tc.S
+			if tc.padLeft == 0 {
+				inS = tc.S + tc.K - 1
+			}
+			inF32 := randF32(tc.B*inS*tc.C, 1.2)
+			kerF32 := randF32(tc.K*tc.C, 0.4)
+
+			var inParamShape shapes.Shape
+			if tc.dynamicS {
+				inParamShape = shapes.MakeDynamic(tc.dtype, []int{tc.B, shapes.DynamicDim, tc.C}, []string{"", "seq", ""})
+			} else {
+				inParamShape = shapes.Make(tc.dtype, tc.B, inS, tc.C)
+			}
+
+			build := func(alsoReturnConv bool) compute.Executable {
+				b := backend.Builder(tc.name)
+				f := b.Main()
+				pIn, err := f.Parameter("in", inParamShape, nil)
+				if err != nil {
+					t.Fatalf("Parameter in: %+v", err)
+				}
+				pKer, err := f.Constant(kerF32, tc.K, 1, tc.C)
+				if err != nil {
+					t.Fatalf("Constant ker: %+v", err)
+				}
+				inF, err := f.ConvertDType(pIn, dtypes.Float32)
+				if err != nil {
+					t.Fatalf("ConvertDType in->F32: %+v", err)
+				}
+				var paddings [][2]int
+				if tc.padLeft > 0 {
+					paddings = [][2]int{{tc.padLeft, 0}}
+				}
+				convV, err := f.ConvGeneral(inF, pKer, axes1DCL, []int{1}, paddings, nil, nil, tc.C, 1)
+				if err != nil {
+					t.Fatalf("ConvGeneral: %+v", err)
+				}
+				outV, err := f.ConvertDType(convV, tc.dtype)
+				if err != nil {
+					t.Fatalf("ConvertDType F32->half: %+v", err)
+				}
+				if tc.actCfg.Type != compute.ActivationNone {
+					outV, err = f.FusedActivation(outV, tc.actCfg)
+					if err != nil {
+						t.Fatalf("FusedActivation: %+v", err)
+					}
+				}
+				outs := []compute.Value{outV}
+				if alsoReturnConv {
+					outs = append(outs, convV)
+				}
+				if err := f.Return(outs, nil); err != nil {
+					t.Fatalf("Return: %+v", err)
+				}
+				exec, err := b.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				return exec
+			}
+
+			fusedExec := build(false)
+			defer fusedExec.Finalize()
+			refExec := build(true)
+			defer refExec.Finalize()
+
+			// Verify ConvertDType and FusedActivation were fused into ConvGeneral.
+			fe := fusedExec.(*internalgb.Executable).MainFuncExec()
+			for _, idx := range fe.Schedule {
+				if fe.NumUses[idx] == 0 {
+					continue
+				}
+				op := fe.Function.Nodes[idx].OpType
+				if op == compute.OpTypeConvertDType || op == compute.OpTypeFusedActivation {
+					t.Fatalf("expected %s at node %d to be fused into Conv1DDepthwise", op, idx)
+				}
+			}
+
+			concreteInShape := shapes.Make(tc.dtype, tc.B, inS, tc.C)
+			var inBuf compute.Buffer
+			if tc.dtype == dtypes.BFloat16 {
+				inHalf := make([]bfloat16.BFloat16, len(inF32))
+				for i, v := range inF32 {
+					inHalf[i] = bfloat16.FromFloat32(v)
+				}
+				inBuf, err = backend.BufferFromFlatData(0, inHalf, concreteInShape)
+			} else {
+				inHalf := make([]float16.Float16, len(inF32))
+				for i, v := range inF32 {
+					inHalf[i] = float16.FromFloat32(v)
+				}
+				inBuf, err = backend.BufferFromFlatData(0, inHalf, concreteInShape)
+			}
+			if err != nil {
+				t.Fatalf("BufferFromFlatData: %+v", err)
+			}
+			defer inBuf.Finalize()
+
+			gotOuts, err := fusedExec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatalf("fused Execute: %+v", err)
+			}
+			defer gotOuts[0].Finalize()
+
+			refOuts, err := refExec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatalf("ref Execute: %+v", err)
+			}
+			defer refOuts[0].Finalize()
+			defer refOuts[1].Finalize()
+
+			nOut := tc.B * tc.S * tc.C
+			readF32 := func(buf compute.Buffer) []float32 {
+				out := make([]float32, nOut)
+				if tc.dtype == dtypes.BFloat16 {
+					raw := make([]bfloat16.BFloat16, nOut)
+					if err := buf.ToFlatData(raw); err != nil {
+						t.Fatalf("ToFlatData: %+v", err)
+					}
+					for i, v := range raw {
+						out[i] = v.Float32()
+					}
+				} else {
+					raw := make([]float16.Float16, nOut)
+					if err := buf.ToFlatData(raw); err != nil {
+						t.Fatalf("ToFlatData: %+v", err)
+					}
+					for i, v := range raw {
+						out[i] = v.Float32()
+					}
+				}
+				return out
+			}
+			got := readF32(gotOuts[0])
+			want := readF32(refOuts[0])
+
+			tol := 2e-2
+			if tc.dtype == dtypes.Float16 {
+				tol = 5e-3
+			}
+			for i := range got {
+				diff := math.Abs(float64(got[i] - want[i]))
+				limit := tol * math.Max(1.0, math.Abs(float64(want[i])))
+				if diff > limit || math.IsNaN(float64(got[i])) {
+					t.Fatalf("idx %d: got %v, want %v (diff=%v > %v)", i, got[i], want[i], diff, limit)
+				}
+			}
 		})
 	}
 }

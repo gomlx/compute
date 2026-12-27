@@ -37,6 +37,22 @@ func TestActivationsFloat32(t *testing.T) {
 			}
 		})
 
+		t.Run("Relu2", func(t *testing.T) {
+			data := append([]float32(nil), inputs...)
+			fn := activations.Get[float32](compute.ActivationRelu2)
+			if fn == nil {
+				t.Fatal("Relu2 implementation not found")
+			}
+			fn(data)
+			for i, x := range inputs {
+				r := max(x, 0)
+				want := r * r
+				if ok, diff := testutil.IsInDelta(want, data[i], 1e-4); !ok {
+					t.Fatalf("Relu2[%d] (x=%f) mismatch: %s", i, x, diff)
+				}
+			}
+		})
+
 		t.Run("HardSwish", func(t *testing.T) {
 			data := append([]float32(nil), inputs...)
 			fn := activations.Get[float32](compute.ActivationHardSwish)

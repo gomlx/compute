@@ -28,6 +28,12 @@ func ReluFloat64SIMD(in, out []float64) { //alt:float64
 	RowPostOpReluFloat64SIMD(out, in, nil, false, 0) //alt:float64
 }
 
+//alt:float32 func Relu2Float32SIMD(in, out []float32) {
+func Relu2Float64SIMD(in, out []float64) { //alt:float64
+	//alt:float32 RowPostOpRelu2Float32SIMD(out, in, nil, false, 0)
+	RowPostOpRelu2Float64SIMD(out, in, nil, false, 0) //alt:float64
+}
+
 //alt:float32 func SigmoidFloat32SIMD(in, out []float32) {
 func SigmoidFloat64SIMD(in, out []float64) { //alt:float64
 	//alt:float32 RowPostOpSigmoidFloat32SIMD(out, in, nil, false, 0)
@@ -157,6 +163,57 @@ func vjpReluFloat64SIMD(y, x, dOutput, dx []float64) { //alt:float64
 		vDOut, _ := simdmath.LoadFloat64sPart(dOutput[i:]) //alt:float64
 		mask := vRef.Greater(vZero)
 		vDOut.IfElse(mask, vZero).StorePart(dx[i:])
+	}
+}
+
+// vjpRelu2Float32SIMD computes the Squared ReLU (Relu2) VJP:
+// dx = dOutput * 2 * max(x, 0) when x is provided, or dOutput * 2 * sqrt(y) for y > 0 else 0.
+// vjpRelu2Float64SIMD computes the Squared ReLU (Relu2) VJP: //alt:float64
+// dx = dOutput * 2 * max(x, 0) when x is provided, or dOutput * 2 * sqrt(y) for y > 0 else 0. //alt:float64
+//
+//alt:float32 func vjpRelu2Float32SIMD(y, x, dOutput, dx []float32) {
+func vjpRelu2Float64SIMD(y, x, dOutput, dx []float64) { //alt:float64
+	//alt:float32 vZero := simd.BroadcastFloat32s(0)
+	vZero := simd.BroadcastFloat64s(0) //alt:float64
+	vLen := vZero.Len()
+	if len(x) > 0 {
+		i := 0
+		for ; i+vLen <= len(dOutput); i += vLen {
+			//alt:float32 vX := simd.LoadFloat32s(x[i:])
+			vX := simd.LoadFloat64s(x[i:]) //alt:float64
+			//alt:float32 vDOut := simd.LoadFloat32s(dOutput[i:])
+			vDOut := simd.LoadFloat64s(dOutput[i:]) //alt:float64
+			mask := vX.Greater(vZero)
+			vDOut.Mul(vX.Add(vX)).IfElse(mask, vZero).Store(dx[i:])
+		}
+		if i < len(dOutput) {
+			//alt:float32 vX, _ := simdmath.LoadFloat32sPart(x[i:])
+			vX, _ := simdmath.LoadFloat64sPart(x[i:]) //alt:float64
+			//alt:float32 vDOut, _ := simdmath.LoadFloat32sPart(dOutput[i:])
+			vDOut, _ := simdmath.LoadFloat64sPart(dOutput[i:]) //alt:float64
+			mask := vX.Greater(vZero)
+			vDOut.Mul(vX.Add(vX)).IfElse(mask, vZero).StorePart(dx[i:])
+		}
+		return
+	}
+	i := 0
+	for ; i+vLen <= len(dOutput); i += vLen {
+		//alt:float32 vY := simd.LoadFloat32s(y[i:])
+		vY := simd.LoadFloat64s(y[i:]) //alt:float64
+		//alt:float32 vDOut := simd.LoadFloat32s(dOutput[i:])
+		vDOut := simd.LoadFloat64s(dOutput[i:]) //alt:float64
+		mask := vY.Greater(vZero)
+		vRoot := vY.Max(vZero).Sqrt()
+		vDOut.Mul(vRoot.Add(vRoot)).IfElse(mask, vZero).Store(dx[i:])
+	}
+	if i < len(dOutput) {
+		//alt:float32 vY, _ := simdmath.LoadFloat32sPart(y[i:])
+		vY, _ := simdmath.LoadFloat64sPart(y[i:]) //alt:float64
+		//alt:float32 vDOut, _ := simdmath.LoadFloat32sPart(dOutput[i:])
+		vDOut, _ := simdmath.LoadFloat64sPart(dOutput[i:]) //alt:float64
+		mask := vY.Greater(vZero)
+		vRoot := vY.Max(vZero).Sqrt()
+		vDOut.Mul(vRoot.Add(vRoot)).IfElse(mask, vZero).StorePart(dx[i:])
 	}
 }
 

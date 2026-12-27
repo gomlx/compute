@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"unsafe"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/dot/matmul"
@@ -29,12 +30,39 @@ func avx512DirectLHS6x32BFloat16BF16Asm(
 	accumulate bool,
 )
 
+// directBF16ActMode selects an in-register activation fused into avx512DirectLHS6x64ToBF16Asm.
+const (
+	directBF16ActNone  uint8 = 0
+	directBF16ActRelu  uint8 = 1
+	directBF16ActRelu2 uint8 = 2
+)
+
+// directBF16FusableActMode returns (actMode, true) if epilogue can be fused directly into
+// avx512DirectLHS6x64ToBF16Asm without a separate ApplyEpilogueLocalTile + Float32ToBFloat16Tile pass.
+func directBF16FusableActMode(ep matmul.Epilogue[float32]) (uint8, bool) {
+	if !ep.HasValueWork() {
+		return directBF16ActNone, true
+	}
+	if ep.HasNonActivationWork() {
+		return 0, false
+	}
+	switch ep.ActivationType {
+	case compute.ActivationRelu:
+		return directBF16ActRelu, true
+	case compute.ActivationRelu2:
+		return directBF16ActRelu2, true
+	default:
+		return 0, false
+	}
+}
+
 //go:noescape
 func avx512DirectLHS6x64ToBF16Asm(
 	lhsPtr, rhs0Ptr, rhs1Ptr, accumPtr, gatePtr, bf16OutPtr unsafe.Pointer,
 	lhsStrideBytes, accumStrideBytes, bf16OutStrideBytes uintptr,
 	kWidth, numRows int,
 	accumulate bool,
+	actMode uint8,
 )
 
 // avx512DirectBF16SubK is the inner K-tile width used by the 6x64 direct-LHS kernel
@@ -155,6 +183,7 @@ func avx512LargeNTiledCachedRHSBFloat16Direct(
 	lhsBase := unsafe.Pointer(unsafe.SliceData(lhs))
 	lhsStrideBytes := uintptr(contractingSize * 2)
 	hasEpilogue := epilogue.HasValueWork()
+	directActMode, canFuseDirectAct := directBF16FusableActMode(epilogue)
 	directStore := epilogue.DirectTileStore
 	directBF16Out, hasDirectBF16 := epilogue.DirectOut.([]bfloat16.BFloat16)
 	var directBF16Base unsafe.Pointer
@@ -196,7 +225,7 @@ func avx512LargeNTiledCachedRHSBFloat16Direct(
 				outStrideBytes := uintptr(wCols * 4)
 				cpIdx := blk.stripStart / stripsPerColPanel
 				stripInPanel := blk.stripStart % stripsPerColPanel
-				fusedBF16Store := hasDirectBF16 && !hasEpilogue && blk.stripCount == 2 && blk.validCols == 64
+				fusedBF16Store := hasDirectBF16 && canFuseDirectAct && blk.stripCount == 2 && blk.validCols == 64
 
 				for kp := range numKPanels {
 					kStart := kp * params.PanelContractingSize
@@ -220,7 +249,7 @@ func avx512LargeNTiledCachedRHSBFloat16Direct(
 								avx512DirectLHS6x64ToBF16Asm(
 									lPtr, r0Ptr, r1Ptr, accumPtr, nil, bf16Ptr,
 									lhsStrideBytes, outStrideBytes, bf16OutStrideBytes,
-									sk, mSubCount, acc,
+									sk, mSubCount, acc, directActMode,
 								)
 							} else {
 								avx512DirectLHS6x64BFloat16BF16Asm(
@@ -408,7 +437,7 @@ func avx512LargeGatedMultiBFloat16Direct(
 									unsafe.Add(rhs1Base, s1Off+subOff),
 									acc1Ptr, acc0Ptr, bf16Ptr,
 									lhsStrideBytes, outStrideBytes, bf16OutStrideBytes,
-									sk, mSubCount, acc,
+									sk, mSubCount, acc, directBF16ActNone,
 								)
 							} else {
 								avx512DirectLHS6x64BFloat16BF16Asm(
@@ -588,8 +617,9 @@ func avx512LargeMultiBFloat16Direct(
 				cpIdx := blk.stripStart / stripsPerColPanel
 				stripInPanel := blk.stripStart % stripsPerColPanel
 				hasValEp := t.Epilogue.HasValueWork()
+				directActMode, canFuseDirectAct := directBF16FusableActMode(t.Epilogue)
 				directBF16Out, hasDirectBF16 := t.Epilogue.DirectOut.([]bfloat16.BFloat16)
-				fusedBF16Store := hasDirectBF16 && len(directBF16Out) > 0 && !hasValEp && blk.stripCount == 2 && blk.validCols == 64
+				fusedBF16Store := hasDirectBF16 && len(directBF16Out) > 0 && canFuseDirectAct && blk.stripCount == 2 && blk.validCols == 64
 
 				for kp := range numKPanels {
 					kStart := kp * params.PanelContractingSize
@@ -615,7 +645,7 @@ func avx512LargeMultiBFloat16Direct(
 									unsafe.Add(rhsBase, r1Base+uintptr(subK*32*2)),
 									accumPtr, nil, bf16Ptr,
 									lhsStrideBytes, outStrideBytes, bf16Stride,
-									sk, mSubCount, acc,
+									sk, mSubCount, acc, directActMode,
 								)
 							} else {
 								avx512DirectLHS6x64BFloat16BF16Asm(

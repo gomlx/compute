@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/dot"
 	"github.com/gomlx/compute/internal/gobackend/scheduler"
@@ -31,12 +33,15 @@ const (
 
 // Vector helpers for the chunkwise WY path, upgraded to portable SIMD in linear_attention_simd.go.
 var (
-	unitLowerTriSolveF32Fn  = unitLowerTriSolveF32Scalar
-	subSliceF32Fn           = subSliceF32Scalar
-	addSliceF32Fn           = addSliceF32Scalar
-	scaleAddSliceF32Fn      = scaleAddSliceF32Scalar
-	scaleCopySliceF32Fn     = scaleCopySliceF32Scalar
-	scaleRowMulAddMatF32Fn  = scaleRowMulAddMatF32Scalar
+	unitLowerTriSolveF32Fn = unitLowerTriSolveF32Scalar
+	subSliceF32Fn          = subSliceF32Scalar
+	addSliceF32Fn          = addSliceF32Scalar
+	scaleAddSliceF32Fn     = scaleAddSliceF32Scalar
+	scaleCopySliceF32Fn    = scaleCopySliceF32Scalar
+	scaleRowMulAddMatF32Fn = scaleRowMulAddMatF32Scalar
+	scaleRowAOnlyF32Fn     = scaleRowAOnlyF32Scalar
+	scaleRowLOnlyF32Fn     = scaleRowLOnlyF32Scalar
+	expAndInvF32Fn         = expAndInvF32Scalar
 )
 
 var (
@@ -56,26 +61,28 @@ func getLinearAttnInlineBackend() *gobackend.Backend {
 }
 
 type linearAttnChunkF32Scratch struct {
-	qChunk   []float32 // [C * headKDim]
-	kChunk   []float32 // [C * headKDim]
-	rawQK    []float32 // [C * C]
-	rawKK    []float32 // [C * C]
-	attnA    []float32 // [C * C]
-	utL      []float32 // [C * C]
-	uMat     []float32 // [C * headVDim]
-	wMat     []float32 // [C * headKDim]
-	qDec     []float32 // [C * headKDim]
-	kDecT    []float32 // [headKDim * C]
-	wsMat    []float32 // [C * headVDim]
-	oInter   []float32 // [C * headVDim]
-	oIntra   []float32 // [C * headVDim]
+	qChunk      []float32 // [C * headKDim]
+	qCompact    []float32 // [nNZ * headKDim] (sparse-Q fast path)
+	qNonZero    []int     // [C] indices of non-zero Q rows in chunk
+	kChunk      []float32 // [C * headKDim]
+	rawQK       []float32 // [C * C] or [nNZ * C]
+	rawKK       []float32 // [C * C]
+	attnA       []float32 // [C * C] or [nNZ * C]
+	utL         []float32 // [C * C]
+	uMat        []float32 // [C * headVDim]
+	wMat        []float32 // [C * headKDim]
+	qDec        []float32 // [C * headKDim] or [nNZ * headKDim]
+	kDecT       []float32 // [headKDim * C]
+	wsMat       []float32 // [C * headVDim]
+	oInter      []float32 // [C * headVDim] or [nNZ * headVDim]
+	oIntra      []float32 // [C * headVDim] or [nNZ * headVDim]
 	deltaS      []float32 // [headKDim * headVDim]
 	state       []float32 // [headKDim * headVDim]
-	extraStates [3][]float32
+	extraStates [][]float32
 	cumG        []float32 // [C]
-	expG     []float32 // [C]
-	invExpG  []float32 // [C]
-	beta     []float32 // [C]
+	expG        []float32 // [C]
+	invExpG     []float32 // [C]
+	beta        []float32 // [C]
 }
 
 var linearAttnChunkF32ScratchPool = sync.Pool{
@@ -140,6 +147,65 @@ func scaleRowMulAddMatF32Scalar(aRow, lRow, qkRow, kkRow, invExpG []float32, exp
 	aRow[i] = qkRow[i]
 }
 
+func scaleRowAOnlyF32Scalar(aRow, qkRow, invExpG []float32, expGi float32, i int) {
+	for j := range i {
+		aRow[j] = qkRow[j] * (expGi * invExpG[j])
+	}
+	aRow[i] = qkRow[i]
+}
+
+func scaleRowLOnlyF32Scalar(lRow, kkRow, invExpG []float32, bExp float32, i int) {
+	for j := range i {
+		lRow[j] = kkRow[j] * (bExp * invExpG[j])
+	}
+}
+
+func expAndInvF32Scalar(expOut, invOut, in []float32) {
+	for i, g := range in {
+		eg := float32(math.Exp(float64(g)))
+		expOut[i] = eg
+		invOut[i] = 1.0 / eg
+	}
+}
+
+func transposeF32Blocked(dst, src []float32, rows, cols int) {
+	const blk = 8
+	for r0 := 0; r0 < rows; r0 += blk {
+		rEnd := min(r0+blk, rows)
+		for c0 := 0; c0 < cols; c0 += blk {
+			cEnd := min(c0+blk, cols)
+			for r := r0; r < rEnd; r++ {
+				srcRow := src[r*cols:]
+				for c := c0; c < cEnd; c++ {
+					dst[c*rows+r] = srcRow[c]
+				}
+			}
+		}
+	}
+}
+
+func isAllZeroF32(s []float32) bool {
+	for _, v := range s {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func clearBufSlice(buf *gobackend.Buffer, off, n int) {
+	switch buf.RawShape.DType {
+	case dtypes.Float32:
+		clear(buf.Flat.([]float32)[off : off+n])
+	case dtypes.BFloat16:
+		clear(buf.Flat.([]bfloat16.BFloat16)[off : off+n])
+	case dtypes.Float16:
+		clear(buf.Flat.([]float16.Float16)[off : off+n])
+	case dtypes.Float64:
+		clear(buf.Flat.([]float64)[off : off+n])
+	}
+}
+
 // execFusedLinearAttentionChunkedF32 executes scalar-decay / no-decay FusedLinearAttention
 // using the chunkwise WY representation backed by existing matmul implementations
 // (AVX-512, AVX2, ARM64 NEON, Apple SME, or NoSIMD).
@@ -187,7 +253,49 @@ func execFusedLinearAttentionChunkedF32(
 		chunkSize = seqLen
 	}
 
-	// runVHeadChunk processes chunk [tStart, tStart+c) for value head (b, h) using
+	// prepareChunkQK prepares Q, K, Q@K^T, (when hasBeta) K@K^T, and (when needKTranspose)
+	// K^T [Dk, c] for chunk [tStart, tStart+c) of key head (b, hk).
+	// When >= 25% of Q rows are identically zero (e.g., Gated Delta Product with m >= 2 Householder
+	// sub-steps per token), compacts the non-zero Q rows into sc.qCompact so Q@K^T, A scaling,
+	// Q_dec@S, and A@U skip all zero-Q rows with bit-for-bit identical output.
+	prepareChunkQK := func(sc *linearAttnChunkF32Scratch, b, hk, tStart, c int, needKTranspose bool) (sparseQ bool, qNonZero []int) {
+		prepareQKBlockF32(
+			sc.qChunk, sc.kChunk, qBuf, kBuf,
+			b, hk, seqLen, tStart, c, numKHeads, headKDim,
+			isBSHD, data.useQKL2Norm, scaleF32, conv,
+		)
+		qNonZero = sc.qNonZero[:0]
+		for i := range c {
+			if !isAllZeroF32(sc.qChunk[i*headKDim : (i+1)*headKDim]) {
+				qNonZero = append(qNonZero, i)
+			}
+		}
+		sc.qNonZero = qNonZero
+		sparseQ = len(qNonZero)*4 <= c*3
+		if sparseQ {
+			nNZ := len(qNonZero)
+			if nNZ > 0 {
+				for r, origI := range qNonZero {
+					copy(
+						sc.qCompact[r*headKDim:(r+1)*headKDim],
+						sc.qChunk[origI*headKDim:(origI+1)*headKDim],
+					)
+				}
+				matmulT(inlineBackend, dot.LayoutTransposed, sc.qCompact[:nNZ*headKDim], sc.kChunk[:c*headKDim], 1, nNZ, c, headKDim, sc.rawQK[:nNZ*c], nil)
+			}
+		} else {
+			matmulT(inlineBackend, dot.LayoutTransposed, sc.qChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawQK[:c*c], nil)
+		}
+		if hasBeta {
+			matmulT(inlineBackend, dot.LayoutTransposed, sc.kChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawKK[:c*c], nil)
+		}
+		if needKTranspose {
+			transposeF32Blocked(sc.kDecT[:headKDim*c], sc.kChunk[:c*headKDim], c, headKDim)
+		}
+		return sparseQ, qNonZero
+	}
+
+	// processVHeadChunk processes chunk [tStart, tStart+c) for value head (b, h) using
 	// already-prepared Q, K, rawQK, and rawKK from the key-head group.
 	// Returns false only if an extreme positive log-decay triggers fallback for this head.
 	processVHeadChunk := func(
@@ -195,6 +303,8 @@ func execFusedLinearAttentionChunkedF32(
 		b, h, tStart, c int,
 		isFirstChunk, isLastChunk bool,
 		hasState, needNextState bool,
+		sparseQ bool,
+		qNonZero []int,
 	) bool {
 		// 1. Read g (cumulative sum) and beta for this chunk.
 		var gbBase, gbStride int
@@ -231,77 +341,149 @@ func execFusedLinearAttentionChunkedF32(
 			}
 		}
 
-		// 2. Build causal intra-chunk attention A[c, c] (and strictly lower L[c, c] if hasBeta).
-		attnA := sc.attnA[:c*c]
+		// 2. Build causal intra-chunk attention A (and strictly lower L[c, c] if hasBeta).
 		var utL []float32
-		if hasBeta {
-			utL = sc.utL[:c*c]
-		}
-		rawQK := sc.rawQK[:c*c]
 		var rawKK []float32
 		if hasBeta {
+			utL = sc.utL[:c*c]
 			rawKK = sc.rawKK[:c*c]
 		}
 
-		fastExp := hasG && minG >= -40
+		// fastExp uses exp(cumG[i]) and 1/exp(cumG[i]) directly when all cumG values lie in
+		// [-80, 40], well within float32 normal range (exp(-80) ~= 1.8e-35, 1/exp(-80) ~= 5.5e34).
+		fastExp := hasG && minG >= -80
 		if fastExp {
-			for i := range c {
-				eg := float32(math.Exp(float64(sc.cumG[i])))
-				sc.expG[i] = eg
-				sc.invExpG[i] = 1.0 / eg
-			}
+			expAndInvF32Fn(sc.expG[:c], sc.invExpG[:c], sc.cumG[:c])
 		}
 
-		if !hasG {
-			for i := range c {
-				aRow := attnA[i*c : (i+1)*c]
-				qkRow := rawQK[i*c : (i+1)*c]
-				copy(aRow[:i+1], qkRow[:i+1])
-				clear(aRow[i+1:])
-				if hasBeta {
-					lRow := utL[i*c : (i+1)*c]
-					kkRow := rawKK[i*c : (i+1)*c]
-					bi := sc.beta[i]
-					scaleCopySliceF32Fn(lRow[:i], kkRow[:i], bi)
+		nNZ := len(qNonZero)
+		var attnA []float32
+		if sparseQ {
+			// Build strictly lower L[c, c] for all rows when hasBeta, and causal A[nNZ, c]
+			// only for non-zero Q rows.
+			if hasBeta {
+				if !hasG {
+					for i := 1; i < c; i++ {
+						scaleCopySliceF32Fn(utL[i*c:i*c+i], rawKK[i*c:i*c+i], sc.beta[i])
+					}
+				} else if fastExp {
+					for i := 1; i < c; i++ {
+						scaleRowLOnlyF32Fn(utL[i*c:(i+1)*c], rawKK[i*c:(i+1)*c], sc.invExpG, sc.beta[i]*sc.expG[i], i)
+					}
+				} else {
+					for i := 1; i < c; i++ {
+						lRow := utL[i*c : (i+1)*c]
+						kkRow := rawKK[i*c : (i+1)*c]
+						gi := sc.cumG[i]
+						bi := sc.beta[i]
+						for j := range i {
+							diff := gi - sc.cumG[j]
+							if diff < -88 {
+								lRow[j] = 0
+							} else {
+								lRow[j] = bi * kkRow[j] * float32(math.Exp(float64(diff)))
+							}
+						}
+					}
 				}
 			}
-		} else if fastExp {
-			for i := range c {
-				aRow := attnA[i*c : (i+1)*c]
-				qkRow := rawQK[i*c : (i+1)*c]
-				var lRow, kkRow []float32
-				var bi float32
-				if hasBeta {
-					lRow = utL[i*c : (i+1)*c]
-					kkRow = rawKK[i*c : (i+1)*c]
-					bi = sc.beta[i]
+			if nNZ > 0 {
+				attnA = sc.attnA[:nNZ*c]
+				rawQK := sc.rawQK[:nNZ*c]
+				if !hasG {
+					for r, origI := range qNonZero {
+						aRow := attnA[r*c : (r+1)*c]
+						qkRow := rawQK[r*c : (r+1)*c]
+						copy(aRow[:origI+1], qkRow[:origI+1])
+						clear(aRow[origI+1:])
+					}
+				} else if fastExp {
+					for r, origI := range qNonZero {
+						aRow := attnA[r*c : (r+1)*c]
+						qkRow := rawQK[r*c : (r+1)*c]
+						scaleRowAOnlyF32Fn(aRow, qkRow, sc.invExpG, sc.expG[origI], origI)
+						clear(aRow[origI+1:])
+					}
+				} else {
+					for r, origI := range qNonZero {
+						aRow := attnA[r*c : (r+1)*c]
+						qkRow := rawQK[r*c : (r+1)*c]
+						gi := sc.cumG[origI]
+						for j := range origI {
+							diff := gi - sc.cumG[j]
+							if diff < -88 {
+								aRow[j] = 0
+							} else {
+								aRow[j] = qkRow[j] * float32(math.Exp(float64(diff)))
+							}
+						}
+						aRow[origI] = qkRow[origI]
+						clear(aRow[origI+1:])
+					}
 				}
-				scaleRowMulAddMatF32Fn(aRow, lRow, qkRow, kkRow, sc.invExpG, sc.expG[i], bi, i, hasBeta)
-				clear(aRow[i+1:])
 			}
 		} else {
-			for i := range c {
-				aRow := attnA[i*c : (i+1)*c]
-				qkRow := rawQK[i*c : (i+1)*c]
-				gi := sc.cumG[i]
-				if hasBeta {
-					lRow := utL[i*c : (i+1)*c]
-					kkRow := rawKK[i*c : (i+1)*c]
-					bi := sc.beta[i]
-					for j := range i {
-						d := float32(math.Exp(float64(gi - sc.cumG[j])))
-						aRow[j] = qkRow[j] * d
-						lRow[j] = bi * kkRow[j] * d
+			attnA = sc.attnA[:c*c]
+			rawQK := sc.rawQK[:c*c]
+			if !hasG {
+				for i := range c {
+					aRow := attnA[i*c : (i+1)*c]
+					qkRow := rawQK[i*c : (i+1)*c]
+					copy(aRow[:i+1], qkRow[:i+1])
+					clear(aRow[i+1:])
+					if hasBeta {
+						lRow := utL[i*c : (i+1)*c]
+						kkRow := rawKK[i*c : (i+1)*c]
+						bi := sc.beta[i]
+						scaleCopySliceF32Fn(lRow[:i], kkRow[:i], bi)
 					}
-					aRow[i] = qkRow[i]
-				} else {
-					for j := range i {
-						d := float32(math.Exp(float64(gi - sc.cumG[j])))
-						aRow[j] = qkRow[j] * d
-					}
-					aRow[i] = qkRow[i]
 				}
-				clear(aRow[i+1:])
+			} else if fastExp {
+				for i := range c {
+					aRow := attnA[i*c : (i+1)*c]
+					qkRow := rawQK[i*c : (i+1)*c]
+					var lRow, kkRow []float32
+					var bi float32
+					if hasBeta {
+						lRow = utL[i*c : (i+1)*c]
+						kkRow = rawKK[i*c : (i+1)*c]
+						bi = sc.beta[i]
+					}
+					scaleRowMulAddMatF32Fn(aRow, lRow, qkRow, kkRow, sc.invExpG, sc.expG[i], bi, i, hasBeta)
+					clear(aRow[i+1:])
+				}
+			} else {
+				for i := range c {
+					aRow := attnA[i*c : (i+1)*c]
+					qkRow := rawQK[i*c : (i+1)*c]
+					gi := sc.cumG[i]
+					if hasBeta {
+						lRow := utL[i*c : (i+1)*c]
+						kkRow := rawKK[i*c : (i+1)*c]
+						bi := sc.beta[i]
+						for j := range i {
+							diff := gi - sc.cumG[j]
+							var d float32
+							if diff >= -88 {
+								d = float32(math.Exp(float64(diff)))
+							}
+							aRow[j] = qkRow[j] * d
+							lRow[j] = bi * kkRow[j] * d
+						}
+						aRow[i] = qkRow[i]
+					} else {
+						for j := range i {
+							diff := gi - sc.cumG[j]
+							var d float32
+							if diff >= -88 {
+								d = float32(math.Exp(float64(diff)))
+							}
+							aRow[j] = qkRow[j] * d
+						}
+						aRow[i] = qkRow[i]
+					}
+					clear(aRow[i+1:])
+				}
 			}
 		}
 
@@ -362,82 +544,126 @@ func execFusedLinearAttentionChunkedF32(
 				subSliceF32Fn(uMat, wsMat)
 			}
 
-			// O_inter = Q_dec @ S: [c, Dk] @ [Dk, Dv] -> [c, Dv]
-			qSrc := sc.qChunk[:c*headKDim]
-			if hasG {
-				qDec := sc.qDec[:c*headKDim]
+			// O_inter = Q_dec @ S
+			if sparseQ {
+				if nNZ > 0 {
+					qSrc := sc.qCompact[:nNZ*headKDim]
+					if hasG {
+						qDec := sc.qDec[:nNZ*headKDim]
+						for r, origI := range qNonZero {
+							var eg float32
+							if fastExp {
+								eg = sc.expG[origI]
+							} else {
+								eg = float32(math.Exp(float64(sc.cumG[origI])))
+							}
+							scaleCopySliceF32Fn(
+								qDec[r*headKDim:(r+1)*headKDim],
+								qSrc[r*headKDim:(r+1)*headKDim],
+								eg,
+							)
+						}
+						qSrc = qDec
+					}
+					oInter := sc.oInter[:nNZ*headVDim]
+					matmulNT(inlineBackend, dot.LayoutNonTransposed, qSrc, sc.state, 1, nNZ, headVDim, headKDim, oInter, nil)
+				}
+			} else {
+				qSrc := sc.qChunk[:c*headKDim]
+				if hasG {
+					qDec := sc.qDec[:c*headKDim]
+					for i := range c {
+						var eg float32
+						if fastExp {
+							eg = sc.expG[i]
+						} else {
+							eg = float32(math.Exp(float64(sc.cumG[i])))
+						}
+						scaleCopySliceF32Fn(
+							qDec[i*headKDim:(i+1)*headKDim],
+							qSrc[i*headKDim:(i+1)*headKDim],
+							eg,
+						)
+					}
+					qSrc = qDec
+				}
+				oInter := sc.oInter[:c*headVDim]
+				matmulNT(inlineBackend, dot.LayoutNonTransposed, qSrc, sc.state, 1, c, headVDim, headKDim, oInter, nil)
+			}
+		}
+
+		// 5. Intra-chunk output: O = O_inter + A @ U, and pack directly into outBuf.
+		if sparseQ {
+			if nNZ > 0 {
+				oIntra := sc.oIntra[:nNZ*headVDim]
+				matmulNT(inlineBackend, dot.LayoutNonTransposed, attnA, uMat, 1, nNZ, headVDim, c, oIntra, nil)
+				if hasState {
+					addSliceF32Fn(oIntra, sc.oInter[:nNZ*headVDim])
+				}
+				r := 0
 				for i := range c {
-					var eg float32
-					if fastExp {
-						eg = sc.expG[i]
+					if r < nNZ && qNonZero[r] == i {
+						copyF32ToBufSlice(outBuf, vBase+i*vStride, oIntra[r*headVDim:(r+1)*headVDim], headVDim, conv)
+						r++
 					} else {
-						eg = float32(math.Exp(float64(sc.cumG[i])))
-					}
-					scaleCopySliceF32Fn(
-						qDec[i*headKDim:(i+1)*headKDim],
-						qSrc[i*headKDim:(i+1)*headKDim],
-						eg,
-					)
-				}
-				qSrc = qDec
-			}
-			oInter := sc.oInter[:c*headVDim]
-			matmulNT(inlineBackend, dot.LayoutNonTransposed, qSrc, sc.state, 1, c, headVDim, headKDim, oInter, nil)
-		}
-
-		// 5. Intra-chunk output: O = O_inter + A @ U ([c, c] @ [c, Dv] -> [c, Dv]).
-		oIntra := sc.oIntra[:c*headVDim]
-		matmulNT(inlineBackend, dot.LayoutNonTransposed, attnA, uMat, 1, c, headVDim, c, oIntra, nil)
-		if hasState {
-			addSliceF32Fn(oIntra, sc.oInter[:c*headVDim])
-		}
-
-		// Pack O[c, Dv] directly into outBuf.
-		if isBSHD {
-			for i := range c {
-				copyF32ToBufSlice(outBuf, vBase+i*vStride, oIntra[i*headVDim:(i+1)*headVDim], headVDim, conv)
-			}
-		} else {
-			copyF32ToBufSlice(outBuf, vBase, oIntra, c*headVDim, conv)
-		}
-
-		// 6. State update (skipped completely on last chunk when !ReturnFinalState).
-		if needNextState {
-			// Build K_dec_T[Dk, c] where K_dec_T[d, i] = K[i, d] * exp(G[c-1] - G[i]).
-			kDecT := sc.kDecT[:headKDim*c]
-			if !hasG {
-				for i := range c {
-					kRow := sc.kChunk[i*headKDim : (i+1)*headKDim]
-					for d := range headKDim {
-						kDecT[d*c+i] = kRow[d]
-					}
-				}
-			} else if fastExp {
-				egLast := sc.expG[c-1]
-				for i := range c {
-					fac := egLast * sc.invExpG[i]
-					kRow := sc.kChunk[i*headKDim : (i+1)*headKDim]
-					for d := range headKDim {
-						kDecT[d*c+i] = kRow[d] * fac
+						clearBufSlice(outBuf, vBase+i*vStride, headVDim)
 					}
 				}
 			} else {
-				gLast := sc.cumG[c-1]
+				if isBSHD {
+					for i := range c {
+						clearBufSlice(outBuf, vBase+i*vStride, headVDim)
+					}
+				} else {
+					clearBufSlice(outBuf, vBase, c*headVDim)
+				}
+			}
+		} else {
+			oIntra := sc.oIntra[:c*headVDim]
+			matmulNT(inlineBackend, dot.LayoutNonTransposed, attnA, uMat, 1, c, headVDim, c, oIntra, nil)
+			if hasState {
+				addSliceF32Fn(oIntra, sc.oInter[:c*headVDim])
+			}
+			if isBSHD {
 				for i := range c {
-					fac := float32(math.Exp(float64(gLast - sc.cumG[i])))
-					kRow := sc.kChunk[i*headKDim : (i+1)*headKDim]
-					for d := range headKDim {
-						kDecT[d*c+i] = kRow[d] * fac
+					copyF32ToBufSlice(outBuf, vBase+i*vStride, oIntra[i*headVDim:(i+1)*headVDim], headVDim, conv)
+				}
+			} else {
+				copyF32ToBufSlice(outBuf, vBase, oIntra, c*headVDim, conv)
+			}
+		}
+
+		// 6. State update (skipped completely on last chunk when !ReturnFinalState).
+		// Uses K_dec^T @ U = K^T @ (fac[:, None] * U), reusing K^T (sc.kDecT) transposed once
+		// per K-head sub-group and scaling U in-place with SIMD (uMat is dead after this step).
+		if needNextState {
+			kT := sc.kDecT[:headKDim*c]
+			if hasG {
+				if fastExp {
+					egLast := sc.expG[c-1]
+					for i := range c {
+						fac := egLast * sc.invExpG[i]
+						if fac != 1.0 {
+							scaleFloat32Fn(uMat[i*headVDim:(i+1)*headVDim], fac)
+						}
+					}
+				} else {
+					gLast := sc.cumG[c-1]
+					for i := range c {
+						fac := float32(math.Exp(float64(gLast - sc.cumG[i])))
+						if fac != 1.0 {
+							scaleFloat32Fn(uMat[i*headVDim:(i+1)*headVDim], fac)
+						}
 					}
 				}
 			}
 
 			if !hasState {
 				// First chunk starting from zero state: write directly into sc.state.
-				matmulNT(inlineBackend, dot.LayoutNonTransposed, kDecT, uMat, 1, headKDim, headVDim, c, sc.state, nil)
+				matmulNT(inlineBackend, dot.LayoutNonTransposed, kT, uMat, 1, headKDim, headVDim, c, sc.state, nil)
 			} else {
 				deltaS := sc.deltaS[:headKDim*headVDim]
-				matmulNT(inlineBackend, dot.LayoutNonTransposed, kDecT, uMat, 1, headKDim, headVDim, c, deltaS, nil)
+				matmulNT(inlineBackend, dot.LayoutNonTransposed, kT, uMat, 1, headKDim, headVDim, c, deltaS, nil)
 				if !hasG {
 					addSliceF32Fn(sc.state, deltaS)
 				} else {
@@ -457,6 +683,10 @@ func execFusedLinearAttentionChunkedF32(
 
 	sizeScratch := func(sc *linearAttnChunkF32Scratch, maxC int, needStateBuf bool) {
 		sc.qChunk = growF32(sc.qChunk, maxC*headKDim)
+		sc.qCompact = growF32(sc.qCompact, maxC*headKDim)
+		if cap(sc.qNonZero) < maxC {
+			sc.qNonZero = make([]int, 0, maxC)
+		}
 		sc.kChunk = growF32(sc.kChunk, maxC*headKDim)
 		sc.rawQK = growF32(sc.rawQK, maxC*maxC)
 		sc.attnA = growF32(sc.attnA, maxC*maxC)
@@ -499,28 +729,55 @@ func execFusedLinearAttentionChunkedF32(
 	multiChunk := seqLen > chunkSize
 	needStateBuf := multiChunk || initStateBuf != nil || stateBuf != nil
 
-	runKGroupRange := func(start, end int) {
+	// Partition each K-head group into subGroups V-head slices so:
+	//   1. totalTasks = totalKGroups * subGroups >= effPar (saturating all workers even when
+	//      numKHeads < effPar, e.g. Dory2.0 numKHeads=8, numVHeads=96, headRepeat=12 -> 16 tasks of 6 V-heads).
+	//   2. Each sub-group computes Q, K, Q@K^T, K@K^T ONCE per chunk and shares it across all
+	//      V-heads in the sub-group while keeping per-V-head states L2-resident (<= 128 KiB).
+	subGroups := 1
+	if headRepeat > 1 {
+		if totalKGroups < effPar {
+			subGroups = (effPar + totalKGroups - 1) / totalKGroups
+		}
+		if multiChunk {
+			stateBytes := headKDim * headVDim * 4
+			maxStatesPerGroup := min(8, max(1, (128*1024)/max(1, stateBytes)))
+			minSubGroups := (headRepeat + maxStatesPerGroup - 1) / maxStatesPerGroup
+			if minSubGroups > subGroups {
+				subGroups = minSubGroups
+			}
+		}
+		if subGroups > headRepeat {
+			subGroups = headRepeat
+		}
+	}
+	totalTasks := totalKGroups * subGroups
+
+	runSubGroupRange := func(start, end int) {
 		sc := linearAttnChunkF32ScratchPool.Get().(*linearAttnChunkF32Scratch)
 		defer linearAttnChunkF32ScratchPool.Put(sc)
 		sizeScratch(sc, chunkSize, needStateBuf)
 
-		for gIdx := start; gIdx < end; gIdx++ {
+		var statesStack [8][]float32
+		var failedStack [8]bool
+
+		for taskIdx := start; taskIdx < end; taskIdx++ {
+			gIdx := taskIdx / subGroups
+			sgIdx := taskIdx % subGroups
 			b := gIdx / numKHeads
 			hk := gIdx % numKHeads
 
+			rStart := sgIdx * headRepeat / subGroups
+			rEnd := (sgIdx + 1) * headRepeat / subGroups
+			nR := rEnd - rStart
+			if nR <= 0 {
+				continue
+			}
+
 			if !multiChunk {
-				// Single-chunk fast path: prepare Q, K, Q@K^T, K@K^T ONCE and share across all headRepeat V-heads!
 				c := seqLen
-				prepareQKBlockF32(
-					sc.qChunk, sc.kChunk, qBuf, kBuf,
-					b, hk, seqLen, 0, c, numKHeads, headKDim,
-					isBSHD, data.useQKL2Norm, scaleF32, conv,
-				)
-				matmulT(inlineBackend, dot.LayoutTransposed, sc.qChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawQK[:c*c], nil)
-				if hasBeta {
-					matmulT(inlineBackend, dot.LayoutTransposed, sc.kChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawKK[:c*c], nil)
-				}
-				for r := range headRepeat {
+				sparseQ, qNonZero := prepareChunkQK(sc, b, hk, 0, c, stateBuf != nil)
+				for r := rStart; r < rEnd; r++ {
 					var h int
 					if data.tiledKVHeads {
 						h = r*numKHeads + hk
@@ -531,11 +788,7 @@ func execFusedLinearAttentionChunkedF32(
 						base := (b*numVHeads + h) * headKDim * headVDim
 						copyBufSliceToF32(sc.state, initStateBuf, base, headKDim*headVDim, conv)
 					}
-					ok := processVHeadChunk(
-						sc, b, h, 0, c,
-						true, true, initStateBuf != nil, stateBuf != nil,
-					)
-					if !ok {
+					if !processVHeadChunk(sc, b, h, 0, c, true, true, initStateBuf != nil, stateBuf != nil, sparseQ, qNonZero) {
 						fallbackSingleHead(b, h, hk)
 						continue
 					}
@@ -547,184 +800,90 @@ func execFusedLinearAttentionChunkedF32(
 				continue
 			}
 
-			// Multi-chunk path: if headRepeat > 1, we still share Q/K/QK/KK per chunk across
-			// V-heads by keeping per-V-head state if headRepeat is small, OR looping V-head outer.
-			// Looping chunk outer with headRepeat states keeps Q/K/QK/KK computed only once per chunk!
-			// For headRepeat <= 4 (Qwen3.5 uses headRepeat=2), store per-r states cleanly;
-			// otherwise iterate V-head outer to bound scratch memory.
-			if headRepeat <= 4 {
-				var states [4][]float32
-				var failed [4]bool
-				for r := range headRepeat {
-					var h int
-					if data.tiledKVHeads {
-						h = r*numKHeads + hk
-					} else {
-						h = hk*headRepeat + r
-					}
-					// Reuse pooled state slices inside sc for zero allocations.
-					if r == 0 {
-						states[0] = sc.state
-					} else {
-						sc.extraStates[r-1] = growF32(sc.extraStates[r-1], headKDim*headVDim)
-						states[r] = sc.extraStates[r-1]
-					}
-					if initStateBuf != nil {
-						base := (b*numVHeads + h) * headKDim * headVDim
-						copyBufSliceToF32(states[r], initStateBuf, base, headKDim*headVDim, conv)
-					}
-				}
-				savedState0 := sc.state
-				for tStart := 0; tStart < seqLen; tStart += chunkSize {
-					c := min(chunkSize, seqLen-tStart)
-					isFirst := tStart == 0
-					isLast := tStart+c == seqLen
-					prepareQKBlockF32(
-						sc.qChunk, sc.kChunk, qBuf, kBuf,
-						b, hk, seqLen, tStart, c, numKHeads, headKDim,
-						isBSHD, data.useQKL2Norm, scaleF32, conv,
-					)
-					matmulT(inlineBackend, dot.LayoutTransposed, sc.qChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawQK[:c*c], nil)
-					if hasBeta {
-						matmulT(inlineBackend, dot.LayoutTransposed, sc.kChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawKK[:c*c], nil)
-					}
-					hasState := !isFirst || initStateBuf != nil
-					needNext := !isLast || stateBuf != nil
-					for r := range headRepeat {
-						if failed[r] {
-							continue
-						}
-						var h int
-						if data.tiledKVHeads {
-							h = r*numKHeads + hk
-						} else {
-							h = hk*headRepeat + r
-						}
-						sc.state = states[r]
-						if !processVHeadChunk(sc, b, h, tStart, c, isFirst, isLast, hasState, needNext) {
-							failed[r] = true
-						}
-					}
-				}
-				sc.state = savedState0
-				for r := range headRepeat {
-					var h int
-					if data.tiledKVHeads {
-						h = r*numKHeads + hk
-					} else {
-						h = hk*headRepeat + r
-					}
-					if failed[r] {
-						fallbackSingleHead(b, h, hk)
-						continue
-					}
-					if stateOutFlat != nil {
-						base := (b*numVHeads + h) * headKDim * headVDim
-						copy(stateOutFlat[base:base+headKDim*headVDim], states[r])
-					}
-				}
+			var states [][]float32
+			var failed []bool
+			if nR <= len(statesStack) {
+				states = statesStack[:nR]
+				failed = failedStack[:nR]
+				clear(failed)
 			} else {
-				for r := range headRepeat {
-					var h int
-					if data.tiledKVHeads {
-						h = r*numKHeads + hk
-					} else {
-						h = hk*headRepeat + r
-					}
-					if initStateBuf != nil {
-						base := (b*numVHeads + h) * headKDim * headVDim
-						copyBufSliceToF32(sc.state, initStateBuf, base, headKDim*headVDim, conv)
-					}
-					ok := true
-					for tStart := 0; tStart < seqLen; tStart += chunkSize {
-						c := min(chunkSize, seqLen-tStart)
-						isFirst := tStart == 0
-						isLast := tStart+c == seqLen
-						prepareQKBlockF32(
-							sc.qChunk, sc.kChunk, qBuf, kBuf,
-							b, hk, seqLen, tStart, c, numKHeads, headKDim,
-							isBSHD, data.useQKL2Norm, scaleF32, conv,
-						)
-						matmulT(inlineBackend, dot.LayoutTransposed, sc.qChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawQK[:c*c], nil)
-						if hasBeta {
-							matmulT(inlineBackend, dot.LayoutTransposed, sc.kChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawKK[:c*c], nil)
-						}
-						if !processVHeadChunk(sc, b, h, tStart, c, isFirst, isLast, !isFirst || initStateBuf != nil, !isLast || stateBuf != nil) {
-							ok = false
-							break
-						}
-					}
-					if !ok {
-						fallbackSingleHead(b, h, hk)
-						continue
-					}
-					if stateOutFlat != nil {
-						base := (b*numVHeads + h) * headKDim * headVDim
-						copy(stateOutFlat[base:base+headKDim*headVDim], sc.state)
-					}
+				states = make([][]float32, nR)
+				failed = make([]bool, nR)
+			}
+			if nR-1 > len(sc.extraStates) {
+				extra := make([][]float32, nR-1)
+				copy(extra, sc.extraStates)
+				sc.extraStates = extra
+			}
+			for lr := range nR {
+				r := rStart + lr
+				var h int
+				if data.tiledKVHeads {
+					h = r*numKHeads + hk
+				} else {
+					h = hk*headRepeat + r
+				}
+				if lr == 0 {
+					states[0] = sc.state
+				} else {
+					sc.extraStates[lr-1] = growF32(sc.extraStates[lr-1], headKDim*headVDim)
+					states[lr] = sc.extraStates[lr-1]
+				}
+				if initStateBuf != nil {
+					base := (b*numVHeads + h) * headKDim * headVDim
+					copyBufSliceToF32(states[lr], initStateBuf, base, headKDim*headVDim, conv)
 				}
 			}
-		}
-	}
-
-	runHeadRange := func(start, end int) {
-		sc := linearAttnChunkF32ScratchPool.Get().(*linearAttnChunkF32Scratch)
-		defer linearAttnChunkF32ScratchPool.Put(sc)
-		sizeScratch(sc, chunkSize, needStateBuf)
-
-		for bh := start; bh < end; bh++ {
-			b := bh / numVHeads
-			h := bh % numVHeads
-			hk := h / headRepeat
-			if data.tiledKVHeads {
-				hk = h % numKHeads
-			}
-			if initStateBuf != nil {
-				base := (b*numVHeads + h) * headKDim * headVDim
-				copyBufSliceToF32(sc.state, initStateBuf, base, headKDim*headVDim, conv)
-			}
-			ok := true
+			savedState0 := sc.state
 			for tStart := 0; tStart < seqLen; tStart += chunkSize {
 				c := min(chunkSize, seqLen-tStart)
 				isFirst := tStart == 0
 				isLast := tStart+c == seqLen
-				prepareQKBlockF32(
-					sc.qChunk, sc.kChunk, qBuf, kBuf,
-					b, hk, seqLen, tStart, c, numKHeads, headKDim,
-					isBSHD, data.useQKL2Norm, scaleF32, conv,
-				)
-				matmulT(inlineBackend, dot.LayoutTransposed, sc.qChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawQK[:c*c], nil)
-				if hasBeta {
-					matmulT(inlineBackend, dot.LayoutTransposed, sc.kChunk[:c*headKDim], sc.kChunk[:c*headKDim], 1, c, c, headKDim, sc.rawKK[:c*c], nil)
-				}
-				if !processVHeadChunk(sc, b, h, tStart, c, isFirst, isLast, !isFirst || initStateBuf != nil, !isLast || stateBuf != nil) {
-					ok = false
-					break
+				hasState := !isFirst || initStateBuf != nil
+				needNext := !isLast || stateBuf != nil
+				sparseQ, qNonZero := prepareChunkQK(sc, b, hk, tStart, c, needNext)
+				for lr := range nR {
+					if failed[lr] {
+						continue
+					}
+					r := rStart + lr
+					var h int
+					if data.tiledKVHeads {
+						h = r*numKHeads + hk
+					} else {
+						h = hk*headRepeat + r
+					}
+					sc.state = states[lr]
+					if !processVHeadChunk(sc, b, h, tStart, c, isFirst, isLast, hasState, needNext, sparseQ, qNonZero) {
+						failed[lr] = true
+					}
 				}
 			}
-			if !ok {
-				fallbackSingleHead(b, h, hk)
-				continue
-			}
-			if stateOutFlat != nil {
-				base := (b*numVHeads + h) * headKDim * headVDim
-				copy(stateOutFlat[base:base+headKDim*headVDim], sc.state)
+			sc.state = savedState0
+			for lr := range nR {
+				r := rStart + lr
+				var h int
+				if data.tiledKVHeads {
+					h = r*numKHeads + hk
+				} else {
+					h = hk*headRepeat + r
+				}
+				if failed[lr] {
+					fallbackSingleHead(b, h, hk)
+					continue
+				}
+				if stateOutFlat != nil {
+					base := (b*numVHeads + h) * headKDim * headVDim
+					copy(stateOutFlat[base:base+headKDim*headVDim], states[lr])
+				}
 			}
 		}
 	}
 
-	if groupByKHead {
-		if totalKGroups > 1 && effPar > 1 {
-			backend.Scheduler.ParallelizeChunks(totalKGroups, 1, runKGroupRange)
-		} else {
-			runKGroupRange(0, totalKGroups)
-		}
+	if totalTasks > 1 && effPar > 1 {
+		backend.Scheduler.ParallelizeChunks(totalTasks, 1, runSubGroupRange)
 	} else {
-		if totalHeads > 1 && effPar > 1 {
-			backend.Scheduler.ParallelizeChunks(totalHeads, 1, runHeadRange)
-		} else {
-			runHeadRange(0, totalHeads)
-		}
+		runSubGroupRange(0, totalTasks)
 	}
 	return true
 }

@@ -178,6 +178,89 @@ func RowPostOpReluFloat64SIMD(dst, src, res []float64, hasBias bool, bias float6
 	}
 }
 
+//alt:float32 func RowPostOpRelu2Float32SIMD(dst, src, res []float32, hasBias bool, bias float32) {
+func RowPostOpRelu2Float64SIMD(dst, src, res []float64, hasBias bool, bias float64) { //alt:float64
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	hasRes := len(res) >= n
+	if hasRes {
+		_ = res[n-1]
+	}
+	//alt:float32 vBias := simd.BroadcastFloat32s(bias)
+	//alt:float32 vZero := simd.BroadcastFloat32s(0)
+	vBias := simd.BroadcastFloat64s(bias) //alt:float64
+	vZero := simd.BroadcastFloat64s(0)    //alt:float64
+	vLen := vZero.Len()
+	vLen2 := 2 * vLen
+	vLen3 := 3 * vLen
+	vLen4 := 4 * vLen
+	i := 0
+	for ; i+vLen4 <= n; i += vLen4 {
+		//alt:float32 v0 := simd.LoadFloat32s(src[i:])
+		//alt:float32 v1 := simd.LoadFloat32s(src[i+vLen:])
+		//alt:float32 v2 := simd.LoadFloat32s(src[i+vLen2:])
+		//alt:float32 v3 := simd.LoadFloat32s(src[i+vLen3:])
+		v0 := simd.LoadFloat64s(src[i:])       //alt:float64
+		v1 := simd.LoadFloat64s(src[i+vLen:])  //alt:float64
+		v2 := simd.LoadFloat64s(src[i+vLen2:]) //alt:float64
+		v3 := simd.LoadFloat64s(src[i+vLen3:]) //alt:float64
+		if hasBias {
+			v0 = v0.Add(vBias)
+			v1 = v1.Add(vBias)
+			v2 = v2.Add(vBias)
+			v3 = v3.Add(vBias)
+		}
+		if hasRes {
+			//alt:float32 v0 = v0.Add(simd.LoadFloat32s(res[i:]))
+			//alt:float32 v1 = v1.Add(simd.LoadFloat32s(res[i+vLen:]))
+			//alt:float32 v2 = v2.Add(simd.LoadFloat32s(res[i+vLen2:]))
+			//alt:float32 v3 = v3.Add(simd.LoadFloat32s(res[i+vLen3:]))
+			v0 = v0.Add(simd.LoadFloat64s(res[i:]))       //alt:float64
+			v1 = v1.Add(simd.LoadFloat64s(res[i+vLen:]))  //alt:float64
+			v2 = v2.Add(simd.LoadFloat64s(res[i+vLen2:])) //alt:float64
+			v3 = v3.Add(simd.LoadFloat64s(res[i+vLen3:])) //alt:float64
+		}
+		v0 = v0.Max(vZero)
+		v1 = v1.Max(vZero)
+		v2 = v2.Max(vZero)
+		v3 = v3.Max(vZero)
+		v0.Mul(v0).Store(dst[i:])
+		v1.Mul(v1).Store(dst[i+vLen:])
+		v2.Mul(v2).Store(dst[i+vLen2:])
+		v3.Mul(v3).Store(dst[i+vLen3:])
+	}
+	for ; i+vLen <= n; i += vLen {
+		//alt:float32 v := simd.LoadFloat32s(src[i:])
+		v := simd.LoadFloat64s(src[i:]) //alt:float64
+		if hasBias {
+			v = v.Add(vBias)
+		}
+		if hasRes {
+			//alt:float32 v = v.Add(simd.LoadFloat32s(res[i:]))
+			v = v.Add(simd.LoadFloat64s(res[i:])) //alt:float64
+		}
+		v = v.Max(vZero)
+		v.Mul(v).Store(dst[i:])
+	}
+	if i < n {
+		//alt:float32 v, _ := simdmath.LoadFloat32sPart(src[i:])
+		v, _ := simdmath.LoadFloat64sPart(src[i:]) //alt:float64
+		if hasBias {
+			v = v.Add(vBias)
+		}
+		if hasRes {
+			//alt:float32 r, _ := simdmath.LoadFloat32sPart(res[i:])
+			r, _ := simdmath.LoadFloat64sPart(res[i:]) //alt:float64
+			v = v.Add(r)
+		}
+		v = v.Max(vZero)
+		v.Mul(v).StorePart(dst[i:])
+	}
+}
+
 //alt:float32 func RowPostOpLeakyReluFloat32SIMD(dst, src, res []float32, hasBias bool, bias float32) {
 func RowPostOpLeakyReluFloat64SIMD(dst, src, res []float64, hasBias bool, bias float64) { //alt:float64
 	n := len(dst)

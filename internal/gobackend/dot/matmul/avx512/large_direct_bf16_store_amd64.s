@@ -29,16 +29,18 @@
 //     lhsPtr, rhs0Ptr, rhs1Ptr, accumPtr, gatePtr, bf16OutPtr unsafe.Pointer,
 //     lhsStrideBytes, accumStrideBytes, bf16OutStrideBytes uintptr,
 //     kWidth, numRows int,
-//     accumulate bool)
+//     accumulate bool,
+//     actMode uint8)
 //
 // Final-K fused-store variant of avx512DirectLHS6x64BFloat16BF16Asm:
 // Computes 6x64 VDPBF16PS directly from raw row-major BF16 LHS against two K2-packed
 // 32-col RHS strips, optionally adds prior K-panel Float32 sums from accumPtr
 // (when accumulate == true), optionally multiplies elementwise by gatePtr (when
-// gatePtr != nil, for fused SwiGLU/GeGLU gated-MLP up_proj), and converts directly
+// gatePtr != nil, for fused SwiGLU/GeGLU gated-MLP up_proj), optionally applies an
+// in-register activation (actMode: 0=none, 1=Relu, 2=Relu2), and converts directly
 // from ZMM registers to BFloat16 via VCVTNE2PS2BF16 into bf16OutPtr — eliminating
-// final accum writeback, separate Mul, and separate Float32->BFloat16 conversion passes.
-TEXT ·avx512DirectLHS6x64ToBF16Asm(SB), NOSPLIT, $8-89
+// final accum writeback, separate activation/Mul, and separate Float32->BFloat16 passes.
+TEXT ·avx512DirectLHS6x64ToBF16Asm(SB), NOSPLIT, $8-90
 	MOVQ lhsPtr+0(FP), R8          // R8 = lhsRow0Ptr (current strip)
 	MOVQ bf16OutPtr+40(FP), R9     // R9 = bf16OutRow0Ptr (current strip)
 	MOVQ accumPtr+24(FP), R10      // R10 = accumRow0Ptr (current strip, unused if !accumulate)
@@ -343,7 +345,7 @@ check_gate_bf16s:
 	// 2. Optional elementwise multiply with activated gate tile (fused SwiGLU/GeGLU).
 	MOVQ 0(SP), BX
 	TESTQ BX, BX
-	JZ convert_store_bf16s
+	JZ check_act_bf16s
 
 	VMULPS 0(BX), Z0, Z0
 	VMULPS 64(BX), Z1, Z1
@@ -381,6 +383,65 @@ check_gate_bf16s:
 	VMULPS 192(BX), Z23, Z23
 	ADDQ R14, BX
 	MOVQ BX, 0(SP)
+
+check_act_bf16s:
+	// 2b. Optional in-register activation (1=Relu, 2=Relu2).
+	MOVBLZX actMode+89(FP), CX
+	TESTQ CX, CX
+	JZ convert_store_bf16s
+
+	VXORPS Z30, Z30, Z30
+	VMAXPS Z0, Z30, Z0
+	VMAXPS Z1, Z30, Z1
+	VMAXPS Z2, Z30, Z2
+	VMAXPS Z3, Z30, Z3
+	VMAXPS Z4, Z30, Z4
+	VMAXPS Z5, Z30, Z5
+	VMAXPS Z6, Z30, Z6
+	VMAXPS Z7, Z30, Z7
+	VMAXPS Z8, Z30, Z8
+	VMAXPS Z9, Z30, Z9
+	VMAXPS Z10, Z30, Z10
+	VMAXPS Z11, Z30, Z11
+	VMAXPS Z12, Z30, Z12
+	VMAXPS Z13, Z30, Z13
+	VMAXPS Z14, Z30, Z14
+	VMAXPS Z15, Z30, Z15
+	VMAXPS Z16, Z30, Z16
+	VMAXPS Z17, Z30, Z17
+	VMAXPS Z18, Z30, Z18
+	VMAXPS Z19, Z30, Z19
+	VMAXPS Z20, Z30, Z20
+	VMAXPS Z21, Z30, Z21
+	VMAXPS Z22, Z30, Z22
+	VMAXPS Z23, Z30, Z23
+	CMPQ CX, $2
+	JNE convert_store_bf16s
+
+	VMULPS Z0, Z0, Z0
+	VMULPS Z1, Z1, Z1
+	VMULPS Z2, Z2, Z2
+	VMULPS Z3, Z3, Z3
+	VMULPS Z4, Z4, Z4
+	VMULPS Z5, Z5, Z5
+	VMULPS Z6, Z6, Z6
+	VMULPS Z7, Z7, Z7
+	VMULPS Z8, Z8, Z8
+	VMULPS Z9, Z9, Z9
+	VMULPS Z10, Z10, Z10
+	VMULPS Z11, Z11, Z11
+	VMULPS Z12, Z12, Z12
+	VMULPS Z13, Z13, Z13
+	VMULPS Z14, Z14, Z14
+	VMULPS Z15, Z15, Z15
+	VMULPS Z16, Z16, Z16
+	VMULPS Z17, Z17, Z17
+	VMULPS Z18, Z18, Z18
+	VMULPS Z19, Z19, Z19
+	VMULPS Z20, Z20, Z20
+	VMULPS Z21, Z21, Z21
+	VMULPS Z22, Z22, Z22
+	VMULPS Z23, Z23, Z23
 
 convert_store_bf16s:
 	// 3. Convert Z0..Z23 directly to BFloat16 (VCVTNE2PS2BF16) and store to bf16OutPtr.
@@ -489,7 +550,7 @@ rem_epilogue_bf16s:
 rem_check_gate_bf16s:
 	MOVQ 0(SP), BX
 	TESTQ BX, BX
-	JZ rem_convert_store_bf16s
+	JZ rem_check_act_bf16s
 
 	VMULPS 0(BX), Z0, Z0
 	VMULPS 64(BX), Z1, Z1
@@ -497,6 +558,24 @@ rem_check_gate_bf16s:
 	VMULPS 192(BX), Z3, Z3
 	ADDQ R14, BX
 	MOVQ BX, 0(SP)
+
+rem_check_act_bf16s:
+	MOVBLZX actMode+89(FP), CX
+	TESTQ CX, CX
+	JZ rem_convert_store_bf16s
+
+	VXORPS Z30, Z30, Z30
+	VMAXPS Z0, Z30, Z0
+	VMAXPS Z1, Z30, Z1
+	VMAXPS Z2, Z30, Z2
+	VMAXPS Z3, Z30, Z3
+	CMPQ CX, $2
+	JNE rem_convert_store_bf16s
+
+	VMULPS Z0, Z0, Z0
+	VMULPS Z1, Z1, Z1
+	VMULPS Z2, Z2, Z2
+	VMULPS Z3, Z3, Z3
 
 rem_convert_store_bf16s:
 	MOVQ bf16OutStrideBytes+64(FP), DI
