@@ -14,12 +14,19 @@ const (
 
 	// maxTotalFoldedConstantBytes caps the aggregate cached constant-subgraph bytes per FunctionExecutable.
 	maxTotalFoldedConstantBytes = 64 * 1024 * 1024 // 64 MiB
+
+	// foldedSkipAllReady is a sentinel in skipIfFoldedFrontier indicating an interior constant node
+	// whose live dependents flow exclusively to multiple folded frontiers; it can be skipped once
+	// fe.foldedFrontiersFilled.Load() == fe.foldedFrontiersTotal.
+	foldedSkipAllReady int32 = -2
 )
 
 // setupFoldedConstants identifies pure-constant subgraphs that are not already handled by
 // setupConstantSubgraphCaching (e.g., ConvertDType/Transpose of conv1d weights, Exp of A_log,
-// ConvertDType of norm weights) and marks their frontier nodes for lazy caching on first execution.
-// Interior nodes whose sole frontier is cached are skipped on subsequent executions.
+// ConvertDType of norm weights, and pure-constant FusedDense conditioning MLPs) and marks their
+// frontier nodes for lazy caching on first execution.
+// Interior nodes whose live dependents flow exclusively to folded frontier(s) are skipped on
+// subsequent executions.
 func (fe *FunctionExecutable) setupFoldedConstants() {
 	n := fe.NumNodesToProcess
 	if n == 0 || len(fe.Schedule) == 0 {
@@ -65,12 +72,6 @@ func (fe *FunctionExecutable) setupFoldedConstants() {
 			NodeClosureExecutors[node.OpType] != nil {
 			continue
 		}
-		if _, isCacher := node.Data.(ConstantCacheNodeData); isCacher {
-			continue
-		}
-		if fe.skipIfCachedConstant != nil && fe.skipIfCachedConstant[nodeIdx] != nil {
-			continue
-		}
 		if node.Shape.ByteSize() > maxFoldedConstantBytes {
 			continue
 		}
@@ -83,11 +84,16 @@ func (fe *FunctionExecutable) setupFoldedConstants() {
 
 	// Mark frontier nodes: eligible constant nodes consumed by an output or by any non-eligible
 	// live node, provided the constant subgraph contains at least one non-trivial op.
+	// Nodes already skipped via skipIfCachedConstant (intermediate transforms feeding a dynamic
+	// ConstantCacheNodeData weight) are never chosen as frontiers.
 	isFrontier := make([]bool, n)
 	var totalBytes int64
 	numFrontiers := 0
 	for _, nodeIdx := range fe.Schedule {
 		if !eligible[nodeIdx] || !hasNonTrivial[nodeIdx] {
+			continue
+		}
+		if fe.skipIfCachedConstant != nil && fe.skipIfCachedConstant[nodeIdx] != nil {
 			continue
 		}
 		frontier := isOutput[nodeIdx]
@@ -115,7 +121,8 @@ func (fe *FunctionExecutable) setupFoldedConstants() {
 	}
 
 	// Reverse topological pass: mark interior eligible nodes whose every live dependent
-	// flows exclusively to a single frontier node f.
+	// flows exclusively to a single frontier node f (skipFrontier[u] = f) or to multiple
+	// folded frontiers (skipFrontier[u] = foldedSkipAllReady).
 	skipFrontier := make([]int32, n)
 	for i := range skipFrontier {
 		skipFrontier[i] = -1
@@ -137,16 +144,15 @@ func (fe *FunctionExecutable) setupFoldedConstants() {
 			} else {
 				dt = skipFrontier[d]
 			}
-			if dt < 0 {
+			if dt == -1 {
 				valid = false
 				break
 			}
-			if target < 0 {
+			if !valid {
 				target = dt
 				valid = true
 			} else if target != dt {
-				valid = false
-				break
+				target = foldedSkipAllReady
 			}
 		}
 		if valid {
@@ -157,6 +163,8 @@ func (fe *FunctionExecutable) setupFoldedConstants() {
 	fe.isFoldedFrontier = isFrontier
 	fe.skipIfFoldedFrontier = skipFrontier
 	fe.foldedConstants = make([]atomic.Pointer[Buffer], n)
+	fe.foldedFrontiersTotal = int32(numFrontiers)
+	fe.foldedFrontiersFilled.Store(0)
 }
 
 // releaseSkippedNodeInputs updates usage counts and releases any owned input buffers for a node
@@ -183,6 +191,7 @@ func (fe *FunctionExecutable) Finalize() {
 		return
 	}
 	fe.specializations.Clear()
+	fe.foldedFrontiersFilled.Store(0)
 	for i := range fe.foldedConstants {
 		if buf := fe.foldedConstants[i].Swap(nil); buf != nil {
 			fe.Backend.PutBuffer(buf)

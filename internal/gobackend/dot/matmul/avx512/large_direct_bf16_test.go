@@ -9,6 +9,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/dot"
@@ -258,6 +259,63 @@ func TestDirectLHSBF16FusedStoreCorrectness(t *testing.T) {
 				tol := 2e-2 + 2e-2*math.Abs(float64(want))
 				if math.Abs(float64(got-want)) > tol {
 					t.Fatalf("single fused BF16 mismatch at %d: want=%f got=%f", i, want, got)
+				}
+			}
+
+			// 1b. Single-target fused Relu & Relu2 DirectOut BF16 store.
+			for _, actTC := range []struct {
+				name string
+				typ  compute.ActivationType
+				fn   func([]float32)
+				ref  func(float32) float32
+			}{
+				{
+					name: "Relu",
+					typ:  compute.ActivationRelu,
+					fn: func(xs []float32) {
+						for i, v := range xs {
+							if v < 0 {
+								xs[i] = 0
+							}
+						}
+					},
+					ref: func(v float32) float32 { return max(v, 0) },
+				},
+				{
+					name: "Relu2",
+					typ:  compute.ActivationRelu2,
+					fn: func(xs []float32) {
+						for i, v := range xs {
+							if v <= 0 {
+								xs[i] = 0
+							} else {
+								xs[i] = v * v
+							}
+						}
+					},
+					ref: func(v float32) float32 {
+						r := max(v, 0)
+						return r * r
+					},
+				},
+			} {
+				gotActBF16 := make([]bfloat16.BFloat16, tc.M*tc.N)
+				epAct := matmul.Epilogue[float32]{
+					Activation:      actTC.fn,
+					ActivationType:  actTC.typ,
+					DirectTileStore: makeFallbackStore(gotActBF16, tc.N),
+					DirectOut:       gotActBF16,
+				}
+				if !avx512LargeNTiledCachedRHSBFloat16Direct(b, lhs, nil, tc.M, tc.N, tc.K, params, 16, panels0, epAct) {
+					t.Fatalf("NTiled DirectOut (%s) returned false", actTC.name)
+				}
+				for i, wv := range want0 {
+					got := gotActBF16[i].Float32()
+					want := bfloat16.FromFloat32(actTC.ref(wv)).Float32()
+					tol := 2e-2 + 3e-2*math.Abs(float64(want))
+					if math.Abs(float64(got-want)) > tol {
+						t.Fatalf("single fused BF16 %s mismatch at %d: want=%f got=%f (raw=%f)", actTC.name, i, want, got, wv)
+					}
 				}
 			}
 

@@ -42,6 +42,12 @@ func testFusedActivation(t *testing.T, b compute.Backend) {
 			tolerance: xslices.Epsilon,
 		},
 		{
+			name:      "Relu2",
+			actType:   compute.ActivationRelu2,
+			want:      []float32{0, 0, 4, 0, 16, 0, 36},
+			tolerance: xslices.Epsilon,
+		},
+		{
 			name:      "Sigmoid",
 			actType:   compute.ActivationSigmoid,
 			want:      []float32{0.5, 0.26894143, 0.8807971, 0.047425873, 0.98201376, 0.006692851, 0.9975274},
@@ -373,6 +379,36 @@ func testFusedActivationVJP(t *testing.T, b compute.Backend) {
 		}
 		if ok, diff := testutil.IsInDelta(want, gotNilX, xslices.Epsilon); !ok {
 			t.Errorf("Relu VJP (x=nil) mismatch:\n%s", diff)
+		}
+	})
+
+	t.Run("Relu2", func(t *testing.T) {
+		x := []float32{0, -1, 2, -3, 4, -5, 6}
+		y := []float32{0, 0, 4, 0, 16, 0, 36}
+		dOutput := []float32{1, 2, 3, 4, 5, 6, 7}
+		got, err := testutil.Exec1(b, []any{y, x, dOutput}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+			return f.FusedActivationVJP(params[0], params[1], params[2], compute.ActivationConfig{Type: compute.ActivationRelu2})
+		})
+		skipIfFusedNotImplemented(t, b, err)
+		if err != nil {
+			t.Fatalf("FusedActivationVJP(Relu2) failed: %+v", err)
+		}
+		// dx = dOutput * 2 * max(x, 0)
+		want := []float32{0, 0, 12, 0, 40, 0, 84}
+		if ok, diff := testutil.IsInDelta(want, got, 1e-5); !ok {
+			t.Errorf("Relu2 VJP mismatch:\n%s", diff)
+		}
+
+		// Relu2 does not require x when y is provided: passing nil x uses 2 * sqrt(y).
+		gotNilX, err := testutil.Exec1(b, []any{y, dOutput}, func(f compute.Function, params []compute.Value) (compute.Value, error) {
+			return f.FusedActivationVJP(params[0], nil, params[1], compute.ActivationConfig{Type: compute.ActivationRelu2})
+		})
+		skipIfFusedNotImplemented(t, b, err)
+		if err != nil {
+			t.Fatalf("FusedActivationVJP(Relu2, x=nil) failed: %+v", err)
+		}
+		if ok, diff := testutil.IsInDelta(want, gotNilX, 1e-5); !ok {
+			t.Errorf("Relu2 VJP (x=nil) mismatch:\n%s", diff)
 		}
 	})
 

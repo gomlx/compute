@@ -48,25 +48,29 @@ func TestLinearAttentionChunkedVsRecurrent(t *testing.T) {
 		returnFinalState bool
 		tiledKVHeads     bool
 		useQKL2Norm      bool
+		sparseQStride    int // if > 1, zero out Q rows where t%sparseQStride != sparseQStride-1 (GDP pattern)
 	}
 
 	cases := []tc{
 		// Single chunk without state (S <= 128, skips state matmuls)
-		{"SingleChunk_S16_GatedDelta_F32", 1, 16, 2, 4, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, false, false, false, true},
-		{"SingleChunk_S70_Qwen35_Tiled_F32", 1, 70, 2, 4, 64, 64, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, false, false, true, true},
-		{"SingleChunk_S70_Qwen35_BF16", 1, 70, 2, 4, 64, 64, compute.AttentionAxesLayoutBSHD, dtypes.BFloat16, true, false, false, true, false, false, false, true},
-		{"SingleChunk_S96_BHSD_Simple_F32", 2, 96, 2, 2, 48, 36, compute.AttentionAxesLayoutBHSD, dtypes.Float32, false, false, false, false, false, false, false, false},
+		{"SingleChunk_S16_GatedDelta_F32", 1, 16, 2, 4, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, false, false, false, true, 0},
+		{"SingleChunk_S70_Qwen35_Tiled_F32", 1, 70, 2, 4, 64, 64, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, false, false, true, true, 0},
+		{"SingleChunk_S70_Qwen35_BF16", 1, 70, 2, 4, 64, 64, compute.AttentionAxesLayoutBSHD, dtypes.BFloat16, true, false, false, true, false, false, false, true, 0},
+		{"SingleChunk_S96_BHSD_Simple_F32", 2, 96, 2, 2, 48, 36, compute.AttentionAxesLayoutBHSD, dtypes.Float32, false, false, false, false, false, false, false, false, 0},
 		// Multi-chunk with and without initial/final state
-		{"MultiChunk_S140_WithInitAndFinal_F32", 1, 140, 2, 4, 32, 40, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, true, true, false, true},
-		{"MultiChunk_S150_HighHeadRepeat_F32", 1, 150, 1, 6, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, false, true, true, true},
-		{"MultiChunk_S270_MultiSeqBlock_F32", 1, 270, 1, 2, 24, 24, compute.AttentionAxesLayoutBHSD, dtypes.Float32, true, false, false, true, true, true, false, true},
-		{"MultiChunk_S130_DeltaNoDecay_F32", 1, 130, 2, 2, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, false, false, false, true, true, true, false, true},
-		{"MultiChunk_S130_Mamba2NoBeta_F32", 1, 130, 2, 4, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, false, true, true, false, false},
-		// Extreme decay regimes (minG < -40 overflow-free path, and positive decay fallback)
-		{"ExtremeNegDecay_S80_F32", 1, 80, 1, 2, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, true, false, true, true, true, false, true},
-		{"PositiveDecayFallback_S40_F32", 1, 40, 1, 2, 16, 16, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, true, true, true, true, false, true},
+		{"MultiChunk_S140_WithInitAndFinal_F32", 1, 140, 2, 4, 32, 40, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, true, true, false, true, 0},
+		{"MultiChunk_S150_HighHeadRepeat_F32", 1, 150, 1, 6, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, false, true, true, true, 0},
+		{"MultiChunk_S270_MultiSeqBlock_F32", 1, 270, 1, 2, 24, 24, compute.AttentionAxesLayoutBHSD, dtypes.Float32, true, false, false, true, true, true, false, true, 0},
+		{"MultiChunk_S130_DeltaNoDecay_F32", 1, 130, 2, 2, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, false, false, false, true, true, true, false, true, 0},
+		{"MultiChunk_S130_Mamba2NoBeta_F32", 1, 130, 2, 4, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, false, true, true, false, false, 0},
+		// Gated Delta Product (Dory2.0): m=3 sparse Q (2/3 zero Q rows) + headRepeat=12 (numK=2, numV=24, Dk=64, Dv=32)
+		{"SparseQ_GDP_m3_HeadRepeat12_BF16", 1, 195, 2, 24, 64, 32, compute.AttentionAxesLayoutBSHD, dtypes.BFloat16, true, false, false, true, true, true, true, true, 3},
+		{"SparseQ_GDP_m3_ExtremeNegDecay_F32", 1, 135, 1, 12, 64, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, true, false, true, true, true, false, true, 3},
+		// Extreme decay regimes (minG < -80 overflow-free path, and positive decay fallback)
+		{"ExtremeNegDecay_S80_F32", 1, 80, 1, 2, 32, 32, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, true, false, true, true, true, false, true, 0},
+		{"PositiveDecayFallback_S40_F32", 1, 40, 1, 2, 16, 16, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, true, true, true, true, false, true, 0},
 		// Odd non-SIMD-aligned head dimensions
-		{"OddDims_S45_Dk19_Dv29_F32", 1, 45, 2, 4, 19, 29, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, true, true, false, true},
+		{"OddDims_S45_Dk19_Dv29_F32", 1, 45, 2, 4, 19, 29, compute.AttentionAxesLayoutBSHD, dtypes.Float32, true, false, false, true, true, true, false, true, 0},
 	}
 
 	rng := rand.New(rand.NewPCG(42, 1001))
@@ -126,7 +130,26 @@ func TestLinearAttentionChunkedVsRecurrent(t *testing.T) {
 				gbShape = shapes.Make(dtypes.Float32, c.batch, c.numVHeads, c.seq)
 			}
 
-			qBuf := makeBuf(qShape, randF32(qShape.Size(), 0.5))
+			qVals := randF32(qShape.Size(), 0.5)
+			if c.sparseQStride > 1 {
+				for bi := range c.batch {
+					for s := range c.seq {
+						if s%c.sparseQStride == c.sparseQStride-1 {
+							continue
+						}
+						for hk := range c.numKHeads {
+							var base int
+							if isBSHD {
+								base = ((bi*c.seq+s)*c.numKHeads + hk) * c.headKDim
+							} else {
+								base = ((bi*c.numKHeads+hk)*c.seq + s) * c.headKDim
+							}
+							clear(qVals[base : base+c.headKDim])
+						}
+					}
+				}
+			}
+			qBuf := makeBuf(qShape, qVals)
 			kBuf := makeBuf(qShape, randF32(qShape.Size(), 0.5))
 			vBuf := makeBuf(vShape, randF32(vShape.Size(), 0.5))
 			defer b.PutBuffer(qBuf)

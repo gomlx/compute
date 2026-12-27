@@ -58,10 +58,12 @@ type FunctionExecutable struct {
 	// isFoldedFrontier marks frontier constant nodes whose computed result is cached in foldedConstants
 	// on first execution and reused across subsequent executions until Finalize().
 	// skipIfFoldedFrontier maps interior constant-subgraph node indices to their sole frontier index
-	// (or -1 if none); once foldedConstants[frontierIdx] is populated, interior nodes are skipped.
-	isFoldedFrontier     []bool
-	skipIfFoldedFrontier []int32
-	foldedConstants      []atomic.Pointer[Buffer]
+	// (>= 0), foldedSkipAllReady (-2) when all dependents flow to multiple frontiers, or -1 if unskippable.
+	isFoldedFrontier      []bool
+	skipIfFoldedFrontier  []int32
+	foldedConstants       []atomic.Pointer[Buffer]
+	foldedFrontiersTotal  int32
+	foldedFrontiersFilled atomic.Int32
 
 	// Precomputed parallel execution plan (populated by initParallelPlan after InitSchedule).
 	// Constants, parameters, and captured values are pre-resolved before parallel dispatch so
@@ -1234,6 +1236,14 @@ type ConvPostOpFusionTarget interface {
 	WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.ActivationConfig, clampMinIdx, clampMaxIdx int) any
 }
 
+// Conv1DDepthwiseFusionTarget is implemented by convNode so compile-time graph optimization can
+// fuse channels-last 1D depthwise ConvGeneral chains (including half->F32->Conv->F32->half sandwiches
+// and trailing element-wise FusedActivation such as SiLU) into a single ConvGeneral node.
+type Conv1DDepthwiseFusionTarget interface {
+	CanFuseConv1DDepthwise(inShape, kernelShape, outShape shapes.Shape) bool
+	WithFusedConvPostOp(biasIdx, residualIdx int, actCfg compute.ActivationConfig, clampMinIdx, clampMaxIdx int) any
+}
+
 // ConvConcatInputFusionTarget is implemented by convNode so compile-time graph optimization can
 // fuse single-consumer Concatenate(axis=C) -> 1x1 NCHW/NCW Float32 ConvGeneral pairs without
 // materializing the concatenated activation tensor.
@@ -1319,6 +1329,90 @@ func (fe *FunctionExecutable) fuseConvPostOps() bool {
 		}
 		convTarget, ok := convNode.Data.(ConvPostOpFusionTarget)
 		if !ok || !convTarget.CanFuseConvPostOp(convNode.Shape) {
+			// Check channels-last 1D depthwise ConvGeneral fusion:
+			//   [ConvertDType(half->F32)] -> ConvGeneral(1D depthwise) -> [Reshape/DynamicReshape] -> [ConvertDType(F32->half)] -> [FusedActivation]
+			dwTarget, okDW := convNode.Data.(Conv1DDepthwiseFusionTarget)
+			if !okDW || !dwTarget.CanFuseConv1DDepthwise(convNode.Inputs[0].Shape, convNode.Inputs[1].Shape, convNode.Shape) {
+				continue
+			}
+
+			cur := convNode
+			xNode := convNode.Inputs[0]
+			kernelNode := convNode.Inputs[1]
+			var actCfg compute.ActivationConfig
+			var absorbed []*Node
+
+			// Optional half-precision sandwich: ConvertDType(half->F32) -> Conv1D(F32) -> [Reshape/DynamicReshape] -> ConvertDType(F32->half).
+			if xNode.OpType == compute.OpTypeConvertDType && len(xNode.Inputs) == 1 &&
+				convNode.Shape.DType == dtypes.Float32 && xNode.Inputs[0].Shape.DType.IsHalfPrecision() &&
+				!isOutput[xNode.Index] && fe.NumUses[xNode.Index] == 1 &&
+				len(fe.Dependents[xNode.Index]) == 1 && fe.Dependents[xNode.Index][0] == convNode.Index {
+				halfDType := xNode.Inputs[0].Shape.DType
+				probe := cur
+				var probeAbsorbed []*Node
+				if next := soleConsumer(probe); next != nil &&
+					(next.OpType == compute.OpTypeReshape || next.OpType == compute.OpTypeDynamicReshape) &&
+					len(next.Inputs) >= 1 && next.Inputs[0] == probe &&
+					next.Shape.Rank() == 3 && next.Shape.DType == dtypes.Float32 &&
+					next.Shape.Dimensions[0] == convNode.Shape.Dimensions[0] &&
+					next.Shape.Dimensions[2] == convNode.Shape.Dimensions[2] {
+					probe = next
+					probeAbsorbed = append(probeAbsorbed, next)
+				}
+				if cvtOut := soleConsumer(probe); cvtOut != nil &&
+					cvtOut.OpType == compute.OpTypeConvertDType && len(cvtOut.Inputs) == 1 &&
+					cvtOut.Inputs[0] == probe && cvtOut.Shape.DType == halfDType &&
+					cvtOut.Shape.Rank() == 3 &&
+					cvtOut.Shape.Dimensions[0] == convNode.Shape.Dimensions[0] &&
+					cvtOut.Shape.Dimensions[2] == convNode.Shape.Dimensions[2] {
+					absorbed = append(absorbed, xNode)
+					absorbed = append(absorbed, probeAbsorbed...)
+					absorbed = append(absorbed, cvtOut)
+					xNode = xNode.Inputs[0]
+					cur = cvtOut
+				}
+			}
+
+			// Optional trailing shape-preserving Reshape/DynamicReshape (when not already stepped over) + FusedActivation.
+			probeAct := cur
+			var actAbsorbed []*Node
+			if cur == convNode {
+				if next := soleConsumer(probeAct); next != nil &&
+					(next.OpType == compute.OpTypeReshape || next.OpType == compute.OpTypeDynamicReshape) &&
+					len(next.Inputs) >= 1 && next.Inputs[0] == probeAct &&
+					next.Shape.Rank() == 3 && next.Shape.DType == cur.Shape.DType &&
+					next.Shape.Dimensions[0] == convNode.Shape.Dimensions[0] &&
+					next.Shape.Dimensions[2] == convNode.Shape.Dimensions[2] {
+					probeAct = next
+					actAbsorbed = append(actAbsorbed, next)
+				}
+			}
+			if next := soleConsumer(probeAct); next != nil &&
+				next.OpType == compute.OpTypeFusedActivation && len(next.Inputs) == 1 && next.Inputs[0] == probeAct {
+				if actSource, ok := next.Data.(FusedActivationSource); ok {
+					cfg := actSource.ActivationConfig()
+					if cfg.Type != compute.ActivationNone && cfg.Type != compute.ActivationSwiGLU && next.Shape.Equal(probeAct.Shape) {
+						actCfg = cfg
+						absorbed = append(absorbed, actAbsorbed...)
+						absorbed = append(absorbed, next)
+						cur = next
+					}
+				}
+			}
+
+			if cur == convNode {
+				continue
+			}
+
+			mergedAnns := slices.Clone(convNode.Annotations)
+			for _, ab := range absorbed {
+				mergedAnns = profile.MergeAnnotations(mergedAnns, ab.Annotations, ab.OpType)
+			}
+			cur.OpType = compute.OpTypeConvGeneral
+			cur.Inputs = []*Node{xNode, kernelNode}
+			cur.Data = dwTarget.WithFusedConvPostOp(-1, -1, actCfg, -1, -1)
+			cur.Annotations = mergedAnns
+			rewired = true
 			continue
 		}
 
@@ -2434,14 +2528,17 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 		}
 	}
 
-	// General folded-constant cache: either skip an interior node whose sole frontier is already cached,
-	// or return the cached result directly on a frontier cache hit.
+	// General folded-constant cache: either skip an interior node whose downstream frontier(s) are
+	// already cached, or return the cached result directly on a frontier cache hit.
 	if fe.foldedConstants != nil {
-		if frontierIdx := fe.skipIfFoldedFrontier[nodeIdx]; frontierIdx >= 0 && fe.foldedConstants[frontierIdx].Load() != nil {
-			fe.releaseSkippedNodeInputs(backend, node, execBuf)
-			execBuf.owned[nodeIdx] = false
-			execBuf.results[nodeIdx] = nil
-			return nil
+		if frontierIdx := fe.skipIfFoldedFrontier[nodeIdx]; frontierIdx != -1 {
+			if (frontierIdx >= 0 && fe.foldedConstants[frontierIdx].Load() != nil) ||
+				(frontierIdx == foldedSkipAllReady && fe.foldedFrontiersFilled.Load() == fe.foldedFrontiersTotal) {
+				fe.releaseSkippedNodeInputs(backend, node, execBuf)
+				execBuf.owned[nodeIdx] = false
+				execBuf.results[nodeIdx] = nil
+				return nil
+			}
 		}
 		if fe.isFoldedFrontier[nodeIdx] {
 			if cached := fe.foldedConstants[nodeIdx].Load(); cached != nil {
@@ -2749,6 +2846,7 @@ func (fe *FunctionExecutable) executeNode(backend *Backend, node *Node, execBuf 
 			}
 			if cacheBuf != nil {
 				if fe.foldedConstants[nodeIdx].CompareAndSwap(nil, cacheBuf) {
+					fe.foldedFrontiersFilled.Add(1)
 					if cloned {
 						backend.PutBuffer(result)
 						execBuf.results[nodeIdx] = cacheBuf

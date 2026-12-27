@@ -1599,3 +1599,61 @@ Verified GGUF tensor metadata of Ollama's `gemma4:e2b-it-bf16` matches `google/g
 | **`ollame` GSM8K** (`--limit 5`) | `Qwen3.5-4B:Q4_K_M` | Decode | `17.4 tok/s` | `17.1–17.6 tok/s` | **`17.5 tok/s`** (`100%` GSM8K on 5Q) | `18.4 tok/s` |
 
 Verification: `GOEXPERIMENT=simd go test ./...`, `go test` (no-SIMD), `GOEXPERIMENT=simd go test -race ./internal/gobackend/{scheduler,avx512,dot/matmul/avx512,fusedops/dense} ./gobackend`, `GOMLX_GO_SIMD_AVX512=0` AVX2 fallback tests, native AVX2 + hybrid P/E Linux pinning tests on `wallabi` (Intel i9-12900K), and ARM64 Darwin tests on `pea` (Apple M6) all pass.
+
+---
+
+## 2026-12-27: NVIDIA Dory2.0 4B (`BF16` GGUF, `K=4` Loops, Gated Delta Product) CPU Optimizations
+
+### Workload & Roofline Characterization
+
+Target model: `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (`BF16`, `7.67 GiB` loaded in `ollame`): `hidden_size=3072`, `intermediate_size=12288`, `hidden_act=relu2` (non-gated MLP), 52 physical layers (`14` input + `24` recurrent × `K=4` loops + `14` output = **124 effective layer passes/token**: `56` Gated Delta Product linear-attention passes, `53` `relu2` MLP passes, `15` NoPE full-attention passes), `linear_num_value_heads=96`, `linear_value_head_dim=32`, `linear_num_key_heads=8`, `linear_key_head_dim=64`, `linear_conv_kernel_dim=4`, `linear_num_householder=3` (virtual sequence length `3*S` with `2/3` of `Q` rows identically zero), `loop_conditioning_hidden_size=256`, `loop_adapter_rank=256`.
+
+- **Decode bandwidth roofline**: Because the 24 recurrent layers (`~3.56 GB`) exceed the 96 MiB L3 cache and are traversed 4× per token, each decode step streams **`16.03 GB`** of BF16 weights from DRAM. On the Ryzen 9 9950X3D test host (`~/.cache/gomlx/compute/hw_probe_v1.json`, dual-channel DDR5 read ceiling `58.8 GB/s`), the theoretical hardware floor is **`272.6 ms/tok` (`3.67 tok/s`)**.
+- **Baseline profiling** (`ollame` GSM8K `--limit 3`, `--kv-max-disk 0`, `cached_prompt_tokens=0`: prefill `310.2 tok/s`, decode `3.48 tok/s` / `287.3 ms/tok`; standalone `hf-generate` `1000`-token `swebench`: prefill `273.6 tok/s`, `MaxRSS=11.4 GiB`, `GOMLX_OP_PROFILE` op sum `3.3 s`):
+  1. **461 un-folded pure-constant `FusedDense` ops per step**: Dory2.0's loop-conditioning network (`mlp_0`, `mlp_2`, `entry_gamma/beta/input_mix/exit_gate`, `gamma_head/beta_head/gate_head/adapter_gate`) depends only on constant sinusoidal loop embeddings, yet `analyzeFoldedConstants` excluded `ConstantCacheNodeData` (`FusedDense`/`DotGeneral`), re-executing 461 constant matmuls on every prefill & decode step (`FusedDense` calls/run: `934` decode, `1401` prefill).
+  2. **Decomposed `Relu2` (`Square(Relu(x))`)**: `TypeRelu2` lacked a backend `ActivationType`, leaving 53 `[1, S, 12288]` `Mul` passes (`77.5 ms`) and preventing in-register `avx512DirectLHS6x64ToBF16Asm` BF16 store fusion on `up_proj`.
+  3. **`FusedLinearAttention` chunked prefill (`558.1 ms`, `17.45%` of CPU samples)**: Repeated Q/K/G/L work across all `96` V-heads (`12×` K-head repetition), computed full dense `3*S` Q rows even though `2/3` of GDP `m=3` Q rows are identically zero, ran 1-vector forward substitution on `D=32`, and spent `1.26 s` CPU samples in `math.archExp` when `minG < -40`.
+  4. **GDP `[v, k, q]` 1D Depthwise `ConvGeneral` (`~11 s` CPU samples)**: `ConvGeneral` converted `[1, S+3, 11264]` `BF16 → F32`, ran `F32` depthwise conv, converted `F32 → BF16`, and ran standalone `SiLU`; meanwhile `gomlx`'s `GatedDeltaProduct` concatenated `[v, k, q]` (`[1, S, 11264]`) before conv and sliced it back after (~2.5 GB memcpy/prefill), and uncached inference materialized a zero-pad `Concatenate`.
+
+### Optimizations Implemented
+
+1. **Pure-Constant `ConstantCacheNodeData` Folding & Multi-Frontier Interior Skipping (`internal/gobackend/folded_constants.go`, `executable.go`, `folded_constants_test.go`)**:
+   - Removed the `ConstantCacheNodeData` exclusion in `analyzeFoldedConstants` so pure-constant `FusedDense`/`DotGeneral` subgraphs fold into tiny cached output frontiers (`[1, 1, 3072]` / `[1, 1, 256]`, `~2.7 MiB` total for Dory2.0).
+   - Added `foldedSkipAllReady = -2` and `foldedFrontiersTotal` / `foldedFrontiersFilled` atomic counter on `FunctionExecutable` so interior nodes feeding multiple cached frontiers (e.g., `conds[loop]`) are skipped once all frontiers are populated (reset in `Finalize()`).
+   - **Impact**: Eliminated all 461 constant `FusedDense` ops/step (`934 → 473` decode, `1401 → 709` prefill; summed op time `334.7 → 282.5 ms` decode, `-100 ms` prefill).
+
+2. **First-Class `compute.ActivationRelu2` (`ActivationSquaredRelu`) + Fused In-Register AVX-512 Direct BF16 Store (`ops_fused.go`, `internal/gobackend/activations/`, `dot/matmul/epilogue.go`, `dot/matmul/avx512/large_direct_bf16*`, `fusedops/dense/{dense,multidense}.go`, `gomlx/ml/layers/activation/activation.go`, `gomlx/ml/nn/quantized_dense.go`)**:
+   - Added `ActivationRelu2` (`y = max(x, 0)^2`, alias `ActivationSquaredRelu`, `VJPRequiresInput() == false` with `dy/dx = 2*max(x, 0)` or `2*sqrt(max(y, 0))`) across scalar, portable SIMD forward/VJP/RowPostOp (`Float32`, `Float64`, `BFloat16`, `Float16`), compliance tests (`support/backendtest/fused_activation.go`), and GoMLX `activation.TypeRelu2` / `nn.QuantizedDense` / `autodiff`.
+   - Added `Epilogue.ActivationType`, `HasNonActivationWork()`, and `actMode` (`0=none, 1=Relu, 2=Relu2`) to `avx512DirectLHS6x64ToBF16Asm` (`large_direct_bf16_store_amd64.s`), fusing `VMAXPS` + `VMULPS` in ZMM registers immediately before `VCVTNE2PS2BF16` with zero extra L2 tile pass.
+   - **Impact**: Eliminated all 53 `[1, S, 12288]` `Mul` passes (`Mul` `77.5 → 39.5 ms`), and `up_proj` `FusedDense` with fused `Relu2` ran slightly faster (`230.3 → 226.7 ms`) than prior `Relu` without direct BF16 store.
+
+3. **`FusedLinearAttention` Chunked Prefill Optimizations (`internal/gobackend/fusedops/linear_attention_{chunked,simd,test}.go`)**:
+   - **K-head sub-group sharing (`headRepeat > 1`)**: Partitioned each K-head's V-heads into `subGroups` so `totalKGroups * subGroups >= effPar` while keeping per-subgroup state `<= 128 KiB` (L2-resident). For Dory2.0 (`8` K-heads × `12` V-heads, `effPar=16`), runs `16` tasks of `6` V-heads sharing `Q, K, Q@K^T, K@K^T, K^T` (**6× reduction** in redundant Q/K work), using dynamically sized pooled `extraStates`.
+   - **Exact sparse-Q row compaction (`len(qNonZero)*4 <= c*3`)**: Compacts non-zero `Q` rows so `Q@K^T`, `attnA`, `Q_dec@S`, and `A@U` perform **3× fewer FLOPs** for GDP `m=3` with exact output.
+   - **4-row × `2*vLen`-col blocked `unitLowerTriSolveF32SIMD`**: Pinned 8 independent FMA accumulators in SIMD registers and resolved each 4×4 diagonal block in registers (fixing `D=32` previously falling back to a 1-vector loop).
+   - **Shared `K^T @ (fac * U)` state update & raised `fastExp` threshold**: Transposed `kChunk → kChunkT` once per K-head sub-group via `transposeF32Blocked` + SIMD in-place `uMat` scaling; raised `fastExp` threshold from `minG >= -40` to `-80` with `-88` underflow short-circuit (`math.archExp` `1.26 s → < 0.1 s`).
+   - **Impact**: `FusedLinearAttention` prefill dropped **`558.1 → 265.0 ms` (`2.11×` faster)** (`17.45% → 7.69%` of CPU samples).
+
+4. **Native Half-Precision 1D Depthwise `ConvGeneral` + Fused `SiLU` + GDP Per-Stream Prefill Conv1D (`internal/gobackend/conv/{conv,depthwise1d,depthwise1d_simd}.go`, `executable.go`, `gomlx/ml/layers/attention/linear/{gdp,ops,builder}.go`)**:
+   - Implemented native `BFloat16` and `Float16` channels-last 1D depthwise `ConvGeneral` with `Float32` accumulation (accepting `Float32` or half-precision kernels pre-deinterleaved into even/odd blocks), in-register fused `SiLU` (`conv1DDepthwiseK4{BF16,F16}SIMD`), and general activation support.
+   - Extended `fuseConvPostOps` (`Conv1DDepthwiseFusionTarget`) to fuse `[ConvertDType(half→F32)] → Conv1DDepthwise → [Reshape/DynamicReshape] → [ConvertDType(F32→half)] → [FusedActivation]` into a single native half-precision `ConvGeneral`.
+   - In `gomlx`'s `GatedDeltaProduct` (`gdp.go`), ran channel-independent causal depthwise Conv1d + activation separately on `vProj`, `kProj`, and `qProj` for prefill / dynamic `S` (`seqDim != 1`), eliminating `[B, S, 11264]` `Concatenate` + `Slice` (`~2.5 GB` memcpy/prefill), and enabled `PaddingPerDim([][2]int{{padLen, 0}})` in `causalDepthwiseConv1D` (`ops.go`, `builder.go`) when `!IsTraining && convState == nil` (keeping explicit zero-pad concat during training because `autodiff.convVJPWrtX` rejects asymmetric left padding).
+   - **Impact**: `Conv1D + ConvertDType + SiLU` dropped from `~11 s → 1.52 s` CPU samples (`4.1×` less CPU), `Slice` `59 → 10 ms`, `ConvertDType` `224 → 110 ms`, `MaxRSS` `11.5 → 10.9 GiB`.
+
+### Discarded / Deferred Analysis Notes
+
+- **CCD-interleaving `DRAMWorkers` for decode**: Checked `hw_probe_v1.json` and L3 topology — dual-channel DDR5 saturates at `58.8 GB/s` at 8 cores on CCD 0 (`58.2 GB/s` at 16 cores), and current decode (`3.60 tok/s` = `278.1 ms/tok`) already sustains **`57.6 GB/s` (`98.0%` of hardware DDR5 ceiling)** across `16.03 GB/tok`. Interleaving CCDs cannot raise the dual-channel DDR5 ceiling.
+- **Eliminating stateful `Concatenate([convState, x])` when `convState != nil`**: After per-stream conv1d and native BF16+SiLU fusion, total `runtime.memmove` across the entire model is `2.12%` of CPU samples, while `avx512DirectLHS6x64*` GEMM accounts for **`68.4%`** (running at `~8.8 TFLOP/s` across 16 cores). Left unchanged to avoid unnecessary graph/kernel complexity.
+
+### Results Summary (AMD Ryzen 9 9950X3D, AVX-512, Go `1.27.4`, `GOEXPERIMENT=simd`, `--kv-max-disk 0`, `cached_prompt_tokens=0`)
+
+| Benchmark | Metric | Baseline | **Optimized (Steps 1–4)** | Delta |
+| :--- | :--- | ---: | ---: | ---: |
+| **Standalone `hf-generate`** (`swebench`, `n=3`, `1000` tok) | Prefill | `273.60 tok/s` (`8.1 s`) | **`340.23 tok/s` (`6.5 s`)** | **`+24.3%`** |
+| **Standalone `hf-generate`** (`swebench`, `1000` tok) | `FusedLinearAttention` / `MaxRSS` | `558.1 ms` / `11.4 GiB` | **`265.0 ms` / `10.9 GiB`** | **`2.11×` / `-0.5 GiB`** |
+| **`ollame` GSM8K** (`--limit 3`, `3,196` prompt tok) | Prefill | `310.2 tok/s` (`10.30 s`) | **`409.5 tok/s` (`7.81 s`)** | **`+32.0%`** |
+| **`ollame` GSM8K** (`--limit 3`) | Decode / GSM8K | `3.48 tok/s` (`287.3 ms/tok`) / `66.7%` | **`3.59 tok/s` (`278.7 ms/tok`) / `66.7%`** | **`+3.1%`** |
+| **`ollame` GSM8K** (`--limit 5`, `5,103` prompt tok, `373` eval tok) | Prefill | — | **`409.0 tok/s` (`12.48 s`)** | **`+31.9%` vs limit-3 base** |
+| **`ollame` GSM8K** (`--limit 5`) | Decode / E2E / GSM8K | — | **`3.60 tok/s` (`278.1 ms/tok`, `98.0%` DDR5) / `3.21 tok/s` / `80.0%`** | **`+3.3%` / `+8.8%`** |
+
+Verification: `GOEXPERIMENT=simd go test ./...`, no-SIMD `go test`, `GOEXPERIMENT=simd go test -race`, `GOMLX_GO_SIMD_AVX512=0` AVX2 fallback tests, native AVX2 tests on `wallabi` (Intel i9-12900K), ARM64 NEON/SME tests on `pea` (Apple M6), and `gomlx` `ml/layers/activation`, `ml/layers/attention/linear`, `ml/nn`, `ml/zoo/transformer` (`TestDory2`), and `core/autodiff` tests all pass.

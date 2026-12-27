@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-const _ActivationTypeName = "NoneReluSigmoidHardSigmoidLeakyReluSeluSiluHardSwishTanhGeluGeluApproximateSwiGLUSoftplus"
+const _ActivationTypeName = "NoneReluSigmoidHardSigmoidLeakyReluSeluSiluHardSwishTanhGeluGeluApproximateSwiGLUSoftplusRelu2"
 
-var _ActivationTypeIndex = [...]uint8{0, 4, 8, 15, 26, 35, 39, 43, 52, 56, 60, 75, 81, 89}
+var _ActivationTypeIndex = [...]uint8{0, 4, 8, 15, 26, 35, 39, 43, 52, 56, 60, 75, 81, 89, 94}
 
-const _ActivationTypeLowerName = "nonerelusigmoidhardsigmoidleakyreluselusiluhardswishtanhgelugeluapproximateswiglusoftplus"
+const _ActivationTypeLowerName = "nonerelusigmoidhardsigmoidleakyreluselusiluhardswishtanhgelugeluapproximateswiglusoftplusrelu2"
 
 func (i ActivationType) String() string {
 	if i < 0 || i >= ActivationType(len(_ActivationTypeIndex)-1) {
@@ -37,9 +37,10 @@ func _ActivationTypeNoOp() {
 	_ = x[ActivationGeluApproximate-(10)]
 	_ = x[ActivationSwiGLU-(11)]
 	_ = x[ActivationSoftplus-(12)]
+	_ = x[ActivationRelu2-(13)]
 }
 
-var _ActivationTypeValues = []ActivationType{ActivationNone, ActivationRelu, ActivationSigmoid, ActivationHardSigmoid, ActivationLeakyRelu, ActivationSelu, ActivationSilu, ActivationHardSwish, ActivationTanh, ActivationGelu, ActivationGeluApproximate, ActivationSwiGLU, ActivationSoftplus}
+var _ActivationTypeValues = []ActivationType{ActivationNone, ActivationRelu, ActivationSigmoid, ActivationHardSigmoid, ActivationLeakyRelu, ActivationSelu, ActivationSilu, ActivationHardSwish, ActivationTanh, ActivationGelu, ActivationGeluApproximate, ActivationSwiGLU, ActivationSoftplus, ActivationRelu2}
 
 var _ActivationTypeNameToValueMap = map[string]ActivationType{
 	_ActivationTypeName[0:4]:        ActivationNone,
@@ -68,6 +69,8 @@ var _ActivationTypeNameToValueMap = map[string]ActivationType{
 	_ActivationTypeLowerName[75:81]: ActivationSwiGLU,
 	_ActivationTypeName[81:89]:      ActivationSoftplus,
 	_ActivationTypeLowerName[81:89]: ActivationSoftplus,
+	_ActivationTypeName[89:94]:      ActivationRelu2,
+	_ActivationTypeLowerName[89:94]: ActivationRelu2,
 }
 
 var _ActivationTypeNames = []string{
@@ -84,6 +87,7 @@ var _ActivationTypeNames = []string{
 	_ActivationTypeName[60:75],
 	_ActivationTypeName[75:81],
 	_ActivationTypeName[81:89],
+	_ActivationTypeName[89:94],
 }
 
 // ActivationTypeString retrieves an enum value from the enum constants string name.

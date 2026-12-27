@@ -3,6 +3,7 @@
 package matmul
 
 import (
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/internal/gobackend"
@@ -38,6 +39,11 @@ type Epilogue[T any] struct {
 	// Activation is an optional in-place activation function applied to a row or slice.
 	// Matmul remains completely agnostic to the specific activation implementation.
 	Activation func(data []T)
+
+	// ActivationType optionally records the ActivationType corresponding to Activation so
+	// specialized microkernels (e.g. direct-to-BF16 AVX-512 store) can fuse simple activations
+	// such as Relu or Relu2 directly in SIMD registers prior to dtype conversion.
+	ActivationType compute.ActivationType
 
 	// RowPostOp is an optional fused row post-op applying copy/in-place scalar bias,
 	// elementwise vector addition (ConvGeneral residual or FusedDense column bias), and activation:
@@ -80,12 +86,18 @@ type Epilogue[T any] struct {
 	DirectOut any
 }
 
+// HasNonActivationWork returns true if the epilogue applies any non-activation value transform
+// (bias, row bias, residual addition, or clamp).
+func (e Epilogue[T]) HasNonActivationWork() bool {
+	return len(e.Bias) > 0 || len(e.RowBias) > 0 || len(e.Residual) > 0 || e.HasClamp
+}
+
 // HasValueWork returns true if the epilogue transforms output values (bias, residual,
 // activation, or clamp), excluding pure store/conversion hooks (TilePostStore, DirectTileStore,
 // DirectOut).
 func (e Epilogue[T]) HasValueWork() bool {
-	return len(e.Bias) > 0 || len(e.RowBias) > 0 || len(e.Residual) > 0 ||
-		e.Activation != nil || e.RowPostOp != nil || e.HasClamp || e.BiasTileActivation != nil
+	return e.HasNonActivationWork() ||
+		e.Activation != nil || e.RowPostOp != nil || e.BiasTileActivation != nil
 }
 
 // HasWork returns true if the epilogue contains any bias, residual, activation, clamp, or post-store hook.

@@ -53,6 +53,46 @@ func ReluBFloat16SIMD(in, out []bfloat16.BFloat16) { //alt:bfloat16
 	}
 }
 
+func Relu2BFloat16SIMD(in, out []bfloat16.BFloat16) { //alt:bfloat16
+//alt:float16 func Relu2Float16SIMD(in, out []float16.Float16) {
+	n := len(in)
+	if n == 0 {
+		return
+	}
+	dummy := simd.BroadcastUint16s(0)
+	vecLen := dummy.Len()
+	vZero := simd.BroadcastFloat32s(0)
+	i := 0
+	for ; i+vecLen <= n; i += vecLen {
+		v := bfloat16.LoadBFloat16s(in[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 v := float16.LoadFloat16s(in[i : i+vecLen])
+		even, odd := bfloat16.ToFloat32SIMD(v) //alt:bfloat16
+		//alt:float16 even, odd := float16.ToFloat32SIMD(v)
+		even = even.Max(vZero)
+		odd = odd.Max(vZero)
+		even = even.Mul(even)
+		odd = odd.Mul(odd)
+		res := bfloat16.FromFloat32SIMD(even, odd) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(even, odd)
+		bfloat16.StoreBFloat16s(res, out[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16s(res, out[i : i+vecLen])
+	}
+	if i < n {
+		v, _ := bfloat16.LoadBFloat16sPart(in[i:]) //alt:bfloat16
+		//alt:float16 v, _ := float16.LoadFloat16sPart(in[i:])
+		even, odd := bfloat16.ToFloat32SIMD(v) //alt:bfloat16
+		//alt:float16 even, odd := float16.ToFloat32SIMD(v)
+		even = even.Max(vZero)
+		odd = odd.Max(vZero)
+		even = even.Mul(even)
+		odd = odd.Mul(odd)
+		res := bfloat16.FromFloat32SIMD(even, odd) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(even, odd)
+		bfloat16.StoreBFloat16sPart(res, out[i:]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16sPart(res, out[i:])
+	}
+}
+
 func SigmoidBFloat16SIMD(in, out []bfloat16.BFloat16) { //alt:bfloat16
 //alt:float16 func SigmoidFloat16SIMD(in, out []float16.Float16) {
 	n := len(in)
@@ -743,6 +783,106 @@ func vjpHardSigmoidBFloat16SIMD(y, x, dOutput, dx []bfloat16.BFloat16) { //alt:b
 			bfloat16.StoreBFloat16sPart(res, dx[i:]) //alt:bfloat16
 			//alt:float16 float16.StoreFloat16sPart(res, dx[i:])
 		}
+	}
+}
+
+// vjpRelu2BFloat16SIMD computes the Squared ReLU (Relu2) VJP:
+// dx = dOutput * 2 * max(x, 0) when x is provided, or dOutput * 2 * sqrt(y) for y > 0 else 0.
+func vjpRelu2BFloat16SIMD(y, x, dOutput, dx []bfloat16.BFloat16) { //alt:bfloat16
+//alt:float16 // vjpRelu2Float16SIMD computes the Squared ReLU (Relu2) VJP:
+//alt:float16 // dx = dOutput * 2 * max(x, 0) when x is provided, or dOutput * 2 * sqrt(y) for y > 0 else 0.
+//alt:float16 func vjpRelu2Float16SIMD(y, x, dOutput, dx []float16.Float16) {
+	n := len(dOutput)
+	if n == 0 {
+		return
+	}
+	dummy := simd.BroadcastUint16s(0)
+	vecLen := dummy.Len()
+	vZero := simd.BroadcastFloat32s(0)
+	if len(x) > 0 {
+		i := 0
+		for ; i+vecLen <= n; i += vecLen {
+			vX := bfloat16.LoadBFloat16s(x[i : i+vecLen]) //alt:bfloat16
+			//alt:float16 vX := float16.LoadFloat16s(x[i : i+vecLen])
+			evenX, oddX := bfloat16.ToFloat32SIMD(vX) //alt:bfloat16
+			//alt:float16 evenX, oddX := float16.ToFloat32SIMD(vX)
+
+			vDOut := bfloat16.LoadBFloat16s(dOutput[i : i+vecLen]) //alt:bfloat16
+			//alt:float16 vDOut := float16.LoadFloat16s(dOutput[i : i+vecLen])
+			evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+			//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+
+			evenDx := selectFloat32s(evenX.Greater(vZero), evenDOut.Mul(evenX.Add(evenX)), vZero)
+			oddDx := selectFloat32s(oddX.Greater(vZero), oddDOut.Mul(oddX.Add(oddX)), vZero)
+
+			res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+			//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+			bfloat16.StoreBFloat16s(res, dx[i : i+vecLen]) //alt:bfloat16
+			//alt:float16 float16.StoreFloat16s(res, dx[i : i+vecLen])
+		}
+		if i < n {
+			vX, _ := bfloat16.LoadBFloat16sPart(x[i:]) //alt:bfloat16
+			//alt:float16 vX, _ := float16.LoadFloat16sPart(x[i:])
+			evenX, oddX := bfloat16.ToFloat32SIMD(vX) //alt:bfloat16
+			//alt:float16 evenX, oddX := float16.ToFloat32SIMD(vX)
+
+			vDOut, _ := bfloat16.LoadBFloat16sPart(dOutput[i:]) //alt:bfloat16
+			//alt:float16 vDOut, _ := float16.LoadFloat16sPart(dOutput[i:])
+			evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+			//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+
+			evenDx := selectFloat32s(evenX.Greater(vZero), evenDOut.Mul(evenX.Add(evenX)), vZero)
+			oddDx := selectFloat32s(oddX.Greater(vZero), oddDOut.Mul(oddX.Add(oddX)), vZero)
+
+			res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+			//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+			bfloat16.StoreBFloat16sPart(res, dx[i:]) //alt:bfloat16
+			//alt:float16 float16.StoreFloat16sPart(res, dx[i:])
+		}
+		return
+	}
+	i := 0
+	for ; i+vecLen <= n; i += vecLen {
+		vY := bfloat16.LoadBFloat16s(y[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 vY := float16.LoadFloat16s(y[i : i+vecLen])
+		evenY, oddY := bfloat16.ToFloat32SIMD(vY) //alt:bfloat16
+		//alt:float16 evenY, oddY := float16.ToFloat32SIMD(vY)
+
+		vDOut := bfloat16.LoadBFloat16s(dOutput[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 vDOut := float16.LoadFloat16s(dOutput[i : i+vecLen])
+		evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+		//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+
+		evenRoot := evenY.Max(vZero).Sqrt()
+		oddRoot := oddY.Max(vZero).Sqrt()
+		evenDx := selectFloat32s(evenY.Greater(vZero), evenDOut.Mul(evenRoot.Add(evenRoot)), vZero)
+		oddDx := selectFloat32s(oddY.Greater(vZero), oddDOut.Mul(oddRoot.Add(oddRoot)), vZero)
+
+		res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+		bfloat16.StoreBFloat16s(res, dx[i : i+vecLen]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16s(res, dx[i : i+vecLen])
+	}
+	if i < n {
+		vY, _ := bfloat16.LoadBFloat16sPart(y[i:]) //alt:bfloat16
+		//alt:float16 vY, _ := float16.LoadFloat16sPart(y[i:])
+		evenY, oddY := bfloat16.ToFloat32SIMD(vY) //alt:bfloat16
+		//alt:float16 evenY, oddY := float16.ToFloat32SIMD(vY)
+
+		vDOut, _ := bfloat16.LoadBFloat16sPart(dOutput[i:]) //alt:bfloat16
+		//alt:float16 vDOut, _ := float16.LoadFloat16sPart(dOutput[i:])
+		evenDOut, oddDOut := bfloat16.ToFloat32SIMD(vDOut) //alt:bfloat16
+		//alt:float16 evenDOut, oddDOut := float16.ToFloat32SIMD(vDOut)
+
+		evenRoot := evenY.Max(vZero).Sqrt()
+		oddRoot := oddY.Max(vZero).Sqrt()
+		evenDx := selectFloat32s(evenY.Greater(vZero), evenDOut.Mul(evenRoot.Add(evenRoot)), vZero)
+		oddDx := selectFloat32s(oddY.Greater(vZero), oddDOut.Mul(oddRoot.Add(oddRoot)), vZero)
+
+		res := bfloat16.FromFloat32SIMD(evenDx, oddDx) //alt:bfloat16
+		//alt:float16 res := float16.FromFloat32SIMD(evenDx, oddDx)
+		bfloat16.StoreBFloat16sPart(res, dx[i:]) //alt:bfloat16
+		//alt:float16 float16.StoreFloat16sPart(res, dx[i:])
 	}
 }
 

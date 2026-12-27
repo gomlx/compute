@@ -496,6 +496,7 @@ func execFusedDenseHalf[T float16.Float16 | bfloat16.BFloat16](
 	epilogue := matmul.Epilogue[float32]{
 		Bias:                       biasF32,
 		Activation:                 actFn,
+		ActivationType:             data.options.Activation.Type,
 		RowPostOp:                  rowPostOpFn,
 		BiasTileActivation:         biasTileFn,
 		ActivationMinParallelChunk: actMinChunk,

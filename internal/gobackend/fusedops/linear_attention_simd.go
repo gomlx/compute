@@ -9,6 +9,7 @@ import (
 	"simd"
 
 	"github.com/gomlx/compute/internal/gobackend"
+	"github.com/gomlx/compute/support/simdmath"
 )
 
 func init() {
@@ -24,6 +25,9 @@ func init() {
 	scaleAddSliceF32Fn = scaleAddSliceF32SIMD
 	scaleCopySliceF32Fn = scaleCopySliceF32SIMD
 	scaleRowMulAddMatF32Fn = scaleRowMulAddMatF32SIMD
+	scaleRowAOnlyF32Fn = scaleRowAOnlyF32SIMD
+	scaleRowLOnlyF32Fn = scaleRowLOnlyF32SIMD
+	expAndInvF32Fn = expAndInvF32SIMD
 	linearAttnDecode1DirectF32Fn = linearAttnDecode1DirectF32SIMD
 
 	vLen := simd.BroadcastFloat32s(0).Len()
@@ -1020,45 +1024,171 @@ func linearAttnChannelTileFloat64SIMD(
 }
 
 // unitLowerTriSolveF32SIMD solves (I + L) X = X in-place for unit lower-triangular L [c, c]
-// and X [c, D], keeping 4*vLen columns of X[i, :] pinned in SIMD registers across j = 0..i-1.
+// and X [c, D]. Processes 4 rows of X simultaneously across 2*vLen columns (8 independent FMA
+// accumulators pinned in SIMD registers across j = 0..i-1) and resolves the 4x4 diagonal block
+// entirely in registers, cutting X[j] loads by 4x and saturating dual FMA pipelines.
 func unitLowerTriSolveF32SIMD(L, X []float32, c, D int) {
+	if c <= 1 || D <= 0 {
+		return
+	}
+	_ = L[c*c-1]
+	_ = X[c*D-1]
 	vLen := simd.BroadcastFloat32s(0).Len()
 	vLen2 := vLen * 2
-	vLen4 := vLen * 4
-	for i := 1; i < c; i++ {
+
+	i := 1
+	for ; i+3 < c; i += 4 {
+		l0 := L[i*c:]
+		l1 := L[(i+1)*c:]
+		l2 := L[(i+2)*c:]
+		l3 := L[(i+3)*c:]
+		x0 := X[i*D:]
+		x1 := X[(i+1)*D:]
+		x2 := X[(i+2)*D:]
+		x3 := X[(i+3)*D:]
+
+		l10 := simd.BroadcastFloat32s(-l1[i])
+		l20 := simd.BroadcastFloat32s(-l2[i])
+		l21 := simd.BroadcastFloat32s(-l2[i+1])
+		l30 := simd.BroadcastFloat32s(-l3[i])
+		l31 := simd.BroadcastFloat32s(-l3[i+1])
+		l32 := simd.BroadcastFloat32s(-l3[i+2])
+
+		d := 0
+		for ; d+vLen2 <= D; d += vLen2 {
+			a00 := simd.LoadFloat32s(x0[d:])
+			a01 := simd.LoadFloat32s(x0[d+vLen:])
+			a10 := simd.LoadFloat32s(x1[d:])
+			a11 := simd.LoadFloat32s(x1[d+vLen:])
+			a20 := simd.LoadFloat32s(x2[d:])
+			a21 := simd.LoadFloat32s(x2[d+vLen:])
+			a30 := simd.LoadFloat32s(x3[d:])
+			a31 := simd.LoadFloat32s(x3[d+vLen:])
+
+			xjOff := d
+			for j := range i {
+				xj0 := simd.LoadFloat32s(X[xjOff:])
+				xj1 := simd.LoadFloat32s(X[xjOff+vLen:])
+				xjOff += D
+
+				nl0 := simd.BroadcastFloat32s(-l0[j])
+				a00 = nl0.MulAdd(xj0, a00)
+				a01 = nl0.MulAdd(xj1, a01)
+
+				nl1 := simd.BroadcastFloat32s(-l1[j])
+				a10 = nl1.MulAdd(xj0, a10)
+				a11 = nl1.MulAdd(xj1, a11)
+
+				nl2 := simd.BroadcastFloat32s(-l2[j])
+				a20 = nl2.MulAdd(xj0, a20)
+				a21 = nl2.MulAdd(xj1, a21)
+
+				nl3 := simd.BroadcastFloat32s(-l3[j])
+				a30 = nl3.MulAdd(xj0, a30)
+				a31 = nl3.MulAdd(xj1, a31)
+			}
+
+			// Resolve 4x4 unit lower-triangular diagonal block in registers.
+			a10 = l10.MulAdd(a00, a10)
+			a11 = l10.MulAdd(a01, a11)
+
+			a20 = l20.MulAdd(a00, a20)
+			a21 = l20.MulAdd(a01, a21)
+			a20 = l21.MulAdd(a10, a20)
+			a21 = l21.MulAdd(a11, a21)
+
+			a30 = l30.MulAdd(a00, a30)
+			a31 = l30.MulAdd(a01, a31)
+			a30 = l31.MulAdd(a10, a30)
+			a31 = l31.MulAdd(a11, a31)
+			a30 = l32.MulAdd(a20, a30)
+			a31 = l32.MulAdd(a21, a31)
+
+			a00.Store(x0[d:])
+			a01.Store(x0[d+vLen:])
+			a10.Store(x1[d:])
+			a11.Store(x1[d+vLen:])
+			a20.Store(x2[d:])
+			a21.Store(x2[d+vLen:])
+			a30.Store(x3[d:])
+			a31.Store(x3[d+vLen:])
+		}
+		for ; d+vLen <= D; d += vLen {
+			a0 := simd.LoadFloat32s(x0[d:])
+			a1 := simd.LoadFloat32s(x1[d:])
+			a2 := simd.LoadFloat32s(x2[d:])
+			a3 := simd.LoadFloat32s(x3[d:])
+
+			xjOff := d
+			for j := range i {
+				xj := simd.LoadFloat32s(X[xjOff:])
+				xjOff += D
+				a0 = simd.BroadcastFloat32s(-l0[j]).MulAdd(xj, a0)
+				a1 = simd.BroadcastFloat32s(-l1[j]).MulAdd(xj, a1)
+				a2 = simd.BroadcastFloat32s(-l2[j]).MulAdd(xj, a2)
+				a3 = simd.BroadcastFloat32s(-l3[j]).MulAdd(xj, a3)
+			}
+
+			a1 = l10.MulAdd(a0, a1)
+			a2 = l21.MulAdd(a1, l20.MulAdd(a0, a2))
+			a3 = l32.MulAdd(a2, l31.MulAdd(a1, l30.MulAdd(a0, a3)))
+
+			a0.Store(x0[d:])
+			a1.Store(x1[d:])
+			a2.Store(x2[d:])
+			a3.Store(x3[d:])
+		}
+		for ; d < D; d++ {
+			a0, a1, a2, a3 := x0[d], x1[d], x2[d], x3[d]
+			xjOff := d
+			for j := range i {
+				xj := X[xjOff]
+				xjOff += D
+				a0 -= l0[j] * xj
+				a1 -= l1[j] * xj
+				a2 -= l2[j] * xj
+				a3 -= l3[j] * xj
+			}
+			a1 -= l1[i] * a0
+			a2 -= l2[i]*a0 + l2[i+1]*a1
+			a3 -= l3[i]*a0 + l3[i+1]*a1 + l3[i+2]*a2
+			x0[d], x1[d], x2[d], x3[d] = a0, a1, a2, a3
+		}
+	}
+
+	// Remainder 1..3 rows.
+	for ; i < c; i++ {
 		lRow := L[i*c : i*c+i]
 		xI := X[i*D : (i+1)*D]
 		d := 0
-		for ; d+vLen4 <= D; d += vLen4 {
-			acc0 := simd.LoadFloat32s(xI[d:])
-			acc1 := simd.LoadFloat32s(xI[d+vLen:])
-			acc2 := simd.LoadFloat32s(xI[d+vLen2:])
-			acc3 := simd.LoadFloat32s(xI[d+vLen2+vLen:])
+		for ; d+vLen2 <= D; d += vLen2 {
+			a0 := simd.LoadFloat32s(xI[d:])
+			a1 := simd.LoadFloat32s(xI[d+vLen:])
+			xjOff := d
 			for j := range i {
 				nl := simd.BroadcastFloat32s(-lRow[j])
-				xJ := X[j*D+d:]
-				acc0 = nl.MulAdd(simd.LoadFloat32s(xJ), acc0)
-				acc1 = nl.MulAdd(simd.LoadFloat32s(xJ[vLen:]), acc1)
-				acc2 = nl.MulAdd(simd.LoadFloat32s(xJ[vLen2:]), acc2)
-				acc3 = nl.MulAdd(simd.LoadFloat32s(xJ[vLen2+vLen:]), acc3)
+				a0 = nl.MulAdd(simd.LoadFloat32s(X[xjOff:]), a0)
+				a1 = nl.MulAdd(simd.LoadFloat32s(X[xjOff+vLen:]), a1)
+				xjOff += D
 			}
-			acc0.Store(xI[d:])
-			acc1.Store(xI[d+vLen:])
-			acc2.Store(xI[d+vLen2:])
-			acc3.Store(xI[d+vLen2+vLen:])
+			a0.Store(xI[d:])
+			a1.Store(xI[d+vLen:])
 		}
 		for ; d+vLen <= D; d += vLen {
-			acc0 := simd.LoadFloat32s(xI[d:])
+			a0 := simd.LoadFloat32s(xI[d:])
+			xjOff := d
 			for j := range i {
-				nl := simd.BroadcastFloat32s(-lRow[j])
-				acc0 = nl.MulAdd(simd.LoadFloat32s(X[j*D+d:]), acc0)
+				a0 = simd.BroadcastFloat32s(-lRow[j]).MulAdd(simd.LoadFloat32s(X[xjOff:]), a0)
+				xjOff += D
 			}
-			acc0.Store(xI[d:])
+			a0.Store(xI[d:])
 		}
 		for ; d < D; d++ {
 			acc := xI[d]
+			xjOff := d
 			for j := range i {
-				acc -= lRow[j] * X[j*D+d]
+				acc -= lRow[j] * X[xjOff]
+				xjOff += D
 			}
 			xI[d] = acc
 		}
@@ -1143,4 +1273,48 @@ func scaleRowMulAddMatF32SIMD(aRow, lRow, qkRow, kkRow, invExpG []float32, expGi
 		aRow[j] = qkRow[j] * (expGi * invExpG[j])
 	}
 	aRow[i] = qkRow[i]
+}
+
+func scaleRowAOnlyF32SIMD(aRow, qkRow, invExpG []float32, expGi float32, i int) {
+	vLen := simd.BroadcastFloat32s(0).Len()
+	vExp := simd.BroadcastFloat32s(expGi)
+	j := 0
+	for ; j+vLen <= i; j += vLen {
+		vD := vExp.Mul(simd.LoadFloat32s(invExpG[j:]))
+		simd.LoadFloat32s(qkRow[j:]).Mul(vD).Store(aRow[j:])
+	}
+	for ; j < i; j++ {
+		aRow[j] = qkRow[j] * (expGi * invExpG[j])
+	}
+	aRow[i] = qkRow[i]
+}
+
+func scaleRowLOnlyF32SIMD(lRow, kkRow, invExpG []float32, bExp float32, i int) {
+	vLen := simd.BroadcastFloat32s(0).Len()
+	vBExp := simd.BroadcastFloat32s(bExp)
+	j := 0
+	for ; j+vLen <= i; j += vLen {
+		vD := vBExp.Mul(simd.LoadFloat32s(invExpG[j:]))
+		simd.LoadFloat32s(kkRow[j:]).Mul(vD).Store(lRow[j:])
+	}
+	for ; j < i; j++ {
+		lRow[j] = kkRow[j] * (bExp * invExpG[j])
+	}
+}
+
+func expAndInvF32SIMD(expOut, invOut, in []float32) {
+	n := len(in)
+	vLen := simd.BroadcastFloat32s(0).Len()
+	vOne := simd.BroadcastFloat32s(1.0)
+	i := 0
+	for ; i+vLen <= n; i += vLen {
+		eg := simdmath.ExpFloat32(simd.LoadFloat32s(in[i:]))
+		eg.Store(expOut[i:])
+		vOne.Div(eg).Store(invOut[i:])
+	}
+	for ; i < n; i++ {
+		eg := float32(math.Exp(float64(in[i])))
+		expOut[i] = eg
+		invOut[i] = 1.0 / eg
+	}
 }

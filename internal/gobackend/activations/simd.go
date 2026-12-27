@@ -64,6 +64,7 @@ func registerSIMD() {
 	RegisterKernel[float32]("simd:gelu", compute.ActivationGelu, GeluExactFloat32SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[float32]("simd:geluapprox", compute.ActivationGeluApproximate, GeluApproxFloat32SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[float32]("simd:softplus", compute.ActivationSoftplus, SoftplusFloat32SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterKernel[float32]("simd:relu2", compute.ActivationRelu2, Relu2Float32SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLU[float32]("simd:swiglu", SwiGLUFloat32SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 
 	// Float32 Fused RowPostOp (single-pass bias + residual + activation)
@@ -78,6 +79,7 @@ func registerSIMD() {
 	RegisterRowPostOp[float32]("simd:row_gelu", compute.ActivationGelu, RowPostOpGeluExactFloat32SIMD, PrioritySIMD)
 	RegisterRowPostOp[float32]("simd:row_geluapprox", compute.ActivationGeluApproximate, RowPostOpGeluApproxFloat32SIMD, PrioritySIMD)
 	RegisterRowPostOp[float32]("simd:row_softplus", compute.ActivationSoftplus, RowPostOpSoftplusFloat32SIMD, PrioritySIMD)
+	RegisterRowPostOp[float32]("simd:row_relu2", compute.ActivationRelu2, RowPostOpRelu2Float32SIMD, PrioritySIMD)
 
 	// Float64 Forward
 	RegisterKernel[float64]("simd:relu", compute.ActivationRelu, ReluFloat64SIMD, PrioritySIMD, &SIMDSimpleMetadata)
@@ -91,6 +93,7 @@ func registerSIMD() {
 	RegisterKernel[float64]("simd:gelu", compute.ActivationGelu, GeluExactFloat64SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[float64]("simd:geluapprox", compute.ActivationGeluApproximate, GeluApproxFloat64SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[float64]("simd:softplus", compute.ActivationSoftplus, SoftplusFloat64SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterKernel[float64]("simd:relu2", compute.ActivationRelu2, Relu2Float64SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLU[float64]("simd:swiglu", SwiGLUFloat64SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 
 	// Float64 Fused RowPostOp (single-pass bias + residual + activation)
@@ -105,6 +108,7 @@ func registerSIMD() {
 	RegisterRowPostOp[float64]("simd:row_gelu", compute.ActivationGelu, RowPostOpGeluExactFloat64SIMD, PrioritySIMD)
 	RegisterRowPostOp[float64]("simd:row_geluapprox", compute.ActivationGeluApproximate, RowPostOpGeluApproxFloat64SIMD, PrioritySIMD)
 	RegisterRowPostOp[float64]("simd:row_softplus", compute.ActivationSoftplus, RowPostOpSoftplusFloat64SIMD, PrioritySIMD)
+	RegisterRowPostOp[float64]("simd:row_relu2", compute.ActivationRelu2, RowPostOpRelu2Float64SIMD, PrioritySIMD)
 
 	// BFloat16 Forward
 	RegisterKernel[bfloat16.BFloat16]("simd:relu", compute.ActivationRelu, ReluBFloat16SIMD, PrioritySIMD, &SIMDSimpleMetadata)
@@ -118,6 +122,7 @@ func registerSIMD() {
 	RegisterKernel[bfloat16.BFloat16]("simd:gelu", compute.ActivationGelu, GeluExactBFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[bfloat16.BFloat16]("simd:geluapprox", compute.ActivationGeluApproximate, GeluApproxBFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[bfloat16.BFloat16]("simd:softplus", compute.ActivationSoftplus, SoftplusBFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterKernel[bfloat16.BFloat16]("simd:relu2", compute.ActivationRelu2, Relu2BFloat16SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLU[bfloat16.BFloat16]("simd:swiglu", SwiGLUBFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 
 	// Float16 Forward
@@ -132,6 +137,7 @@ func registerSIMD() {
 	RegisterKernel[float16.Float16]("simd:gelu", compute.ActivationGelu, GeluExactFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[float16.Float16]("simd:geluapprox", compute.ActivationGeluApproximate, GeluApproxFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterKernel[float16.Float16]("simd:softplus", compute.ActivationSoftplus, SoftplusFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterKernel[float16.Float16]("simd:relu2", compute.ActivationRelu2, Relu2Float16SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLU[float16.Float16]("simd:swiglu", SwiGLUFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 
 	// Float32 VJP
@@ -146,6 +152,7 @@ func registerSIMD() {
 	RegisterVJPKernel[float32]("simd:vjp_gelu", compute.ActivationGelu, GeluExactFloat32SIMDVJP, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[float32]("simd:vjp_geluapprox", compute.ActivationGeluApproximate, vjpGeluApproxFloat32SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[float32]("simd:vjp_softplus", compute.ActivationSoftplus, vjpSoftplusFloat32SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterVJPKernel[float32]("simd:vjp_relu2", compute.ActivationRelu2, vjpRelu2Float32SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLUVJP[float32]("simd:vjp_swiglu", vjpSwiGLUFloat32SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 
 	// Float64 VJP
@@ -160,6 +167,7 @@ func registerSIMD() {
 	RegisterVJPKernel[float64]("simd:vjp_gelu", compute.ActivationGelu, GeluExactFloat64SIMDVJP, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[float64]("simd:vjp_geluapprox", compute.ActivationGeluApproximate, vjpGeluApproxFloat64SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[float64]("simd:vjp_softplus", compute.ActivationSoftplus, vjpSoftplusFloat64SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterVJPKernel[float64]("simd:vjp_relu2", compute.ActivationRelu2, vjpRelu2Float64SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLUVJP[float64]("simd:vjp_swiglu", vjpSwiGLUFloat64SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 
 	// BFloat16 VJP
@@ -174,6 +182,7 @@ func registerSIMD() {
 	RegisterVJPKernel[bfloat16.BFloat16]("simd:vjp_gelu", compute.ActivationGelu, GeluExactBFloat16SIMDVJP, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[bfloat16.BFloat16]("simd:vjp_geluapprox", compute.ActivationGeluApproximate, vjpGeluApproxBFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[bfloat16.BFloat16]("simd:vjp_softplus", compute.ActivationSoftplus, vjpSoftplusBFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterVJPKernel[bfloat16.BFloat16]("simd:vjp_relu2", compute.ActivationRelu2, vjpRelu2BFloat16SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLUVJP[bfloat16.BFloat16]("simd:vjp_swiglu", vjpSwiGLUBFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 
 	// Float16 VJP
@@ -188,5 +197,6 @@ func registerSIMD() {
 	RegisterVJPKernel[float16.Float16]("simd:vjp_gelu", compute.ActivationGelu, GeluExactFloat16SIMDVJP, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[float16.Float16]("simd:vjp_geluapprox", compute.ActivationGeluApproximate, vjpGeluApproxFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 	RegisterVJPKernel[float16.Float16]("simd:vjp_softplus", compute.ActivationSoftplus, vjpSoftplusFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
+	RegisterVJPKernel[float16.Float16]("simd:vjp_relu2", compute.ActivationRelu2, vjpRelu2Float16SIMD, PrioritySIMD, &SIMDSimpleMetadata)
 	RegisterSwiGLUVJP[float16.Float16]("simd:vjp_swiglu", vjpSwiGLUFloat16SIMD, PrioritySIMD, &SIMDTranscendentalMetadata)
 }

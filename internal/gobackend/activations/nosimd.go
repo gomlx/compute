@@ -41,6 +41,7 @@ func registerNoSIMD() {
 	RegisterKernel[float32]("nosimd:gelu", compute.ActivationGelu, GeluExactNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[float32]("nosimd:geluapprox", compute.ActivationGeluApproximate, GeluApproxNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[float32]("nosimd:softplus", compute.ActivationSoftplus, SoftplusNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterKernel[float32]("nosimd:relu2", compute.ActivationRelu2, Relu2NoSIMD[float32], PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// Float64
 	RegisterKernel[float64]("nosimd:relu", compute.ActivationRelu, ReluNoSIMD[float64], PriorityNoSIMD, &NoSIMDSimpleMetadata)
@@ -54,6 +55,7 @@ func registerNoSIMD() {
 	RegisterKernel[float64]("nosimd:gelu", compute.ActivationGelu, GeluExactNoSIMD[float64], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[float64]("nosimd:geluapprox", compute.ActivationGeluApproximate, GeluApproxNoSIMD[float64], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[float64]("nosimd:softplus", compute.ActivationSoftplus, SoftplusNoSIMD[float64], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterKernel[float64]("nosimd:relu2", compute.ActivationRelu2, Relu2NoSIMD[float64], PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// BFloat16
 	RegisterKernel[bfloat16.BFloat16]("nosimd:relu", compute.ActivationRelu, ReluBF16NoSIMD, PriorityNoSIMD, &NoSIMDSimpleMetadata)
@@ -67,6 +69,7 @@ func registerNoSIMD() {
 	RegisterKernel[bfloat16.BFloat16]("nosimd:gelu", compute.ActivationGelu, geluExactBF16NoSIMD, PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[bfloat16.BFloat16]("nosimd:geluapprox", compute.ActivationGeluApproximate, geluApproxBF16NoSIMD, PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[bfloat16.BFloat16]("nosimd:softplus", compute.ActivationSoftplus, softplusBF16NoSIMD, PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterKernel[bfloat16.BFloat16]("nosimd:relu2", compute.ActivationRelu2, Relu2BF16NoSIMD, PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// Float16
 	RegisterKernel[float16.Float16]("nosimd:relu", compute.ActivationRelu, ReluF16NoSIMD, PriorityNoSIMD, &NoSIMDSimpleMetadata)
@@ -80,6 +83,7 @@ func registerNoSIMD() {
 	RegisterKernel[float16.Float16]("nosimd:gelu", compute.ActivationGelu, geluExactF16NoSIMD, PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[float16.Float16]("nosimd:geluapprox", compute.ActivationGeluApproximate, geluApproxF16NoSIMD, PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterKernel[float16.Float16]("nosimd:softplus", compute.ActivationSoftplus, softplusF16NoSIMD, PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterKernel[float16.Float16]("nosimd:relu2", compute.ActivationRelu2, Relu2F16NoSIMD, PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// SwiGLU
 	RegisterSwiGLU[float32]("nosimd:swiglu", swigluNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
@@ -99,6 +103,7 @@ func registerNoSIMD() {
 	RegisterVJPKernel[float32]("nosimd:vjp_gelu", compute.ActivationGelu, vjpGeluExactNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[float32]("nosimd:vjp_geluapprox", compute.ActivationGeluApproximate, vjpGeluApproxNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[float32]("nosimd:vjp_softplus", compute.ActivationSoftplus, vjpSoftplusNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterVJPKernel[float32]("nosimd:vjp_relu2", compute.ActivationRelu2, vjpRelu2NoSIMD[float32], PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// VJP Float64
 	RegisterVJPKernel[float64]("nosimd:vjp_relu", compute.ActivationRelu, vjpReluNoSIMD[float64], PriorityNoSIMD, &NoSIMDSimpleMetadata)
@@ -112,6 +117,7 @@ func registerNoSIMD() {
 	RegisterVJPKernel[float64]("nosimd:vjp_gelu", compute.ActivationGelu, vjpGeluExactNoSIMD[float64], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[float64]("nosimd:vjp_geluapprox", compute.ActivationGeluApproximate, vjpGeluApproxNoSIMD[float64], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[float64]("nosimd:vjp_softplus", compute.ActivationSoftplus, vjpSoftplusNoSIMD[float64], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterVJPKernel[float64]("nosimd:vjp_relu2", compute.ActivationRelu2, vjpRelu2NoSIMD[float64], PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// VJP BFloat16
 	RegisterVJPKernel[bfloat16.BFloat16]("nosimd:vjp_relu", compute.ActivationRelu, MakeBF16VJPKernelFromF32(vjpReluNoSIMD[float32]), PriorityNoSIMD, &NoSIMDSimpleMetadata)
@@ -125,6 +131,7 @@ func registerNoSIMD() {
 	RegisterVJPKernel[bfloat16.BFloat16]("nosimd:vjp_gelu", compute.ActivationGelu, MakeBF16VJPKernelFromF32(vjpGeluExactNoSIMD[float32]), PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[bfloat16.BFloat16]("nosimd:vjp_geluapprox", compute.ActivationGeluApproximate, MakeBF16VJPKernelFromF32(vjpGeluApproxNoSIMD[float32]), PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[bfloat16.BFloat16]("nosimd:vjp_softplus", compute.ActivationSoftplus, MakeBF16VJPKernelFromF32(vjpSoftplusNoSIMD[float32]), PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterVJPKernel[bfloat16.BFloat16]("nosimd:vjp_relu2", compute.ActivationRelu2, MakeBF16VJPKernelFromF32(vjpRelu2NoSIMD[float32]), PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// VJP Float16
 	RegisterVJPKernel[float16.Float16]("nosimd:vjp_relu", compute.ActivationRelu, MakeF16VJPKernelFromF32(vjpReluNoSIMD[float32]), PriorityNoSIMD, &NoSIMDSimpleMetadata)
@@ -138,6 +145,7 @@ func registerNoSIMD() {
 	RegisterVJPKernel[float16.Float16]("nosimd:vjp_gelu", compute.ActivationGelu, MakeF16VJPKernelFromF32(vjpGeluExactNoSIMD[float32]), PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[float16.Float16]("nosimd:vjp_geluapprox", compute.ActivationGeluApproximate, MakeF16VJPKernelFromF32(vjpGeluApproxNoSIMD[float32]), PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
 	RegisterVJPKernel[float16.Float16]("nosimd:vjp_softplus", compute.ActivationSoftplus, MakeF16VJPKernelFromF32(vjpSoftplusNoSIMD[float32]), PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
+	RegisterVJPKernel[float16.Float16]("nosimd:vjp_relu2", compute.ActivationRelu2, MakeF16VJPKernelFromF32(vjpRelu2NoSIMD[float32]), PriorityNoSIMD, &NoSIMDSimpleMetadata)
 
 	// VJP SwiGLU
 	RegisterSwiGLUVJP[float32]("nosimd:vjp_swiglu", vjpSwiGLUNoSIMD[float32], PriorityNoSIMD, &NoSIMDTranscendentalMetadata)
@@ -154,6 +162,16 @@ func ReluNoSIMD[T float32 | float64](in, out []T) {
 			out[i] = 0
 		} else {
 			out[i] = x
+		}
+	}
+}
+
+func Relu2NoSIMD[T float32 | float64](in, out []T) {
+	for i, x := range in {
+		if x <= 0 {
+			out[i] = 0
+		} else {
+			out[i] = x * x
 		}
 	}
 }
@@ -319,6 +337,17 @@ func ReluBF16NoSIMD(in, out []bfloat16.BFloat16) {
 	}
 }
 
+func Relu2BF16NoSIMD(in, out []bfloat16.BFloat16) {
+	for i, v := range in {
+		x := v.Float32()
+		if x <= 0 {
+			out[i] = bfloat16.BFloat16(0)
+		} else {
+			out[i] = bfloat16.FromFloat32(x * x)
+		}
+	}
+}
+
 func sigmoidBF16NoSIMD(in, out []bfloat16.BFloat16) {
 	for i, v := range in {
 		out[i] = bfloat16.FromFloat32(sigmoid32(v.Float32()))
@@ -419,6 +448,17 @@ func ReluF16NoSIMD(in, out []float16.Float16) {
 			out[i] = float16.Float16(0)
 		} else {
 			out[i] = v
+		}
+	}
+}
+
+func Relu2F16NoSIMD(in, out []float16.Float16) {
+	for i, v := range in {
+		x := v.Float32()
+		if x <= 0 {
+			out[i] = float16.Float16(0)
+		} else {
+			out[i] = float16.FromFloat32(x * x)
 		}
 	}
 }
@@ -532,6 +572,30 @@ func vjpReluNoSIMD[T float32 | float64](y, x, dOutput, dx []T) {
 		for i, dOut := range dOutput {
 			if x[i] > 0 {
 				dx[i] = dOut
+			} else {
+				dx[i] = 0
+			}
+		}
+	}
+}
+
+// vjpRelu2NoSIMD computes the Squared ReLU (Relu2) VJP:
+// dx = dOutput * 2 * max(x, 0) (or dOutput * 2 * sqrt(y) if y > 0 else 0 when x is omitted).
+func vjpRelu2NoSIMD[T float32 | float64](y, x, dOutput, dx []T) {
+	if len(x) > 0 {
+		for i, dOut := range dOutput {
+			xi := x[i]
+			if xi > 0 {
+				dx[i] = dOut * (xi + xi)
+			} else {
+				dx[i] = 0
+			}
+		}
+	} else {
+		for i, dOut := range dOutput {
+			yi := y[i]
+			if yi > 0 {
+				dx[i] = dOut * T(2.0*math.Sqrt(float64(yi)))
 			} else {
 				dx[i] = 0
 			}
