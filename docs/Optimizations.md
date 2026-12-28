@@ -1657,3 +1657,28 @@ Target model: `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (`BF16`, `7.67 GiB` 
 | **`ollame` GSM8K** (`--limit 5`) | Decode / E2E / GSM8K | — | **`3.60 tok/s` (`278.1 ms/tok`, `98.0%` DDR5) / `3.21 tok/s` / `80.0%`** | **`+3.3%` / `+8.8%`** |
 
 Verification: `GOEXPERIMENT=simd go test ./...`, no-SIMD `go test`, `GOEXPERIMENT=simd go test -race`, `GOMLX_GO_SIMD_AVX512=0` AVX2 fallback tests, native AVX2 tests on `wallabi` (Intel i9-12900K), ARM64 NEON/SME tests on `pea` (Apple M6), and `gomlx` `ml/layers/activation`, `ml/layers/attention/linear`, `ml/nn`, `ml/zoo/transformer` (`TestDory2`), and `core/autodiff` tests all pass.
+
+---
+
+## 2026-12-28: NVIDIA Dory2.0 4B (`BF16` & `NVFP4`) Speculative Decoding (`loop_draft`) CPU Optimizations
+
+Profiling NVIDIA Dory2.0 4B (`52` layers, `K=4` recurrent loops, `GatedDeltaProduct`) on AMD Ryzen 9 9950X3D (16 cores, AVX-512 BF16, dual-channel DDR5 `58.8 GB/s`, `GOEXPERIMENT=simd`, Go `1.27.4`) with self-speculative `loop_draft` (`hf-generate`, `-dataset dolly -n 2 -warmup 1 -gen_tokens 32`):
+
+- **Baseline**:
+  - `BF16 -draft=none`: Prefill `330.7 ms` (`63.50 tok/s`), Decode **`3.54 tok/s`** (`CPUTime/tok=1.1s`, `avg_cores=3.89`, `MaxRSS=10.9 GiB`)
+  - `BF16 loop_draft block=4`: Prefill `462.9 ms` (`45.37 tok/s`), Decode **`4.13 tok/s`** (`+16.7%`, `CPUTime/tok=2.2s`, `avg_cores=9.27`, `3.10 tok/step`, `70.0%` acc)
+  - `BF16 loop_draft conf=0.50 max=8`: Prefill `495.4 ms` (`42.39 tok/s`), Decode **`4.71 tok/s`** (`+33.1%`, `CPUTime/tok=2.0s`, `avg_cores=9.41`, `3.67 tok/step`, `88.9%` acc)
+  - `NVFP4 -draft=none`: Prefill **`2,000 ms`** (`10.48 tok/s`), Decode **`3.65 tok/s`** (`CPUTime/tok=3.2s`, `avg_cores=11.85`, `MaxRSS=6.1 GiB`)
+  - `NVFP4 loop_draft block=4`: Prefill **`2,600 ms`** (`8.02 tok/s`), Decode **`2.48 tok/s`** (`-32.1%` regression, `CPUTime/tok=4.9s`, `avg_cores=12.27`)
+
+### Step 1: Small-`M` (`M = 2..8`) Direct-LHS `4×64`/`2×64` AVX512_BF16 Tails & `DRAMWorkers` Scaling
+
+- **Bottleneck**: In BF16 `loop_draft` `pprof`, `avx512LargeKernelBFloat16BF16Asm` consumed **54.2%** of CPU samples (`57.29 s`), because `avx512LargeWithEpilogueBFloat16`, `avx512LargeMultiBFloat16`, and `avx512LargeGatedMultiBFloat16` gated the zero-pack direct-LHS kernel on `lhsCrossSize >= 8`. Bucketed verify steps (`M = 2, 4, 6`) fell back to the padded 8-row packed kernel (`50–75%` wasted FMAs + LHS packing + temp output buffers) and spawned all 16 cores even though `M <= 8` on AVX512_BF16 (`1.8+ TFLOP/s` on 4 cores vs `58.8 GB/s` DDR5) is strictly DRAM-bandwidth-bound. Furthermore, the direct-LHS assembly remainder handled `1..5` rows one row at a time (re-reading RHS 4× for `M = 4` and 2× for `M = 2`).
+- **Changes** (`internal/gobackend/dot/matmul/avx512/{large_direct_bf16_amd64.s,large_direct_bf16_store_amd64.s,large_direct_bf16.go,large.go,gen_large_bf16.go,large_direct_bf16_test.go}`):
+  - Added single-pass `4×64` (16 ZMM accumulators) and `2×64` (8 ZMM accumulators) remainder loops to both `avx512DirectLHS6x64BFloat16BF16Asm` and `avx512DirectLHS6x64ToBF16Asm`, so every verify bucket (`M = 2, 4, 6`) streams weights from DRAM once with zero LHS packing and fused in-register `Relu`/`Relu2` + `VCVTNE2PS2BF16` store.
+  - Lowered the AVX512_BF16 direct-LHS threshold from `M >= 8` to `M >= 2` across single, multi-RHS, and gated-multi paths, and skipped `subK = 256` splitting when `mSubCount <= 6`.
+  - Applied `backend.DRAMWorkers(...)` capping for `batchSize == 1 && AVX512UseBF16 && lhsCrossSize <= 8` (verified empirically: `dram_workers=4` beats `dram_workers=8` at `4.88` vs `4.73 tok/s` while cutting CPU time in half).
+- **Results** (`dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `BF16 loop_draft block=4`: Decode **`4.13 → 4.33 tok/s` (`+4.8%`, `92.7%` of `4.67 tok/s` DDR5 roofline)**, `CPUTime/tok` **`2.2 s → 1.0 s` (`-55%`)**, `avg_cores` `9.27 → 4.38`.
+  - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.71 → 4.88 tok/s` (`+3.6%`, `+39.8%` over `draft=none`)**, `CPUTime/tok` **`2.0 s → 889.5 ms` (`-55.5%`)**, `avg_cores` `9.41 → 4.34`.
+

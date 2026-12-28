@@ -238,13 +238,17 @@ func avx512LargeNTiledCachedRHSBFloat16Direct(
 					if blk.stripCount == 2 {
 						r0Base := uintptr(stripInPanel * pK * 32 * 2)
 						r1Base := uintptr((stripInPanel + 1) * pK * 32 * 2)
-						for subK := 0; subK < kWidth; subK += avx512DirectBF16SubK {
-							sk := min(avx512DirectBF16SubK, kWidth-subK)
+						subKStep := avx512DirectBF16SubK
+						if mSubCount <= 6 {
+							subKStep = kWidth
+						}
+						for subK := 0; subK < kWidth; subK += subKStep {
+							sk := min(subKStep, kWidth-subK)
 							lPtr := unsafe.Add(lhsBase, uintptr(rowStart)*lhsStrideBytes+uintptr((kStart+subK)*2))
 							r0Ptr := unsafe.Add(rhsBase, r0Base+uintptr(subK*32*2))
 							r1Ptr := unsafe.Add(rhsBase, r1Base+uintptr(subK*32*2))
 							acc := kp > 0 || subK > 0
-							if fusedBF16Store && isLastKP && subK+avx512DirectBF16SubK >= kWidth {
+							if fusedBF16Store && isLastKP && subK+subKStep >= kWidth {
 								bf16Ptr := unsafe.Add(directBF16Base, uintptr(rowStart)*bf16OutStrideBytes+uintptr(blk.colStart*2))
 								avx512DirectLHS6x64ToBF16Asm(
 									lPtr, r0Ptr, r1Ptr, accumPtr, nil, bf16Ptr,
@@ -413,8 +417,12 @@ func avx512LargeGatedMultiBFloat16Direct(
 					if blk.stripCount == 2 {
 						s0Off := uintptr(stripInPanel * pK * 32 * 2)
 						s1Off := uintptr((stripInPanel + 1) * pK * 32 * 2)
-						for subK := 0; subK < kWidth; subK += avx512DirectBF16SubK {
-							sk := min(avx512DirectBF16SubK, kWidth-subK)
+						subKStep := avx512DirectBF16SubK
+						if mSubCount <= 6 {
+							subKStep = kWidth
+						}
+						for subK := 0; subK < kWidth; subK += subKStep {
+							sk := min(subKStep, kWidth-subK)
 							acc := kp > 0 || subK > 0
 							lPtr := unsafe.Add(lhsBase, uintptr(rowStart)*lhsStrideBytes+uintptr((kStart+subK)*2))
 							subOff := uintptr(subK * 32 * 2)
@@ -426,7 +434,7 @@ func avx512LargeGatedMultiBFloat16Direct(
 								lhsStrideBytes, outStrideBytes,
 								sk, mSubCount, acc,
 							)
-							if fusedGatedBF16 && isLastKP && subK+avx512DirectBF16SubK >= kWidth {
+							if fusedGatedBF16 && isLastKP && subK+subKStep >= kWidth {
 								if hasEp0 {
 									matmul.ApplyEpilogueLocalTile(accum0, wCols, rowStart, rowEnd, blk.colStart, blk.colStart+blk.validCols, ep0)
 								}
@@ -513,7 +521,7 @@ func avx512LargeMultiBFloat16Direct(
 	targets []matmul.MultiRHSTarget[bfloat16.BFloat16, float32],
 	cachedRHSPanels [][][]bfloat16.BFloat16,
 ) bool {
-	if !AVX512UseAsm || !AVX512UseBF16 || params.RHSL1KernelCols != 32 || lhsCrossSize < 8 || contractingSize <= 0 {
+	if !AVX512UseAsm || !AVX512UseBF16 || params.RHSL1KernelCols != 32 || lhsCrossSize < 2 || contractingSize <= 0 {
 		return false
 	}
 	stripsPerColPanel := params.RHSPanelCrossSize / 32
@@ -632,11 +640,15 @@ func avx512LargeMultiBFloat16Direct(
 					if blk.stripCount == 2 {
 						r0Base := uintptr(stripInPanel * pK * 32 * 2)
 						r1Base := uintptr((stripInPanel + 1) * pK * 32 * 2)
-						for subK := 0; subK < kWidth; subK += avx512DirectBF16SubK {
-							sk := min(avx512DirectBF16SubK, kWidth-subK)
+						subKStep := avx512DirectBF16SubK
+						if mSubCount <= 6 {
+							subKStep = kWidth
+						}
+						for subK := 0; subK < kWidth; subK += subKStep {
+							sk := min(subKStep, kWidth-subK)
 							lPtr := unsafe.Add(lhsBase, uintptr(rowStart)*lhsStrideBytes+uintptr((kStart+subK)*2))
 							acc := kp > 0 || subK > 0
-							if fusedBF16Store && isLastKP && subK+avx512DirectBF16SubK >= kWidth {
+							if fusedBF16Store && isLastKP && subK+subKStep >= kWidth {
 								bf16Stride := uintptr(t.RHSCrossSize * 2)
 								bf16Ptr := unsafe.Add(unsafe.Pointer(unsafe.SliceData(directBF16Out)), uintptr(rowStart)*bf16Stride+uintptr(blk.colStart*2))
 								avx512DirectLHS6x64ToBF16Asm(
