@@ -1657,3 +1657,85 @@ Target model: `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (`BF16`, `7.67 GiB` 
 | **`ollame` GSM8K** (`--limit 5`) | Decode / E2E / GSM8K | — | **`3.60 tok/s` (`278.1 ms/tok`, `98.0%` DDR5) / `3.21 tok/s` / `80.0%`** | **`+3.3%` / `+8.8%`** |
 
 Verification: `GOEXPERIMENT=simd go test ./...`, no-SIMD `go test`, `GOEXPERIMENT=simd go test -race`, `GOMLX_GO_SIMD_AVX512=0` AVX2 fallback tests, native AVX2 tests on `wallabi` (Intel i9-12900K), ARM64 NEON/SME tests on `pea` (Apple M6), and `gomlx` `ml/layers/activation`, `ml/layers/attention/linear`, `ml/nn`, `ml/zoo/transformer` (`TestDory2`), and `core/autodiff` tests all pass.
+
+---
+
+## 2026-12-28: NVIDIA Dory2.0 4B (`BF16` & `NVFP4`) Speculative Decoding (`loop_draft`) CPU Optimizations
+
+Profiling NVIDIA Dory2.0 4B (`52` layers, `K=4` recurrent loops, `GatedDeltaProduct`) on AMD Ryzen 9 9950X3D (16 cores, AVX-512 BF16, dual-channel DDR5 `58.8 GB/s`, `GOEXPERIMENT=simd`, Go `1.27.4`) with self-speculative `loop_draft` (`hf-generate`, `-dataset dolly -n 2 -warmup 1 -gen_tokens 32`):
+
+- **Baseline**:
+  - `BF16 -draft=none`: Prefill `330.7 ms` (`63.50 tok/s`), Decode **`3.54 tok/s`** (`CPUTime/tok=1.1s`, `avg_cores=3.89`, `MaxRSS=10.9 GiB`)
+  - `BF16 loop_draft block=4`: Prefill `462.9 ms` (`45.37 tok/s`), Decode **`4.13 tok/s`** (`+16.7%`, `CPUTime/tok=2.2s`, `avg_cores=9.27`, `3.10 tok/step`, `70.0%` acc)
+  - `BF16 loop_draft conf=0.50 max=8`: Prefill `495.4 ms` (`42.39 tok/s`), Decode **`4.71 tok/s`** (`+33.1%`, `CPUTime/tok=2.0s`, `avg_cores=9.41`, `3.67 tok/step`, `88.9%` acc)
+  - `NVFP4 -draft=none`: Prefill **`2,000 ms`** (`10.48 tok/s`), Decode **`3.65 tok/s`** (`CPUTime/tok=3.2s`, `avg_cores=11.85`, `MaxRSS=6.1 GiB`)
+  - `NVFP4 loop_draft block=4`: Prefill **`2,600 ms`** (`8.02 tok/s`), Decode **`2.48 tok/s`** (`-32.1%` regression, `CPUTime/tok=4.9s`, `avg_cores=12.27`)
+
+### Step 1: Small-`M` (`M = 2..8`) Direct-LHS `4×64`/`2×64` AVX512_BF16 Tails & `DRAMWorkers` Scaling
+
+- **Bottleneck**: In BF16 `loop_draft` `pprof`, `avx512LargeKernelBFloat16BF16Asm` consumed **54.2%** of CPU samples (`57.29 s`), because `avx512LargeWithEpilogueBFloat16`, `avx512LargeMultiBFloat16`, and `avx512LargeGatedMultiBFloat16` gated the zero-pack direct-LHS kernel on `lhsCrossSize >= 8`. Bucketed verify steps (`M = 2, 4, 6`) fell back to the padded 8-row packed kernel (`50–75%` wasted FMAs + LHS packing + temp output buffers) and spawned all 16 cores even though `M <= 8` on AVX512_BF16 (`1.8+ TFLOP/s` on 4 cores vs `58.8 GB/s` DDR5) is strictly DRAM-bandwidth-bound. Furthermore, the direct-LHS assembly remainder handled `1..5` rows one row at a time (re-reading RHS 4× for `M = 4` and 2× for `M = 2`).
+- **Changes** (`internal/gobackend/dot/matmul/avx512/{large_direct_bf16_amd64.s,large_direct_bf16_store_amd64.s,large_direct_bf16.go,large.go,gen_large_bf16.go,large_direct_bf16_test.go}`):
+  - Added single-pass `4×64` (16 ZMM accumulators) and `2×64` (8 ZMM accumulators) remainder loops to both `avx512DirectLHS6x64BFloat16BF16Asm` and `avx512DirectLHS6x64ToBF16Asm`, so every verify bucket (`M = 2, 4, 6`) streams weights from DRAM once with zero LHS packing and fused in-register `Relu`/`Relu2` + `VCVTNE2PS2BF16` store.
+  - Lowered the AVX512_BF16 direct-LHS threshold from `M >= 8` to `M >= 2` across single, multi-RHS, and gated-multi paths, and skipped `subK = 256` splitting when `mSubCount <= 6`.
+  - Applied `backend.DRAMWorkers(...)` capping for `batchSize == 1 && AVX512UseBF16 && lhsCrossSize <= 8` (verified empirically: `dram_workers=4` beats `dram_workers=8` at `4.88` vs `4.73 tok/s` while cutting CPU time in half).
+- **Results** (`dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `BF16 loop_draft block=4`: Decode **`4.13 → 4.33 tok/s` (`+4.8%`, `92.7%` of `4.67 tok/s` DDR5 roofline)**, `CPUTime/tok` **`2.2 s → 1.0 s` (`-55%`)**, `avg_cores` `9.27 → 4.38`.
+  - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.71 → 4.88 tok/s` (`+3.6%`, `+39.8%` over `draft=none`)**, `CPUTime/tok` **`2.0 s → 889.5 ms` (`-55.5%`)**, `avg_cores` `9.41 → 4.34`.
+
+### Step 2: Keep Small-`M` (`M <= 8`) Multi-Dense Siblings Fused in One Parallel Dispatch
+
+- **Bottleneck**: `shouldExecuteMultiRHSTogether` (`internal/gobackend/fusedops/dense/multidense.go`) only bypassed the `16 MiB` combined weight limit when `lhsCrossSize <= 1`, splitting Dory2.0's 6-way GDP projection (`~90 MiB`) into 6 sequential parallel dispatches during `M = 2..8` verify even though `M <= 8` fits in a single microkernel strip and never re-streams weights across M-blocks.
+- **Changes** (`internal/gobackend/fusedops/dense/multidense.go`):
+  - Raised the bypass threshold in `shouldExecuteMultiRHSTogether` from `lhsCrossSize <= 1` to `lhsCrossSize <= 8`, routing all 6 GDP siblings into one `avx512LargeMultiBFloat16Direct` wave per layer.
+- **Results** (`dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `BF16 loop_draft block=4`: Decode **`4.33 → 4.40 tok/s` (`+1.6%`, `94.2%` of `4.67 tok/s` DDR5 roofline)** (Ex#1 `5.01 → 5.05 tok/s`).
+  - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.88 → 4.92 tok/s` (`+0.8%`, `+41.0%` over `draft=none`)** (Ex#1 `5.30 → 5.32 tok/s`).
+
+### Step 3: SIMD `QuantFP4` / `QuantNF4` Kernels (AVX-512, AVX2, ARM64 NEON) + L1d-Streaming `AVX512_BF16` Prefill
+
+- **Bottleneck**: Packed 4-bit LUT weights (`QuantFP4` / `QuantNF4`) had no SIMD kernels on CPU:
+  - `M == 1` (`execQuantizedDenseLUT4BitM1`) ran a scalar Go nibble loop across all 16 cores (15.85% CPU, `12.8%` `CPUPause` spin-wait).
+  - `M >= 2` (both `M = 2..8` verify and `M > 8` prefill) ran scalar Go `dequantLinearOrNF4RowsChunk` (28.8% CPU) into 4 MiB FP32 scratch chunks, repacked FP32 weights via `avx512PackLHSStrided8x16Uint32` (23.3% CPU), and ran FP32 GEMM across 38 chunks/layer — making NVFP4 `loop_draft block=4` regress `-32.1%` (`3.65 → 2.48 tok/s`) and prefill `10.48 tok/s` (`2.0 s` for 21 tokens).
+- **Changes** (`internal/gobackend/quantizeddense_arch.go`, `internal/gobackend/fusedops/{quantizeddense.go,quantizeddense_linear.go,quantizeddense_float_matmul.go,quantizeddense_lut4_test.go}`, `internal/gobackend/dot/matmul/avx512/large_direct_bf16.go`, `internal/gobackend/fusedops/{avx512,avx2,neon}/quantizeddense_lut4*.{go,s}`):
+  - Added `QuantLUT4ArchOps` (`DequantRows`, `SmallGEMM`, `PrefillBF16GEMM`) covering `QuantFP4` & `QuantNF4`, `F32`/`BF16`/`F16` scales, and any `blkSize >= 16` multiple of `16`.
+  - **AVX-512**: 5-instruction `VPERMPS` + `VPSRLVD` 16-nibble LUT unpack (`DequantRows`, 4-row `MatVec`, 2-row `SmallGEMM` for `M = 2..8` reading weights once with `DRAMWorkers` capping and inline L1-hot bias/activation/BF16 conversion) + **L1d-streaming `PrefillBF16GEMM`** (`M > 8`, `QuantFP4`, `BFloat16` activations): streams 32-row × `kTile <= 256` NVFP4 tiles directly into a 48 KiB L1d-resident K2-packed BF16 buffer (`quantLUT4DequantStridedToBF16AVX512Asm` + `PackRHSStripBFloat16K2`) and runs `DirectLHS6x64[ToBF16]` (`VDPBF16PS` + fused `Relu`/`Relu2` + `VCVTNE2PS2BF16`) with zero global dequant buffer and zero FP32 repacking.
+  - **AVX2**: 256-bit `VPERMPS` (low/high LUT halves) + `VPSLLD $28` + `VBLENDVPS` (`DequantRows`, 2-row `MatVec`, 1-row × `M <= 8` `SmallGEMM`).
+  - **ARM64 NEON**: 4-register 64-byte `TBL` LUT lookup (`DequantRows`, 4-row `MatVec`, 1-row × `M <= 8` `SmallGEMM`).
+- **Results** (`Dory2.0-4B-NVFP4`, `dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `NVFP4 -draft=none`:
+    - Prefill: Ex#2 (21 tok) **`2,000 ms (10.48 tok/s) → 242.4 ms (86.63 tok/s)` (`8.25×` faster; `1.37×` faster than BF16)**; Ex#1 (130 tok) `2.9 s → 783 ms (166.04 tok/s)` (`3.7×` faster; `1.9×` faster than BF16).
+    - Decode: **`3.65 → 5.89 tok/s` (`+61.4%`)**, `CPUTime/tok` **`3.2 s → 927 ms` (`3.5×` less CPU)**.
+  - `NVFP4 loop_draft block=4`:
+    - Prefill: Ex#2 **`2,600 ms (8.02 tok/s) → 348.3 ms (60.29 tok/s)` (`7.5×` faster)**; Ex#1 `3.8 s → 1.0 s (124.15 tok/s)`.
+    - Decode: **`2.48 → 6.10–6.22 tok/s` (`2.5×` faster; Ex#1 `7.67–7.84 tok/s`)**, `CPUTime/tok` **`4.9 s → 957 ms` (`5.1×` less CPU)**.
+  - `NVFP4 loop_draft conf=0.50 max=8`:
+    - Prefill: Ex#2 **`397.1 ms (52.89 tok/s)`**; Ex#1 `1.1 s (122.16 tok/s)`.
+    - Decode: **`7.03 tok/s`** (`+19.4%` over NVFP4 `draft=none`, **`2.0×` faster than BF16 `draft=none`**; Ex#1 **`8.31 tok/s`**), `CPUTime/tok` **`817.6 ms`**.
+
+### Step 4: Zero-Copy High-Rank Contiguous `Gather` Sub-Views & `DRAMWorkers` Capping for Large Copies
+
+- **Bottleneck**: During speculative verify, selecting the accepted recurrent state from `[H, 1, 96, 64, 32]` (`Rank 5`, `768 KiB` per layer × 22 GDP layers = `16.9 MiB/step`) missed `gatherContiguousRowOffset` (which only matched `Rank == 2`) and also missed `tryExecGatherSingleAxis` parallelization (`numIndices == 1`), running 22 single-threaded `768 KiB` `runtime.memmove` copies (`~4.5 ms/step`). Meanwhile, outer-axis `Concatenate` (`[1,1,96,64,32] × 4 → 3 MiB`) spawned all 16 cores instead of capping to `DRAMWorkers`.
+- **Changes** (`internal/gobackend/ops/{gather.go,gather_axis.go,concatenate.go,gather_test.go}`):
+  - Generalized `gatherContiguousRowOffset` to any `Rank >= 2` axis-0 full-slice gather with contiguous in-bounds ascending indices, returning a reference-counted zero-copy `operand.NewSubView(...)` (eliminating all 22 `768 KiB` history-state copies per verify step).
+  - Parallelized single-index large `Gather` copies (`outer == 1 && numIndices == 1 && innerBytes >= 256 KiB`) and capped outer-axis `Concatenate` / `Gather` copy workers with `backend.DRAMWorkers(...)`.
+- **Results** (`dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `BF16 loop_draft block=4`: Decode **`4.40 → 4.50 tok/s` (`+2.3%`, `96.4%` of `4.67 tok/s` DDR5 roofline)**, `CPUTime/tok` `999.3 → 923.5 ms` (`-7.6%`).
+  - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.92 → 4.99 tok/s` (`+1.4%`, `+43.0%` over `draft=none`)**, `CPUTime/tok` `894.6 → 857.6 ms` (Ex#1 `5.32 → 5.41 tok/s`).
+  - `NVFP4 loop_draft block=4`: Decode **`6.10 → 6.27 tok/s` (`+2.8%`)**, `CPUTime/tok` `957.3 → 883.0 ms` (`-7.8%`), Ex#1 `7.67 → 7.86 tok/s`.
+  - `NVFP4 loop_draft conf=0.50 max=8`: Decode **`7.03 → 7.13 tok/s` (`+1.4%`, `2.04×` faster than BF16 `draft=none`)**, `CPUTime/tok` `817.6 → 779.6 ms`, Ex#1 **`8.45 tok/s`**.
+
+### Cumulative Results Summary (Dory2.0 4B, `dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D, AVX-512 BF16, Go `1.27.4`, `GOEXPERIMENT=simd`)
+
+| Model & Mode | Metric | Baseline | **Optimized (Steps 1–4)** | Speedup / Delta |
+| :--- | :--- | ---: | ---: | ---: |
+| **BF16 `draft=none`** | Prefill (Ex#2, 21 tok) / Decode | `330.7 ms` / `3.54 tok/s` | `332.4 ms` / `3.49 tok/s` | baseline |
+| **BF16 `loop_draft block=4`** | Decode / `CPUTime/tok` | `4.13 tok/s` / `2.2 s` (`9.27` cores) | **`4.50 tok/s` / `923.5 ms` (`4.15` cores)** | **`+9.0%` (`96.4%` DDR5) / `-58%` CPU** |
+| **BF16 `loop_draft conf=0.50`** | Decode / `CPUTime/tok` | `4.71 tok/s` / `2.0 s` (`9.41` cores) | **`4.99 tok/s` / `857.6 ms` (`4.28` cores)** | **`+5.9%` (`+43%` vs none) / `-57%` CPU** |
+| **NVFP4 `draft=none`** | Prefill (Ex#2, 21 tok / Ex#1, 130 tok) | `2,000 ms` (`10.5 tok/s`) / `2.9 s` | **`242.4 ms` (`86.6 tok/s`) / `783 ms` (`166.0 tok/s`)** | **`8.25×` / `3.7×` faster (`1.4–1.9×` > BF16)** |
+| **NVFP4 `draft=none`** | Decode / `CPUTime/tok` | `3.65 tok/s` / `3.2 s` | **`5.89 tok/s` / `927.1 ms`** | **`+61.4%` / `-71%` CPU** |
+| **NVFP4 `loop_draft block=4`** | Prefill (Ex#2) / Decode | `2,600 ms` / `2.48 tok/s` (`4.9 s` CPU) | **`354.3 ms` / `6.27 tok/s` (`883 ms` CPU; Ex#1 `7.86 tok/s`)** | **`7.3×` prefill / `2.53×` decode / `-82%` CPU** |
+| **NVFP4 `loop_draft conf=0.50`** | Prefill (Ex#2) / Decode | — | **`405.2 ms` / `7.13 tok/s` (`779.6 ms` CPU; Ex#1 `8.45 tok/s`)** | **`+21.1%` vs NVFP4 none (`2.04×` > BF16 none)** |
+
+
+
+

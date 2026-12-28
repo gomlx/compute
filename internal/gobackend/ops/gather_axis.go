@@ -144,6 +144,15 @@ func tryExecGatherSingleAxis(
 	outOuterStride := numIndices * innerBytes
 
 	if outer == 1 {
+		if canParallel && numIndices == 1 && innerBytes >= minParallelCopyBytes {
+			srcOff := clampedIdx[0] * innerBytes
+			src := inBytes[srcOff : srcOff+innerBytes]
+			maxWorkers := backend.DRAMWorkers(innerBytes)
+			backend.Scheduler.ParallelizeChunksUpTo(innerBytes, minParallelCopyChunkBytes, maxWorkers, func(b0, b1 int) {
+				copy(outBytes[b0:b1], src[b0:b1])
+			})
+			return true
+		}
 		runIdx := func(iStart, iEnd int) {
 			for i := iStart; i < iEnd; i++ {
 				srcOff := clampedIdx[i] * innerBytes
@@ -153,7 +162,8 @@ func tryExecGatherSingleAxis(
 		}
 		if canParallel && numIndices > 1 {
 			minIdx := max(1, minParallelCopyChunkBytes/max(1, innerBytes))
-			backend.Scheduler.ParallelizeChunks(numIndices, minIdx, runIdx)
+			maxWorkers := backend.DRAMWorkers(len(outBytes))
+			backend.Scheduler.ParallelizeChunksUpTo(numIndices, minIdx, maxWorkers, runIdx)
 		} else {
 			runIdx(0, numIndices)
 		}

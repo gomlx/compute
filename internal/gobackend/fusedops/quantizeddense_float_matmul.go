@@ -3,6 +3,9 @@
 package fusedops
 
 import (
+	"runtime"
+	"unsafe"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/dtypes/bfloat16"
@@ -328,6 +331,128 @@ func quantSchemeLUT(scheme compute.QuantizationScheme) *[16]float32 {
 	}
 }
 
+func resolveLUT4ScaleRaw(wScaleBuf *gobackend.Buffer, wScales []float32) (basePtr unsafe.Pointer, kind gobackend.QuantLUT4ScaleKind, elemBytes int, keepAlive any, ok bool) {
+	if wScales != nil {
+		if len(wScales) == 0 {
+			return nil, 0, 0, nil, false
+		}
+		return unsafe.Pointer(unsafe.SliceData(wScales)), gobackend.QuantLUT4ScaleF32, 4, wScales, true
+	}
+	if wScaleBuf == nil {
+		return nil, 0, 0, nil, false
+	}
+	switch wScaleBuf.RawShape.DType {
+	case dtypes.Float32:
+		s := wScaleBuf.Flat.([]float32)
+		if len(s) == 0 {
+			return nil, 0, 0, nil, false
+		}
+		return unsafe.Pointer(unsafe.SliceData(s)), gobackend.QuantLUT4ScaleF32, 4, s, true
+	case dtypes.BFloat16:
+		s := wScaleBuf.Flat.([]bfloat16.BFloat16)
+		if len(s) == 0 {
+			return nil, 0, 0, nil, false
+		}
+		return unsafe.Pointer(unsafe.SliceData(s)), gobackend.QuantLUT4ScaleBF16, 2, s, true
+	case dtypes.Float16:
+		s := wScaleBuf.Flat.([]float16.Float16)
+		if len(s) == 0 {
+			return nil, 0, 0, nil, false
+		}
+		return unsafe.Pointer(unsafe.SliceData(s)), gobackend.QuantLUT4ScaleF16, 2, s, true
+	default:
+		return nil, 0, 0, nil, false
+	}
+}
+
+// execQuantizedDenseLUT4BitSmallMSIMD executes fused streaming 1 <= M <= 8 GEMV/SmallGEMM
+// for packed 4-bit LUT weights (QuantFP4 / QuantNF4) using architecture SIMD kernels
+// (AVX-512 / AVX2 / NEON). Each weight byte and scale is streamed once from DRAM/L3 with
+// zero dequantization scratch buffers and inline L1-hot bias, activation, and half conversion.
+func execQuantizedDenseLUT4BitSmallMSIMD(
+	backend *gobackend.Backend,
+	scheme compute.QuantizationScheme,
+	xF32 []float32,
+	wBuf, wScaleBuf *gobackend.Buffer,
+	biasF32, outF32 []float32,
+	M, K, N int,
+	sLayout shapeinference.BlockParamLayout,
+	inTileAct activations.KernelFn[float32],
+	tilePostFn func(tileRow []float32, m, colStart int),
+) (convertedHalf bool, ok bool) {
+	ops := gobackend.GetQuantLUT4ArchOps()
+	if ops == nil || ops.SmallGEMM == nil {
+		return false, false
+	}
+	blkSize := sLayout.ColBlockSize
+	if M < 1 || M > 8 || K <= 0 || N <= 0 || blkSize < 16 || blkSize%16 != 0 || K%blkSize != 0 {
+		return false, false
+	}
+	lut := quantSchemeLUT(scheme)
+	if lut == nil {
+		return false, false
+	}
+	scaleBase, scaleKind, scaleElemBytes, scaleKeep, scaleOK := resolveLUT4ScaleRaw(wScaleBuf, nil)
+	if !scaleOK {
+		return false, false
+	}
+	wBytes := wBuf.Flat.([]uint8)
+	bytesPerRow := K >> 1
+	numColBlks := sLayout.NumColBlocks
+	if numColBlks != K/blkSize || len(wBytes) < N*bytesPerRow || len(xF32) < M*K || len(outF32) < M*N {
+		return false, false
+	}
+	subBlocksPerScale := blkSize >> 4
+	scaleRowBytes := uintptr(numColBlks * scaleElemBytes)
+
+	computeRows := func(n0, n1 int) {
+		nRows := n1 - n0
+		if nRows <= 0 {
+			return
+		}
+		ops.SmallGEMM(
+			xF32,
+			wBytes[n0*bytesPerRow:n1*bytesPerRow],
+			unsafe.Add(scaleBase, uintptr(n0)*scaleRowBytes),
+			lut,
+			outF32[n0:],
+			M, K, N, nRows, numColBlks, subBlocksPerScale,
+			scaleKind,
+		)
+		for m := range M {
+			rowSlice := outF32[m*N+n0 : m*N+n1]
+			if biasF32 != nil {
+				b := biasF32[n0:n1]
+				for i, bv := range b {
+					rowSlice[i] += bv
+				}
+			}
+			if inTileAct != nil {
+				inTileAct(rowSlice, rowSlice)
+			}
+			if tilePostFn != nil {
+				tilePostFn(rowSlice, m, n0)
+			}
+		}
+	}
+
+	if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() &&
+		N > 1 && N*K*M >= quantizedDenseMinParallelizeChunk {
+		weightBytes := N * (bytesPerRow + numColBlks*scaleElemBytes)
+		maxWorkers := min(backend.Scheduler.AdjustedMaxParallelism(), backend.DRAMWorkers(weightBytes))
+		if maxWorkers > 1 {
+			minChunk := max(4, quantizedDenseMinParallelizeChunk/max(1, K*M))
+			minChunk = (minChunk + 3) &^ 3
+			backend.Scheduler.ParallelizeChunksUpTo(N, minChunk, maxWorkers, computeRows)
+			runtime.KeepAlive(scaleKeep)
+			return tilePostFn != nil, true
+		}
+	}
+	computeRows(0, N)
+	runtime.KeepAlive(scaleKeep)
+	return tilePostFn != nil, true
+}
+
 // execQuantizedDenseLUT4BitM1 computes M=1 y[n] = act(sum_k x[k] * LUT[w[n,k]] * scale[n, k/blk] + bias[n])
 // directly from packed Uint8 4-bit weights and Float32/Float16/BFloat16 scales with zero intermediate
 // allocations or weight dequantization buffers.
@@ -555,6 +680,45 @@ func dequantLinearOrNF4RowsChunk(
 		colStep = rowLen
 	}
 	packed4BitDirect := lut != nil && (wDT == dtypes.Uint4 || wDT == dtypes.Int4) && rowLen%2 == 0 && colStep%2 == 0
+
+	// Fast SIMD dequantization path for packed 4-bit LUT weights (QuantFP4 / QuantNF4).
+	if packed4BitDirect && wZPs == nil && sLayout.RowBlockSize == 1 &&
+		colStep >= 16 && colStep%16 == 0 && rowLen%colStep == 0 {
+		if ops := gobackend.GetQuantLUT4ArchOps(); ops != nil && ops.DequantRows != nil {
+			if scaleBase, scaleKind, scaleElemBytes, scaleKeep, scaleOK := resolveLUT4ScaleRaw(wScaleBuf, wScales); scaleOK {
+				bytesPerRow := rowLen >> 1
+				numColBlks := sLayout.NumColBlocks
+				if numColBlks == rowLen/colStep {
+					subBlocksPerScale := colStep >> 4
+					scaleRowBytes := uintptr(numColBlks * scaleElemBytes)
+					simdRange := func(c0, c1 int) {
+						rows := c1 - c0
+						if rows <= 0 {
+							return
+						}
+						rOff := rStart + c0
+						ops.DequantRows(
+							reader.u8Data[rOff*bytesPerRow:(rOff+rows)*bytesPerRow],
+							unsafe.Add(scaleBase, uintptr(rOff)*scaleRowBytes),
+							lut,
+							dst[c0*rowLen:c1*rowLen],
+							rows, rowLen, numColBlks, subBlocksPerScale,
+							scaleKind,
+						)
+					}
+					if backend != nil && backend.Scheduler != nil && backend.Scheduler.IsEnabled() &&
+						numRows > 1 && numRows*rowLen >= quantizedDenseMinParallelizeChunk {
+						minChunkRows := max(1, quantizedDenseMinParallelizeChunk/max(1, rowLen))
+						backend.Scheduler.ParallelizeChunks(numRows, minChunkRows, simdRange)
+					} else {
+						simdRange(0, numRows)
+					}
+					runtime.KeepAlive(scaleKeep)
+					return
+				}
+			}
+		}
+	}
 
 	dequantRange := func(c0, c1 int) {
 		var scratch []int8

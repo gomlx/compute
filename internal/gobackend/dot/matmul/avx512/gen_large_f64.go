@@ -92,7 +92,9 @@ func avx512LargeWithEpilogueFloat64( //alt:f64
 			backend.Scheduler.AdjustedMaxParallelism(),
 			max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
 		)
-		if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+		dramBoundM := lhsCrossSize == 1 //alt:f32|f16|f64
+		//alt:bf16  dramBoundM := lhsCrossSize == 1 || (AVX512UseBF16 && lhsCrossSize <= 8)
+		if batchSize == 1 && dramBoundM && maxWorkers > 1 {
 			//alt:f32 elemBytes := 4
 			//alt:bf16|f16  elemBytes := 2
 			elemBytes := 8 //alt:f64
@@ -143,13 +145,18 @@ func avx512LargeWithEpilogueFloat64( //alt:f64
 		}
 	}
 
-	// Fast path for cached-RHS prefill / multi-token verify (M >= 8, B == 1):
+	// Fast path for cached-RHS prefill / multi-token verify (M >= 8, or M >= 2 on AVX512_BF16):
 	// Partition N into balanced disjoint strip blocks so each weight byte is read from DRAM
-	// once, pack LHS in parallel once per M-block, and accumulate all K-panels into a private
-	// L2-resident tile buffer (eliminating 4 KiB output stride aliasing and full tmpF32 traffic).
+	// once, pack LHS in parallel once per M-block (or read raw BF16 LHS directly with zero
+	// packing), and accumulate all K-panels into a private L2-resident tile buffer.
+	minNTiledM := 8 //alt:f32|f16|f64
+	//alt:bf16  minNTiledM := 8
+	//alt:bf16  if AVX512UseBF16 {
+	//alt:bf16  minNTiledM = 2
+	//alt:bf16  }
 	if AVX512UseAsm && batchSize == 1 && maxWorkers > 1 &&
 		len(cachedRHSPanels) > 0 && len(cachedLHSPanels) == 0 &&
-		lhsCrossSize >= 8 && len(epilogue.Residual) == 0 &&
+		lhsCrossSize >= minNTiledM && len(epilogue.Residual) == 0 &&
 		(rhsCrossSize+params.RHSL1KernelCols-1)/params.RHSL1KernelCols >= 2 {
 		//alt:f32 if avx512LargeNTiledCachedRHSFloat32(
 		//alt:bf16  if avx512LargeNTiledCachedRHSBFloat16(
@@ -690,7 +697,9 @@ func avx512LargeMultiFloat64( //alt:f64
 		backend.Scheduler.AdjustedMaxParallelism(),
 		max(1, (flops+minFlopsPerWorker-1)/minFlopsPerWorker),
 	)
-	if batchSize == 1 && lhsCrossSize == 1 && maxWorkers > 1 {
+	dramBoundM := lhsCrossSize == 1 //alt:f32|f16|f64
+	//alt:bf16  dramBoundM := lhsCrossSize == 1 || (AVX512UseBF16 && lhsCrossSize <= 8)
+	if batchSize == 1 && dramBoundM && maxWorkers > 1 {
 		//alt:f32 elemBytes := 4
 		//alt:bf16|f16  elemBytes := 2
 		elemBytes := 8 //alt:f64
@@ -854,9 +863,9 @@ func avx512LargeMultiFloat64( //alt:f64
 		return true
 	}
 
-	// Fast path for AVX512_BF16 cached-RHS multi-target prefill (e.g. Q+K+V projections):
-	// zero-pack direct-LHS 6x64/6x32 microkernel across all targets in a single affine wave.
-	//alt:bf16  if batchSize == 1 && !needPackedRHS && maxWorkers > 1 && lhsCrossSize >= 8 {
+	// Fast path for AVX512_BF16 cached-RHS multi-target prefill & small-M verify (e.g. Q+K+V projections):
+	// zero-pack direct-LHS 6x64/4x64/2x64/6x32 microkernel across all targets in a single affine wave.
+	//alt:bf16  if batchSize == 1 && !needPackedRHS && maxWorkers > 1 && lhsCrossSize >= 2 {
 	//alt:bf16  if avx512LargeMultiBFloat16Direct(backend, lhs, lhsCrossSize, contractingSize, params, maxWorkers, targets, cachedRHSPanels) {
 	//alt:bf16  return true
 	//alt:bf16  }
@@ -2076,7 +2085,12 @@ func avx512LargeGatedMultiFloat64( //alt:f64
 	//alt:f32|bf16|f16 directTileStore func(tile []float32, tileStride, rowStart, rowEnd, colStart, colEnd int),
 	directTileStore func(tile []float64, tileStride, rowStart, rowEnd, colStart, colEnd int), //alt:f64
 ) bool {
-	if !AVX512UseAsm || batchSize != 1 || lhsCrossSize < 8 || backend == nil || backend.Scheduler == nil {
+	minGatedM := 8 //alt:f32|f16|f64
+	//alt:bf16  minGatedM := 8
+	//alt:bf16  if AVX512UseBF16 {
+	//alt:bf16  minGatedM = 2
+	//alt:bf16  }
+	if !AVX512UseAsm || batchSize != 1 || lhsCrossSize < minGatedM || backend == nil || backend.Scheduler == nil {
 		return false
 	}
 	rhsCrossSize := target0.RHSCrossSize
@@ -2102,6 +2116,9 @@ func avx512LargeGatedMultiFloat64( //alt:f64
 		backend.Scheduler.AdjustedMaxParallelism(),
 		max(1, (flops+matmul.MinCachedLargeMatMulFlopsPerWorker-1)/matmul.MinCachedLargeMatMulFlopsPerWorker),
 	)
+	//alt:bf16  if AVX512UseBF16 && lhsCrossSize <= 8 && maxWorkers > 1 {
+	//alt:bf16  maxWorkers = min(maxWorkers, backend.DRAMWorkers(2*rhsCrossSize*contractingSize*2))
+	//alt:bf16  }
 	if maxWorkers <= 1 || (rhsCrossSize+nr-1)/nr < maxWorkers {
 		return false
 	}

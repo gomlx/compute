@@ -4,9 +4,11 @@ package fusedops
 
 import (
 	"math"
+	"runtime"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/internal/gobackend"
 	"github.com/gomlx/compute/internal/gobackend/activations"
 )
@@ -17,21 +19,23 @@ func execQuantizedDenseLinearOrNF4Core(
 	in unpackedQDInputs,
 	M, K, N int,
 	outF32 []float32,
+	outputBuf *gobackend.Buffer,
 	inTileAct activations.KernelFn[float32],
-) (bool, error) {
+	tilePostFn func(tileRow []float32, m, colStart int),
+) (bool, bool, error) {
 	// Case 1: Pre-quantized XQuantization (QuantLinear Int32 matmul).
 	if data.hasXQuant {
 		if handled, appliedAct, err := execQuantizedDenseLinearPanelPreQuant(backend, data, in, M, K, N, outF32, inTileAct); err != nil {
-			return false, err
+			return false, false, err
 		} else if handled {
-			return appliedAct, nil
+			return appliedAct, false, nil
 		}
 		wScales, releaseWScale, err := resolveCachedFloat32Slice(backend, in.wScale, data.wScaleConstantData)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		defer releaseWScale()
-		return false, execQuantizedDenseLinearIntMatmul(backend, data, in, wScales, M, K, N, outF32)
+		return false, false, execQuantizedDenseLinearIntMatmul(backend, data, in, wScales, M, K, N, outF32)
 	}
 
 	var biasF32 []float32
@@ -40,7 +44,7 @@ func execQuantizedDenseLinearOrNF4Core(
 		var err error
 		biasF32, releaseBias, err = resolveCachedFloat32Slice(backend, in.bias, data.biasConstantData)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		defer releaseBias()
 	}
@@ -50,30 +54,75 @@ func execQuantizedDenseLinearOrNF4Core(
 	// weight's ConstantData and may have released their raw buffers.
 	if data.quantizedMatmul && data.weightScheme == compute.QuantLinear {
 		if ok, err := execQuantizedDenseLinearPanelDynamicInt8(backend, data, in, biasF32, M, K, N, outF32, inTileAct); err != nil {
-			return false, err
+			return false, false, err
 		} else if ok {
-			return inTileAct != nil, nil
+			return inTileAct != nil, false, nil
+		}
+	}
+
+	// Fast L1d-streaming BF16 prefill path for QuantFP4 with BFloat16 activations (M > 8):
+	// streams packed 4-bit weights directly into L1d-resident K2-packed BFloat16 strips and runs
+	// AVX512_BF16 VDPBF16PS microkernels without allocating or repacking FP32 weight chunks.
+	if M > 8 && data.weightScheme == compute.QuantFP4 &&
+		data.weightLayout == compute.DenseLayoutOutputsInput &&
+		(data.weightDType == dtypes.Uint4 || data.weightDType == dtypes.Int4) &&
+		in.x != nil && in.x.RawShape.DType == dtypes.BFloat16 &&
+		data.info.WeightScaleLayout.RowBlockSize == 1 &&
+		data.info.WeightScaleLayout.ColBlockSize >= 16 &&
+		data.info.WeightScaleLayout.ColBlockSize%16 == 0 &&
+		K%data.info.WeightScaleLayout.ColBlockSize == 0 &&
+		in.wScale != nil &&
+		(data.floatDotNodeData == nil || data.floatDotNodeData.RHSConstantData == nil) {
+		if ops := gobackend.GetQuantLUT4ArchOps(); ops != nil && ops.PrefillBF16GEMM != nil {
+			if scaleBase, scaleKind, _, scaleKeep, scaleOK := resolveLUT4ScaleRaw(in.wScale, nil); scaleOK {
+				blkSize := data.info.WeightScaleLayout.ColBlockSize
+				numColBlks := data.info.WeightScaleLayout.NumColBlocks
+				if numColBlks == K/blkSize {
+					var outBF16 []bfloat16.BFloat16
+					if !data.hasOutputQuant && outputBuf != nil && outputBuf.RawShape.DType == dtypes.BFloat16 {
+						outBF16 = outputBuf.Flat.([]bfloat16.BFloat16)
+					}
+					xBF16 := in.x.Flat.([]bfloat16.BFloat16)
+					wBytes := in.weight.Flat.([]uint8)
+					var actFn func(in, out []float32)
+					if inTileAct != nil {
+						actFn = inTileAct
+					}
+					applied, converted, handled := ops.PrefillBF16GEMM(
+						backend, xBF16, wBytes, scaleBase, &compute.FP4E2M1LookupTable,
+						biasF32, outF32, outBF16,
+						M, K, N, numColBlks, blkSize>>4, scaleKind,
+						data.activation.Type, actFn, tilePostFn,
+					)
+					runtime.KeepAlive(scaleKeep)
+					if handled {
+						return applied, converted, nil
+					}
+				}
+			}
 		}
 	}
 
 	// Float x input (for fallback dynamic Int8 or weight-only float matmul).
 	xF32, releaseX, err := bufferToFloat32Slice(backend, in.x)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer releaseX()
 
 	// Fast Mode A cached hit: weight + wScale + wZP are already packed into floatDotNodeData.RHSConstantData.
 	if !data.quantizedMatmul && data.floatDotNodeData != nil && data.floatDotNodeData.RHSConstantData.CachedForm() != nil {
-		return execQuantizedDenseLinearOrNF4FloatMatmul(
+		appliedAct, err := execQuantizedDenseLinearOrNF4FloatMatmul(
 			backend, data, xF32, nil, nil, nil, nil, biasF32, outF32,
 			M, K, N, defaultQuantizedFloatMaxScratchFloats,
 		)
+		return appliedAct, false, err
 	}
 
-	// Fast fused M=1 streaming GEMV for packed 4-bit QuantFP4 / QuantNF4 in OutputsInput layout:
-	// avoids materializing Float32 scale copies or intermediate dequantized weight chunks.
-	if M == 1 && (data.weightScheme == compute.QuantFP4 || data.weightScheme == compute.QuantNF4) &&
+	// Fast fused streaming small-M (1 <= M <= 8) SIMD GEMV/SmallGEMM for packed 4-bit
+	// QuantFP4 / QuantNF4 in OutputsInput layout: streams 4-bit weights and scales once
+	// directly from DRAM/L3 with zero intermediate dequantization or repacking buffers.
+	if (data.weightScheme == compute.QuantFP4 || data.weightScheme == compute.QuantNF4) &&
 		data.weightLayout == compute.DenseLayoutOutputsInput &&
 		(data.weightDType == dtypes.Uint4 || data.weightDType == dtypes.Int4) &&
 		data.info.WeightScaleLayout.RowBlockSize == 1 &&
@@ -81,8 +130,15 @@ func execQuantizedDenseLinearOrNF4Core(
 		data.info.WeightScaleLayout.ColBlockSize%2 == 0 &&
 		K%2 == 0 && in.wScale != nil &&
 		(data.floatDotNodeData == nil || data.floatDotNodeData.RHSConstantData == nil) {
-		execQuantizedDenseLUT4BitM1(backend, data.weightScheme, xF32, in.weight, in.wScale, biasF32, outF32, K, N, data.info.WeightScaleLayout, inTileAct)
-		return inTileAct != nil, nil
+		if M >= 1 && M <= 8 {
+			if converted, ok := execQuantizedDenseLUT4BitSmallMSIMD(backend, data.weightScheme, xF32, in.weight, in.wScale, biasF32, outF32, M, K, N, data.info.WeightScaleLayout, inTileAct, tilePostFn); ok {
+				return inTileAct != nil, converted, nil
+			}
+		}
+		if M == 1 {
+			execQuantizedDenseLUT4BitM1(backend, data.weightScheme, xF32, in.weight, in.wScale, biasF32, outF32, K, N, data.info.WeightScaleLayout, inTileAct)
+			return inTileAct != nil, false, nil
+		}
 	}
 
 	// For QuantFP4 in OutputsInput layout, decode scales inline per chunk/block so multi-billion
@@ -93,12 +149,12 @@ func execQuantizedDenseLinearOrNF4Core(
 			M, K, N, defaultQuantizedFloatMaxScratchFloats,
 		)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if data.floatDotNodeData != nil && data.floatDotNodeData.RHSConstantData.CachedForm() != nil {
 			data.markBakedWeightSupportConstants()
 		}
-		return appliedAct, nil
+		return appliedAct, false, nil
 	}
 
 	var wScaleCD *gobackend.ConstantData
@@ -107,13 +163,13 @@ func execQuantizedDenseLinearOrNF4Core(
 	}
 	wScales, releaseWScale, err := resolveCachedFloat32Slice(backend, in.wScale, wScaleCD)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer releaseWScale()
 
 	if data.quantizedMatmul && data.weightScheme == compute.QuantLinear &&
 		(!data.hasWZP || !data.wZPDType.IsFloat()) {
-		return false, execQuantizedDenseLinearDynamicInt8(backend, data, xF32, in.weight, wScales, in.wZP, biasF32, M, K, N, outF32)
+		return false, false, execQuantizedDenseLinearDynamicInt8(backend, data, xF32, in.weight, wScales, in.wZP, biasF32, M, K, N, outF32)
 	}
 
 	// Case 3: Weight-only float matmul (QuantLinear, QuantNF4, or QuantFP4, or non-integer float zero-points).
@@ -126,7 +182,7 @@ func execQuantizedDenseLinearOrNF4Core(
 		var releaseWZP func()
 		wZPF32, releaseWZP, err = resolveCachedZeroPointFloat32Slice(backend, in.wZP, wZPCD)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		defer releaseWZP()
 	}
@@ -136,12 +192,12 @@ func execQuantizedDenseLinearOrNF4Core(
 		M, K, N, defaultQuantizedFloatMaxScratchFloats,
 	)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if data.floatDotNodeData != nil && data.floatDotNodeData.RHSConstantData.CachedForm() != nil {
 		data.markBakedWeightSupportConstants()
 	}
-	return appliedAct, nil
+	return appliedAct, false, nil
 }
 
 // weightRowReader provides zero-allocation row access for Int8, Uint8, and sub-byte [D0, D1] weights.

@@ -32,9 +32,15 @@ func TestDirectLHSBF16Correctness(t *testing.T) {
 		M, K, N int
 	}{
 		{1, 1, 32},
+		{2, 256, 128},
+		{3, 513, 192},
+		{4, 512, 256},
 		{5, 3, 64},
 		{6, 17, 64},
 		{7, 33, 96},
+		{8, 515, 192},
+		{9, 257, 128},
+		{10, 512, 128},
 		{11, 255, 65},
 		{13, 256, 128},
 		{19, 257, 160},
@@ -193,8 +199,15 @@ func TestDirectLHSBF16FusedStoreCorrectness(t *testing.T) {
 	cases := []struct {
 		M, K, N int
 	}{
-		{1, 17, 64},   // single-subK (!accumulate), rem_rows only
-		{5, 256, 128}, // single-subK (!accumulate), M < 6
+		{1, 17, 64},   // single-subK (!accumulate), rem1 only
+		{2, 513, 128}, // multi-K + odd K, rem2
+		{3, 515, 128}, // multi-K + odd K, rem2 + rem1
+		{4, 512, 256}, // single-K + exact rem4
+		{4, 1025, 128}, // multi-K + odd K, exact rem4
+		{5, 256, 128}, // single-subK (!accumulate), rem4 + rem1
+		{6, 513, 128}, // exact 6x64
+		{8, 515, 128}, // 6x64 + rem2
+		{10, 513, 128}, // 6x64 + rem4
 		{11, 257, 160},
 		{25, 513, 576}, // multi-K + odd K + M%6!=0 + crosses Nc=512 + trailing 64-col block
 		{18, 1024, 128},
@@ -351,8 +364,8 @@ func TestDirectLHSBF16FusedStoreCorrectness(t *testing.T) {
 				}
 			}
 
-			// 3. Multi-target fused DirectOut BF16 store (requires M >= 8)
-			if tc.M < 8 {
+			// 3. Multi-target fused DirectOut BF16 store (requires M >= 2)
+			if tc.M < 2 {
 				return
 			}
 			gotM0 := make([]bfloat16.BFloat16, tc.M*tc.N)
