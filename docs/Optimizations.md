@@ -1712,5 +1712,30 @@ Profiling NVIDIA Dory2.0 4B (`52` layers, `K=4` recurrent loops, `GatedDeltaProd
     - Prefill: Ex#2 **`397.1 ms (52.89 tok/s)`**; Ex#1 `1.1 s (122.16 tok/s)`.
     - Decode: **`7.03 tok/s`** (`+19.4%` over NVFP4 `draft=none`, **`2.0×` faster than BF16 `draft=none`**; Ex#1 **`8.31 tok/s`**), `CPUTime/tok` **`817.6 ms`**.
 
+### Step 4: Zero-Copy High-Rank Contiguous `Gather` Sub-Views & `DRAMWorkers` Capping for Large Copies
+
+- **Bottleneck**: During speculative verify, selecting the accepted recurrent state from `[H, 1, 96, 64, 32]` (`Rank 5`, `768 KiB` per layer × 22 GDP layers = `16.9 MiB/step`) missed `gatherContiguousRowOffset` (which only matched `Rank == 2`) and also missed `tryExecGatherSingleAxis` parallelization (`numIndices == 1`), running 22 single-threaded `768 KiB` `runtime.memmove` copies (`~4.5 ms/step`). Meanwhile, outer-axis `Concatenate` (`[1,1,96,64,32] × 4 → 3 MiB`) spawned all 16 cores instead of capping to `DRAMWorkers`.
+- **Changes** (`internal/gobackend/ops/{gather.go,gather_axis.go,concatenate.go,gather_test.go}`):
+  - Generalized `gatherContiguousRowOffset` to any `Rank >= 2` axis-0 full-slice gather with contiguous in-bounds ascending indices, returning a reference-counted zero-copy `operand.NewSubView(...)` (eliminating all 22 `768 KiB` history-state copies per verify step).
+  - Parallelized single-index large `Gather` copies (`outer == 1 && numIndices == 1 && innerBytes >= 256 KiB`) and capped outer-axis `Concatenate` / `Gather` copy workers with `backend.DRAMWorkers(...)`.
+- **Results** (`dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `BF16 loop_draft block=4`: Decode **`4.40 → 4.50 tok/s` (`+2.3%`, `96.4%` of `4.67 tok/s` DDR5 roofline)**, `CPUTime/tok` `999.3 → 923.5 ms` (`-7.6%`).
+  - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.92 → 4.99 tok/s` (`+1.4%`, `+43.0%` over `draft=none`)**, `CPUTime/tok` `894.6 → 857.6 ms` (Ex#1 `5.32 → 5.41 tok/s`).
+  - `NVFP4 loop_draft block=4`: Decode **`6.10 → 6.27 tok/s` (`+2.8%`)**, `CPUTime/tok` `957.3 → 883.0 ms` (`-7.8%`), Ex#1 `7.67 → 7.86 tok/s`.
+  - `NVFP4 loop_draft conf=0.50 max=8`: Decode **`7.03 → 7.13 tok/s` (`+1.4%`, `2.04×` faster than BF16 `draft=none`)**, `CPUTime/tok` `817.6 → 779.6 ms`, Ex#1 **`8.45 tok/s`**.
+
+### Cumulative Results Summary (Dory2.0 4B, `dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D, AVX-512 BF16, Go `1.27.4`, `GOEXPERIMENT=simd`)
+
+| Model & Mode | Metric | Baseline | **Optimized (Steps 1–4)** | Speedup / Delta |
+| :--- | :--- | ---: | ---: | ---: |
+| **BF16 `draft=none`** | Prefill (Ex#2, 21 tok) / Decode | `330.7 ms` / `3.54 tok/s` | `332.4 ms` / `3.49 tok/s` | baseline |
+| **BF16 `loop_draft block=4`** | Decode / `CPUTime/tok` | `4.13 tok/s` / `2.2 s` (`9.27` cores) | **`4.50 tok/s` / `923.5 ms` (`4.15` cores)** | **`+9.0%` (`96.4%` DDR5) / `-58%` CPU** |
+| **BF16 `loop_draft conf=0.50`** | Decode / `CPUTime/tok` | `4.71 tok/s` / `2.0 s` (`9.41` cores) | **`4.99 tok/s` / `857.6 ms` (`4.28` cores)** | **`+5.9%` (`+43%` vs none) / `-57%` CPU** |
+| **NVFP4 `draft=none`** | Prefill (Ex#2, 21 tok / Ex#1, 130 tok) | `2,000 ms` (`10.5 tok/s`) / `2.9 s` | **`242.4 ms` (`86.6 tok/s`) / `783 ms` (`166.0 tok/s`)** | **`8.25×` / `3.7×` faster (`1.4–1.9×` > BF16)** |
+| **NVFP4 `draft=none`** | Decode / `CPUTime/tok` | `3.65 tok/s` / `3.2 s` | **`5.89 tok/s` / `927.1 ms`** | **`+61.4%` / `-71%` CPU** |
+| **NVFP4 `loop_draft block=4`** | Prefill (Ex#2) / Decode | `2,600 ms` / `2.48 tok/s` (`4.9 s` CPU) | **`354.3 ms` / `6.27 tok/s` (`883 ms` CPU; Ex#1 `7.86 tok/s`)** | **`7.3×` prefill / `2.53×` decode / `-82%` CPU** |
+| **NVFP4 `loop_draft conf=0.50`** | Prefill (Ex#2) / Decode | — | **`405.2 ms` / `7.13 tok/s` (`779.6 ms` CPU; Ex#1 `8.45 tok/s`)** | **`+21.1%` vs NVFP4 none (`2.04×` > BF16 none)** |
+
+
 
 

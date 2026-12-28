@@ -95,3 +95,97 @@ func TestGatherSubByteNotImplemented(t *testing.T) {
 		})
 	}
 }
+
+func TestGatherHighRankContiguousSubView(t *testing.T) {
+	backend, err := gobackend.NewBackend()
+	if err != nil {
+		t.Fatalf("NewBackend failed: %+v", err)
+	}
+	defer backend.Finalize()
+
+	// Rank-5 history-state shape [4, 1, 8, 4, 4] gathered at a single index along axis 0.
+	opShape := shapes.Make(dtypes.Float32, 4, 1, 8, 4, 4)
+	rowLen := 1 * 8 * 4 * 4
+	opData := make([]float32, 4*rowLen)
+	for i := range opData {
+		opData[i] = float32(i)
+	}
+	opBuf, err := backend.BufferFromFlatData(0, opData, opShape)
+	if err != nil {
+		t.Fatalf("BufferFromFlatData(op): %+v", err)
+	}
+	defer opBuf.Finalize()
+
+	builder := backend.Builder("gather_rank5")
+	fn := builder.Main().(*gobackend.Function)
+	x, err := fn.Parameter("x", opShape, nil)
+	if err != nil {
+		t.Fatalf("Parameter(x): %+v", err)
+	}
+	idx, err := fn.Parameter("idx", shapes.Make(dtypes.Int32, 1), nil)
+	if err != nil {
+		t.Fatalf("Parameter(idx): %+v", err)
+	}
+	outVal, err := Gather(fn, x, idx, 0, []int{0, 1, 2, 3}, []int{0}, []int{0}, []int{1, 1, 8, 4, 4}, true)
+	if err != nil {
+		t.Fatalf("Gather: %+v", err)
+	}
+	if err := fn.Return([]compute.Value{outVal}, nil); err != nil {
+		t.Fatalf("Return: %+v", err)
+	}
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	defer exec.Finalize()
+
+	for _, tc := range []struct {
+		name     string
+		idxVal   int32
+		wantRow  int
+		wantView bool
+	}{
+		{name: "in_bounds_2", idxVal: 2, wantRow: 2, wantView: true},
+		{name: "in_bounds_0", idxVal: 0, wantRow: 0, wantView: true},
+		{name: "clamped_high", idxVal: 99, wantRow: 3, wantView: false},
+		{name: "clamped_low", idxVal: -5, wantRow: 0, wantView: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idxBuf, err := backend.BufferFromFlatData(0, []int32{tc.idxVal}, shapes.Make(dtypes.Int32, 1))
+			if err != nil {
+				t.Fatalf("idxBuf: %+v", err)
+			}
+			defer idxBuf.Finalize()
+
+			// 1. Direct execGather check: in-bounds axis-0 high-rank gathers return zero-copy sub-views.
+			directOut, err := execGather(
+				backend,
+				outVal.(*gobackend.Node),
+				[]*gobackend.Buffer{opBuf.(*gobackend.Buffer), idxBuf.(*gobackend.Buffer)},
+				[]bool{false, false},
+			)
+			if err != nil {
+				t.Fatalf("execGather: %+v", err)
+			}
+			defer backend.PutBuffer(directOut)
+			if directOut.IsView() != tc.wantView {
+				t.Errorf("execGather IsView() = %v, want %v", directOut.IsView(), tc.wantView)
+			}
+
+			// 2. Compiled Execute check: verifies end-to-end values and safe output detachment.
+			outs, err := exec.Execute([]compute.Buffer{opBuf, idxBuf}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			defer outs[0].Finalize()
+			got := make([]float32, rowLen)
+			if err := outs[0].ToFlatData(got); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			want := opData[tc.wantRow*rowLen : (tc.wantRow+1)*rowLen]
+			if ok, diff := testutil.IsEqual(want, got); !ok {
+				t.Fatalf("data mismatch:\n%s", diff)
+			}
+		})
+	}
+}

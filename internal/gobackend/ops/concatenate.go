@@ -151,7 +151,8 @@ func execConcatenate(backend *gobackend.Backend, node *gobackend.Node, inputs []
 	if len(infos) == 1 {
 		src := infos[0].bytes[:len(outputBytes)]
 		if canParallelize {
-			backend.Scheduler.ParallelizeChunks(len(outputBytes), minParallelCopyChunkBytes, func(start, end int) {
+			maxWorkers := backend.DRAMWorkers(len(outputBytes))
+			backend.Scheduler.ParallelizeChunksUpTo(len(outputBytes), minParallelCopyChunkBytes, maxWorkers, func(start, end int) {
 				copy(outputBytes[start:end], src[start:end])
 			})
 		} else {
@@ -163,7 +164,8 @@ func execConcatenate(backend *gobackend.Backend, node *gobackend.Node, inputs []
 	// Fast path 1: outerBlockSize == 1 (concatenating along leading axis).
 	if outerBlockSize == 1 {
 		if canParallelize {
-			backend.Scheduler.ParallelizeChunks(len(outputBytes), minParallelCopyChunkBytes, func(startByte, endByte int) {
+			maxWorkers := backend.DRAMWorkers(len(outputBytes))
+			backend.Scheduler.ParallelizeChunksUpTo(len(outputBytes), minParallelCopyChunkBytes, maxWorkers, func(startByte, endByte int) {
 				for _, info := range infos {
 					s := max(startByte, info.outOffset)
 					e := min(endByte, info.outOffset+info.blockBytes)

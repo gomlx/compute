@@ -252,21 +252,34 @@ func execGather(backend *gobackend.Backend, node *gobackend.Node, inputs []*goba
 	return output, nil
 }
 
-// gatherContiguousRowOffset detects 2D row-gather ops whose runtime startIndices form a
-// contiguous in-bounds ascending run [start, start+1, ..., start+N-1] along axis 0 (e.g.
-// shifted conv1d taps or last-token Gather), returning the starting element offset for a
-// zero-copy sub-view.
+// gatherContiguousRowOffset detects axis-0 full-slice Gather ops (of any rank >= 2) whose
+// runtime startIndices form a contiguous in-bounds ascending run [start, start+1, ..., start+N-1]
+// along axis 0 (e.g. shifted conv1d taps, last-token Gather, or speculative history-state Gather),
+// returning the starting element offset for a zero-copy sub-view.
 func gatherContiguousRowOffset(operandShape shapes.Shape, startIndices *gobackend.Buffer, outputShape shapes.Shape, params *gatherNode) (int, bool) {
-	if operandShape.Rank() != 2 ||
+	rank := operandShape.Rank()
+	rowRank := rank - 1
+	if rank < 2 ||
 		len(params.startIndexMap) != 1 || params.startIndexMap[0] != 0 ||
 		len(params.collapsedSlicesAxes) != 1 || params.collapsedSlicesAxes[0] != 0 ||
-		len(params.offsetOutputAxes) != 1 || params.offsetOutputAxes[0] != outputShape.Rank()-1 ||
-		len(params.sliceSizes) != 2 || params.sliceSizes[0] != 1 {
+		len(params.offsetOutputAxes) != rowRank ||
+		len(params.sliceSizes) != rank || params.sliceSizes[0] != 1 {
 		return 0, false
 	}
-	rowLen := operandShape.Dimensions[1]
-	if params.sliceSizes[1] != rowLen && params.sliceSizes[1] != shapes.DynamicDim {
+	outRank := outputShape.Rank()
+	if outRank < rowRank {
 		return 0, false
+	}
+	rowLen := 1
+	for i := range rowRank {
+		if params.offsetOutputAxes[i] != outRank-rowRank+i {
+			return 0, false
+		}
+		dim := operandShape.Dimensions[i+1]
+		if params.sliceSizes[i+1] != dim && params.sliceSizes[i+1] != shapes.DynamicDim {
+			return 0, false
+		}
+		rowLen *= dim
 	}
 	numRows := operandShape.Dimensions[0]
 	idxCount := startIndices.RawShape.Size()
