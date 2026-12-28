@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"unsafe"
 
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/dtypes/float16"
 )
 
@@ -132,6 +134,65 @@ type QuantizeSymmetricInt8ActivationsArchFn func(
 	mStart, mEnd, K, kBlock, kPadded, numSubBlocks int,
 )
 
+// QuantLUT4ScaleKind selects the raw element encoding of the scale slice passed to
+// architecture-specific packed 4-bit LUT (QuantFP4 / QuantNF4) kernels.
+type QuantLUT4ScaleKind int
+
+const (
+	QuantLUT4ScaleF32  QuantLUT4ScaleKind = 0
+	QuantLUT4ScaleBF16 QuantLUT4ScaleKind = 1
+	QuantLUT4ScaleF16  QuantLUT4ScaleKind = 2
+)
+
+// QuantLUT4ArchOps holds SIMD kernels for packed 4-bit LUT weights (QuantFP4 / QuantNF4)
+// in DenseLayoutOutputsInput layout with RowBlockSize == 1, ColBlockSize >= 16 (multiple of 16),
+// and K % ColBlockSize == 0.
+type QuantLUT4ArchOps struct {
+	// DequantRows dequantizes numRows contiguous rows from wBytes (numRows * (K/2) bytes)
+	// and scales starting at sPtr into dst (numRows * K float32s).
+	DequantRows func(
+		wBytes []uint8,
+		sPtr unsafe.Pointer,
+		lut *[16]float32,
+		dst []float32,
+		numRows, K, numColBlks, subBlocksPerScale int,
+		scaleKind QuantLUT4ScaleKind,
+	)
+
+	// SmallGEMM computes out[m*outStride + r] = sum_k x[m*K + k] * LUT[w[r, k]] * scale[r, k/blk]
+	// for 1 <= M <= 8 and numRows contiguous weight rows starting at wBytes[0] / sPtr.
+	// out points to column nStart of row 0 (so element (m, r) is at out[m*outStride + r]).
+	SmallGEMM func(
+		x []float32,
+		wBytes []uint8,
+		sPtr unsafe.Pointer,
+		lut *[16]float32,
+		out []float32,
+		M, K, outStride, numRows, numColBlks, subBlocksPerScale int,
+		scaleKind QuantLUT4ScaleKind,
+	)
+
+	// PrefillBF16GEMM executes out = act(x @ dequant(W)^T + bias) for BFloat16 activations x [M, K]
+	// and packed 4-bit LUT weights W [N, K/2] by streaming L1d-resident K-tiles directly into
+	// K2-packed BFloat16 strips and running VDPBF16PS microkernels (avoiding full FP32 dequant
+	// scratch buffers and weight repacking). Returns (appliedAct, convertedHalf, handled).
+	PrefillBF16GEMM func(
+		backend *Backend,
+		xBF16 []bfloat16.BFloat16,
+		wBytes []uint8,
+		sPtr unsafe.Pointer,
+		lut *[16]float32,
+		biasF32 []float32,
+		outF32 []float32,
+		outBF16 []bfloat16.BFloat16,
+		M, K, N, numColBlks, subBlocksPerScale int,
+		scaleKind QuantLUT4ScaleKind,
+		actType compute.ActivationType,
+		inTileAct func(in, out []float32),
+		tilePostFn func(tileRow []float32, m, colStart int),
+	) (appliedAct, convertedHalf, handled bool)
+}
+
 var (
 	quantizedPanelGEMMArchFn   QuantizedPanelGEMMArchFn
 	quantizedPanelGEMMPriority RegisterPriority = -1
@@ -141,7 +202,23 @@ var (
 
 	quantizeSymInt8ActArchFn   QuantizeSymmetricInt8ActivationsArchFn
 	quantizeSymInt8ActPriority RegisterPriority = -1
+
+	quantLUT4ArchOps      *QuantLUT4ArchOps
+	quantLUT4ArchPriority RegisterPriority = -1
 )
+
+// SetQuantLUT4ArchOps registers architecture-specific SIMD kernels for QuantFP4/QuantNF4.
+func SetQuantLUT4ArchOps(priority RegisterPriority, ops *QuantLUT4ArchOps) {
+	if ops != nil && priority > quantLUT4ArchPriority {
+		quantLUT4ArchPriority = priority
+		quantLUT4ArchOps = ops
+	}
+}
+
+// GetQuantLUT4ArchOps returns the highest-priority registered QuantFP4/QuantNF4 SIMD ops, or nil.
+func GetQuantLUT4ArchOps() *QuantLUT4ArchOps {
+	return quantLUT4ArchOps
+}
 
 // SetQuantizedPanelGEMMArchDispatcher registers an architecture-specific K4-interleaved quantized panel GEMM kernel.
 func SetQuantizedPanelGEMMArchDispatcher(priority RegisterPriority, fn QuantizedPanelGEMMArchFn) {

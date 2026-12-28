@@ -996,7 +996,7 @@ func execFusedQuantizedDense(backend *gobackend.Backend, node *gobackend.Node, i
 	case compute.QuantGGML:
 		appliedAct, convertedHalf, err = execQuantizedDenseGGMLCore(backend, data, in, M, K, N, outF32, inTileAct, tilePostFn)
 	case compute.QuantLinear, compute.QuantNF4, compute.QuantFP4:
-		appliedAct, err = execQuantizedDenseLinearOrNF4Core(backend, data, in, M, K, N, outF32, inTileAct)
+		appliedAct, convertedHalf, err = execQuantizedDenseLinearOrNF4Core(backend, data, in, M, K, N, outF32, output, inTileAct, tilePostFn)
 	default:
 		err = errors.Wrapf(compute.ErrNotImplemented, "FusedQuantizedDense: unsupported scheme %s", data.weightScheme)
 	}

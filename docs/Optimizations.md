@@ -1691,4 +1691,26 @@ Profiling NVIDIA Dory2.0 4B (`52` layers, `K=4` recurrent loops, `GatedDeltaProd
   - `BF16 loop_draft block=4`: Decode **`4.33 → 4.40 tok/s` (`+1.6%`, `94.2%` of `4.67 tok/s` DDR5 roofline)** (Ex#1 `5.01 → 5.05 tok/s`).
   - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.88 → 4.92 tok/s` (`+0.8%`, `+41.0%` over `draft=none`)** (Ex#1 `5.30 → 5.32 tok/s`).
 
+### Step 3: SIMD `QuantFP4` / `QuantNF4` Kernels (AVX-512, AVX2, ARM64 NEON) + L1d-Streaming `AVX512_BF16` Prefill
+
+- **Bottleneck**: Packed 4-bit LUT weights (`QuantFP4` / `QuantNF4`) had no SIMD kernels on CPU:
+  - `M == 1` (`execQuantizedDenseLUT4BitM1`) ran a scalar Go nibble loop across all 16 cores (15.85% CPU, `12.8%` `CPUPause` spin-wait).
+  - `M >= 2` (both `M = 2..8` verify and `M > 8` prefill) ran scalar Go `dequantLinearOrNF4RowsChunk` (28.8% CPU) into 4 MiB FP32 scratch chunks, repacked FP32 weights via `avx512PackLHSStrided8x16Uint32` (23.3% CPU), and ran FP32 GEMM across 38 chunks/layer — making NVFP4 `loop_draft block=4` regress `-32.1%` (`3.65 → 2.48 tok/s`) and prefill `10.48 tok/s` (`2.0 s` for 21 tokens).
+- **Changes** (`internal/gobackend/quantizeddense_arch.go`, `internal/gobackend/fusedops/{quantizeddense.go,quantizeddense_linear.go,quantizeddense_float_matmul.go,quantizeddense_lut4_test.go}`, `internal/gobackend/dot/matmul/avx512/large_direct_bf16.go`, `internal/gobackend/fusedops/{avx512,avx2,neon}/quantizeddense_lut4*.{go,s}`):
+  - Added `QuantLUT4ArchOps` (`DequantRows`, `SmallGEMM`, `PrefillBF16GEMM`) covering `QuantFP4` & `QuantNF4`, `F32`/`BF16`/`F16` scales, and any `blkSize >= 16` multiple of `16`.
+  - **AVX-512**: 5-instruction `VPERMPS` + `VPSRLVD` 16-nibble LUT unpack (`DequantRows`, 4-row `MatVec`, 2-row `SmallGEMM` for `M = 2..8` reading weights once with `DRAMWorkers` capping and inline L1-hot bias/activation/BF16 conversion) + **L1d-streaming `PrefillBF16GEMM`** (`M > 8`, `QuantFP4`, `BFloat16` activations): streams 32-row × `kTile <= 256` NVFP4 tiles directly into a 48 KiB L1d-resident K2-packed BF16 buffer (`quantLUT4DequantStridedToBF16AVX512Asm` + `PackRHSStripBFloat16K2`) and runs `DirectLHS6x64[ToBF16]` (`VDPBF16PS` + fused `Relu`/`Relu2` + `VCVTNE2PS2BF16`) with zero global dequant buffer and zero FP32 repacking.
+  - **AVX2**: 256-bit `VPERMPS` (low/high LUT halves) + `VPSLLD $28` + `VBLENDVPS` (`DequantRows`, 2-row `MatVec`, 1-row × `M <= 8` `SmallGEMM`).
+  - **ARM64 NEON**: 4-register 64-byte `TBL` LUT lookup (`DequantRows`, 4-row `MatVec`, 1-row × `M <= 8` `SmallGEMM`).
+- **Results** (`Dory2.0-4B-NVFP4`, `dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `NVFP4 -draft=none`:
+    - Prefill: Ex#2 (21 tok) **`2,000 ms (10.48 tok/s) → 242.4 ms (86.63 tok/s)` (`8.25×` faster; `1.37×` faster than BF16)**; Ex#1 (130 tok) `2.9 s → 783 ms (166.04 tok/s)` (`3.7×` faster; `1.9×` faster than BF16).
+    - Decode: **`3.65 → 5.89 tok/s` (`+61.4%`)**, `CPUTime/tok` **`3.2 s → 927 ms` (`3.5×` less CPU)**.
+  - `NVFP4 loop_draft block=4`:
+    - Prefill: Ex#2 **`2,600 ms (8.02 tok/s) → 348.3 ms (60.29 tok/s)` (`7.5×` faster)**; Ex#1 `3.8 s → 1.0 s (124.15 tok/s)`.
+    - Decode: **`2.48 → 6.10–6.22 tok/s` (`2.5×` faster; Ex#1 `7.67–7.84 tok/s`)**, `CPUTime/tok` **`4.9 s → 957 ms` (`5.1×` less CPU)**.
+  - `NVFP4 loop_draft conf=0.50 max=8`:
+    - Prefill: Ex#2 **`397.1 ms (52.89 tok/s)`**; Ex#1 `1.1 s (122.16 tok/s)`.
+    - Decode: **`7.03 tok/s`** (`+19.4%` over NVFP4 `draft=none`, **`2.0×` faster than BF16 `draft=none`**; Ex#1 **`8.31 tok/s`**), `CPUTime/tok` **`817.6 ms`**.
+
+
 

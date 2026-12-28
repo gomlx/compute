@@ -37,6 +37,50 @@ const (
 	directBF16ActRelu2 uint8 = 2
 )
 
+// Exported direct-LHS AVX512_BF16 building blocks for fusedops/avx512 (e.g. streaming NVFP4 prefill).
+const (
+	DirectBF16ActNone  = directBF16ActNone
+	DirectBF16ActRelu  = directBF16ActRelu
+	DirectBF16ActRelu2 = directBF16ActRelu2
+)
+
+// PackRHSStripBFloat16K2 packs a contiguous [numRows, kWidth] BFloat16 row-major strip (1 <= numRows <= 32,
+// kWidth even) into a 32-column K2-packed BFloat16 RHS strip [kWidth/2, 32, 2] for DirectLHS6x64/6x32.
+func PackRHSStripBFloat16K2(src, dst []bfloat16.BFloat16, numRows, kWidth int) {
+	avx512PackLHSBFloat16(src, dst, 0, 0, kWidth, numRows, kWidth, 32)
+}
+
+// DirectLHS6x64BFloat16BF16 invokes the zero-pack 6x64 (with 4x64/2x64/1x64 tails) AVX512_BF16 kernel.
+func DirectLHS6x64BFloat16BF16(
+	lhsPtr, rhs0Ptr, rhs1Ptr, outPtr unsafe.Pointer,
+	lhsStrideBytes, outStrideBytes uintptr,
+	kWidth, numRows int,
+	accumulate bool,
+) {
+	avx512DirectLHS6x64BFloat16BF16Asm(lhsPtr, rhs0Ptr, rhs1Ptr, outPtr, lhsStrideBytes, outStrideBytes, kWidth, numRows, accumulate)
+}
+
+// DirectLHS6x32BFloat16BF16 invokes the zero-pack 6x32 AVX512_BF16 kernel.
+func DirectLHS6x32BFloat16BF16(
+	lhsPtr, rhs0Ptr, outPtr unsafe.Pointer,
+	lhsStrideBytes, outStrideBytes uintptr,
+	kWidth, numRows int,
+	accumulate bool,
+) {
+	avx512DirectLHS6x32BFloat16BF16Asm(lhsPtr, rhs0Ptr, outPtr, lhsStrideBytes, outStrideBytes, kWidth, numRows, accumulate)
+}
+
+// DirectLHS6x64ToBF16 invokes the fused-store 6x64 AVX512_BF16 kernel with optional in-register activation.
+func DirectLHS6x64ToBF16(
+	lhsPtr, rhs0Ptr, rhs1Ptr, accumPtr, gatePtr, bf16OutPtr unsafe.Pointer,
+	lhsStrideBytes, accumStrideBytes, bf16OutStrideBytes uintptr,
+	kWidth, numRows int,
+	accumulate bool,
+	actMode uint8,
+) {
+	avx512DirectLHS6x64ToBF16Asm(lhsPtr, rhs0Ptr, rhs1Ptr, accumPtr, gatePtr, bf16OutPtr, lhsStrideBytes, accumStrideBytes, bf16OutStrideBytes, kWidth, numRows, accumulate, actMode)
+}
+
 // directBF16FusableActMode returns (actMode, true) if epilogue can be fused directly into
 // avx512DirectLHS6x64ToBF16Asm without a separate ApplyEpilogueLocalTile + Float32ToBFloat16Tile pass.
 func directBF16FusableActMode(ep matmul.Epilogue[float32]) (uint8, bool) {
