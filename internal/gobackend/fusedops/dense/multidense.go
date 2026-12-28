@@ -268,14 +268,16 @@ func execFusedMultiDense(
 }
 
 // multiDensePrefillWeightLimitBytes caps combined RHS weight size for fused multi-target
-// prefill (M > 1). Above this threshold (e.g. gate+up 36–72 MiB), sweeping all sibling weight
+// prefill (M > 8). Above this threshold (e.g. gate+up 36–72 MiB), sweeping all sibling weight
 // matrices simultaneously per row-chunk evicts weights from L3/SLC across chunks, whereas
 // executing siblings one-by-one keeps each weight matrix L3-resident and reuses a single tmpF32
-// buffer. M=1 decode never reuses weights across rows and always executes all siblings together.
+// buffer. M <= 8 (decode and small-M speculative verify) fits in one microkernel row block and
+// never re-streams weights across M-chunks, so executing all siblings together avoids extra
+// worker barriers and reads LHS once.
 const multiDensePrefillWeightLimitBytes = 16 * 1024 * 1024
 
 func shouldExecuteMultiRHSTogether(data *nodeFusedMultiDense) bool {
-	if data.lhsCrossSize <= 1 {
+	if data.lhsCrossSize <= 8 {
 		return true
 	}
 	totalCols := 0

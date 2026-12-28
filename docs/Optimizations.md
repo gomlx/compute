@@ -1682,3 +1682,13 @@ Profiling NVIDIA Dory2.0 4B (`52` layers, `K=4` recurrent loops, `GatedDeltaProd
   - `BF16 loop_draft block=4`: Decode **`4.13 → 4.33 tok/s` (`+4.8%`, `92.7%` of `4.67 tok/s` DDR5 roofline)**, `CPUTime/tok` **`2.2 s → 1.0 s` (`-55%`)**, `avg_cores` `9.27 → 4.38`.
   - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.71 → 4.88 tok/s` (`+3.6%`, `+39.8%` over `draft=none`)**, `CPUTime/tok` **`2.0 s → 889.5 ms` (`-55.5%`)**, `avg_cores` `9.41 → 4.34`.
 
+### Step 2: Keep Small-`M` (`M <= 8`) Multi-Dense Siblings Fused in One Parallel Dispatch
+
+- **Bottleneck**: `shouldExecuteMultiRHSTogether` (`internal/gobackend/fusedops/dense/multidense.go`) only bypassed the `16 MiB` combined weight limit when `lhsCrossSize <= 1`, splitting Dory2.0's 6-way GDP projection (`~90 MiB`) into 6 sequential parallel dispatches during `M = 2..8` verify even though `M <= 8` fits in a single microkernel strip and never re-streams weights across M-blocks.
+- **Changes** (`internal/gobackend/fusedops/dense/multidense.go`):
+  - Raised the bypass threshold in `shouldExecuteMultiRHSTogether` from `lhsCrossSize <= 1` to `lhsCrossSize <= 8`, routing all 6 GDP siblings into one `avx512LargeMultiBFloat16Direct` wave per layer.
+- **Results** (`dolly`, `-n 2 -warmup 1 -gen_tokens 32`, Ryzen 9 9950X3D):
+  - `BF16 loop_draft block=4`: Decode **`4.33 → 4.40 tok/s` (`+1.6%`, `94.2%` of `4.67 tok/s` DDR5 roofline)** (Ex#1 `5.01 → 5.05 tok/s`).
+  - `BF16 loop_draft conf=0.50 max=8`: Decode **`4.88 → 4.92 tok/s` (`+0.8%`, `+41.0%` over `draft=none`)** (Ex#1 `5.30 → 5.32 tok/s`).
+
+
