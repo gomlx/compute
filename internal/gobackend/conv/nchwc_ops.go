@@ -105,6 +105,7 @@ type nchwcBinaryData struct {
 	cBlk         int
 	op           compute.OpType
 	mode         nchwcBinaryMode
+	scalarInput  bool
 	logicalShape shapes.Shape
 }
 
@@ -308,6 +309,10 @@ func execBinaryNCHWc(backend *gobackend.Backend, node *gobackend.Node, inputs []
 			paddedC = paddedCStack[:paddedLen]
 		} else {
 			paddedC = make([]float32, paddedLen)
+		}
+		// A blocked [1,1,1,1] buffer has a full block of physical lanes.
+		if d.scalarInput {
+			cFlat = cFlat[:1]
 		}
 		buildPaddedBiasNCHWc(cFlat, C, paddedC)
 		if d.op == compute.OpTypeDiv && lhsBlocked && C < paddedLen {

@@ -583,17 +583,21 @@ func optimizeNCHWc(fe *gobackend.FunctionExecutable) bool {
 			case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul, compute.OpTypeDiv:
 				in0, in1 := node.Inputs[0], node.Inputs[1]
 				var mode nchwcBinaryMode
+				var scalarInput bool
 				if isBlocked[in0.Index] && isBlocked[in1.Index] && in0.Shape.Equal(in1.Shape) {
 					mode = nchwcBinarySameShape
-				} else if isBlocked[in0.Index] {
+				} else if isBlocked[in0.Index] && in0.Shape.Equal(node.Shape) {
 					mode = nchwcBinaryLHSBlockedRHSChan
+					scalarInput = in1.Shape.DynamicSize() == 1
 				} else {
 					mode = nchwcBinaryLHSChanRHSBlocked
+					scalarInput = in0.Shape.DynamicSize() == 1
 				}
 				node.Data = &nchwcBinaryData{
 					cBlk:         cBlk,
 					op:           node.OpType,
 					mode:         mode,
+					scalarInput:  scalarInput,
 					logicalShape: node.Shape.Clone(),
 				}
 				node.CustomExecutor = execBinaryNCHWc
