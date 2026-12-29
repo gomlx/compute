@@ -3,6 +3,7 @@
 package gobackend
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/internal/gobackend/conv"
 	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support/testutil"
 )
 
 func TestConvNCHWcParity(t *testing.T) {
@@ -329,6 +331,12 @@ func TestConvNCHWcParity(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
+				// Before Logistic both inputs are blocked. Sub checks operand order
+				// when the [B,C,1,1] tensor on the left is broadcast over zPool.
+				seMinusPool, err := fn.Sub(se, zPool)
+				if err != nil {
+					return nil, err
+				}
 				se, err = fn.Logistic(se)
 				if err != nil {
 					return nil, err
@@ -354,9 +362,32 @@ func TestConvNCHWcParity(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				return []compute.Value{out4D, pooled}, nil
+				return []compute.Value{out4D, pooled, seMinusPool}, nil
 			}
 
+			want := compileAndRun(t, false, build, inputs, inShapes)
+			got := compileAndRun(t, true, build, inputs, inShapes)
+			assertParity(t, got, want, 1e-4)
+		})
+	}
+
+	// A blocked scalar has one physical block. Test channel counts below and above its width.
+	for _, channels := range []int{4, 32} {
+		t.Run(fmt.Sprintf("BlockedScalarBroadcast/C%d", channels), func(t *testing.T) {
+			shape := shapes.Make(dtypes.Float32, 1, 2, 1, 1)
+			build := func(fn compute.Function) ([]compute.Value, error) {
+				x := testutil.Must1(fn.Parameter("x", shape, nil))
+				conv1x1 := func(outC int) compute.Value {
+					w := testutil.Must1(fn.Constant(makeRand(41, 2*outC, 1), outC, 2, 1, 1))
+					return testutil.Must1(fn.ConvGeneral(x, w, axesNCHW, []int{1, 1}, nil, nil, nil, 1, 1))
+				}
+				scalar, vector := conv1x1(1), conv1x1(channels)
+				return []compute.Value{
+					testutil.Must1(fn.Sub(scalar, vector)),
+					testutil.Must1(fn.Sub(vector, scalar)),
+				}, nil
+			}
+			inputs, inShapes := [][]float32{{1, 2}}, []shapes.Shape{shape}
 			want := compileAndRun(t, false, build, inputs, inShapes)
 			got := compileAndRun(t, true, build, inputs, inShapes)
 			assertParity(t, got, want, 1e-4)
