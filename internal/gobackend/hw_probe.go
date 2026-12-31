@@ -348,7 +348,7 @@ func runDRAMReadProbe(bufBytes, maxWorkers int) (map[string]float64, float64) {
 		cleanup func()
 	)
 	if mm, err := mmapConstantArenaChunk(bufBytes); err == nil {
-		buf = mm[:bufBytes]
+		buf = mm.data[:bufBytes]
 		cleanup = func() { munmapConstantArenaChunk(mm) }
 	} else {
 		buf = make([]byte, bufBytes)

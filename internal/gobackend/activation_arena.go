@@ -55,6 +55,7 @@ type bfcBlock struct {
 // (or Go-managed fallback slice on non-Unix platforms).
 type bfcChunk struct {
 	raw         []byte
+	base        []byte // original mmap allocation for syscall.Munmap (see arenaMmapChunk)
 	size        int
 	inUseBlocks int
 	usedBytes   int
@@ -280,25 +281,27 @@ func (a *activationArena) allocBuffer(b *Backend, shape shapes.Shape, requestedS
 
 		// Release lock during mmap syscall so other goroutines aren't blocked.
 		a.mu.Unlock()
-		raw, err := mmapConstantArenaChunk(chunkSize)
+		mapping, err := mmapConstantArenaChunk(chunkSize)
 		if err != nil {
 			// Graceful fallback: caller will use standard bufferPool.
 			return nil, nil
 		}
-		if len(raw) < alignedSize {
-			munmapConstantArenaChunk(raw)
+		if len(mapping.data) < alignedSize {
+			munmapConstantArenaChunk(mapping)
 			return nil, nil
 		}
 		a.mu.Lock()
 		if a.finalized {
 			a.mu.Unlock()
-			munmapConstantArenaChunk(raw)
+			munmapConstantArenaChunk(mapping)
 			return nil, errors.WithStack(ErrBackendAlreadyFinalized)
 		}
 
 		// Check if another goroutine already mapped a chunk while we were in mmap.
+		raw := mapping.data
 		c := &bfcChunk{
 			raw:  raw,
+			base: mapping.base,
 			size: len(raw),
 		}
 		root := a.getBlockLocked()
@@ -453,7 +456,7 @@ func (a *activationArena) onExecutionFinished(remainingLive int32) {
 		return
 	}
 
-	var toUnmap [][]byte
+	var toUnmap []arenaMmapChunk
 	kept := a.chunks[:0]
 	for i, c := range a.chunks {
 		// Always keep chunks[0] (the largest steady-state chunk) and any chunk still holding
@@ -471,8 +474,8 @@ func (a *activationArena) onExecutionFinished(remainingLive int32) {
 			blk = next
 		}
 		c.freeHead = nil
-		toUnmap = append(toUnmap, c.raw)
-		c.raw = nil
+		toUnmap = append(toUnmap, arenaMmapChunk{data: c.raw, base: c.base})
+		c.raw, c.base = nil, nil
 	}
 	// Clear trailing slice references for GC.
 	for i := len(kept); i < len(a.chunks); i++ {
@@ -481,8 +484,8 @@ func (a *activationArena) onExecutionFinished(remainingLive int32) {
 	a.chunks = kept
 	a.mu.Unlock()
 
-	for _, raw := range toUnmap {
-		munmapConstantArenaChunk(raw)
+	for _, mapping := range toUnmap {
+		munmapConstantArenaChunk(mapping)
 	}
 }
 
@@ -494,12 +497,12 @@ func (a *activationArena) Finalize() {
 		return
 	}
 	a.finalized = true
-	toUnmap := make([][]byte, 0, len(a.chunks))
+	toUnmap := make([]arenaMmapChunk, 0, len(a.chunks))
 	for _, c := range a.chunks {
 		c.unmapped = true
 		if len(c.raw) > 0 {
-			toUnmap = append(toUnmap, c.raw)
-			c.raw = nil
+			toUnmap = append(toUnmap, arenaMmapChunk{data: c.raw, base: c.base})
+			c.raw, c.base = nil, nil
 		}
 		c.freeHead = nil
 	}
@@ -509,7 +512,7 @@ func (a *activationArena) Finalize() {
 	a.liveBytes = 0
 	a.mu.Unlock()
 
-	for _, raw := range toUnmap {
-		munmapConstantArenaChunk(raw)
+	for _, mapping := range toUnmap {
+		munmapConstantArenaChunk(mapping)
 	}
 }
