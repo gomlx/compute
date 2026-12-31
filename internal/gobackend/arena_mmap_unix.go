@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/pkg/errors"
+	"k8s.io/klog/v2"
 )
 
 const arenaMmapAlign = 2 * 1024 * 1024 // 2 MiB alignment for Linux Transparent Huge Pages.
@@ -45,8 +46,13 @@ func mmapConstantArenaChunk(size int) (arenaMmapChunk, error) {
 }
 
 // munmapConstantArenaChunk immediately returns an off-heap mmap chunk to the OS.
-func munmapConstantArenaChunk(m arenaMmapChunk) {
-	if len(m.base) > 0 {
-		_ = syscall.Munmap(m.base)
+func munmapConstantArenaChunk(m arenaMmapChunk) error {
+	if len(m.base) == 0 {
+		return nil
 	}
+	if err := syscall.Munmap(m.base); err != nil {
+		klog.Warningf("go backend: munmapConstantArenaChunk(%d bytes) failed: %v", len(m.base), err)
+		return err
+	}
+	return nil
 }

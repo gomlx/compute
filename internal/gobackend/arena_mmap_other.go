@@ -21,4 +21,4 @@ func mmapConstantArenaChunk(size int) (arenaMmapChunk, error) {
 }
 
 // munmapConstantArenaChunk is a no-op when backed by Go-managed slices.
-func munmapConstantArenaChunk(_ arenaMmapChunk) {}
+func munmapConstantArenaChunk(_ arenaMmapChunk) error { return nil }
