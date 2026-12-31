@@ -1736,6 +1736,32 @@ Profiling NVIDIA Dory2.0 4B (`52` layers, `K=4` recurrent loops, `GatedDeltaProd
 | **NVFP4 `loop_draft block=4`** | Prefill (Ex#2) / Decode | `2,600 ms` / `2.48 tok/s` (`4.9 s` CPU) | **`354.3 ms` / `6.27 tok/s` (`883 ms` CPU; Ex#1 `7.86 tok/s`)** | **`7.3×` prefill / `2.53×` decode / `-82%` CPU** |
 | **NVFP4 `loop_draft conf=0.50`** | Prefill (Ex#2) / Decode | — | **`405.2 ms` / `7.13 tok/s` (`779.6 ms` CPU; Ex#1 `8.45 tok/s`)** | **`+21.1%` vs NVFP4 none (`2.04×` > BF16 none)** |
 
+---
+
+## 2026-12-31: Fix `Backend.Finalize()` resource leaks (arena mmap chunks + inter-op workers)
+
+Found while creating and finalizing an OCR inference engine repeatedly on Linux (Xeon Silver 4110, 8C/16T, Go 1.27.5, `GOEXPERIMENT=simd`, compute v0.1.48).
+
+### Symptom
+
+10 rounds of `new backend → one full-resolution page forward pass → Backend.Finalize()` in one process:
+
+| round | goroutines | RssAnon |
+| ---: | ---: | ---: |
+| 1 | 23 | 0.63 GB |
+| 2 | 45 | 1.02 GB |
+| 5 | 111 | 2.18 GB |
+| 10 | 221 | 4.12 GB |
+
+### Root causes and fixes
+
+1. **Arena/DRAM-probe mmaps were never unmapped** (`internal/gobackend/arena_mmap_unix.go`): `mmapConstantArenaChunk` trimmed the over-allocated `syscall.Mmap` slice and `munmapConstantArenaChunk` passed that trimmed slice to `syscall.Munmap`. Go's syscall mmapper only accepts the exact original `Mmap` slice (`len == cap` and matching registered end address), so every unmap returned `EINVAL` and was ignored. This leaked every activation-arena and constant-arena chunk, the `onExecutionFinished` pruning path, and the DRAM probe buffer in `hw_probe.go`. Fix: return `arenaMmapChunk{data, base}` and unmap `base`; keep the unaligned guard pages mapped (virtual addresses only, released with `base`).
+2. **Inter-op workers never exited** (`internal/gobackend/scheduler/scheduler.go`): `Scheduler.Close` closed `intraOpQueue` only, while `interOpWorkerLoop` goroutines ranged forever on `interOpQueue`. Fix: close both queues idempotently via `sync.Once`.
+
+### Result (same probe, patched)
+
+3 rounds: goroutines return to 1 after each `Finalize()`; RssAnon steady at ~0.38 GB; `VmHWM` constant 0.68 GB (no per-round growth). New regression tests: `TestMmapConstantArenaChunkUnmaps`, `TestScheduler_CloseStopsInterOpWorkers`.
+
 
 
 

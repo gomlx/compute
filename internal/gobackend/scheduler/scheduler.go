@@ -131,10 +131,13 @@ type Scheduler struct {
 	fastAffineSlots [maxAffineSlots]affineSlot
 	affineSlotsPool sync.Pool
 
-	initOnce      sync.Once
-	intraOpQueue  *xsync.SpinChan[func(int) bool]
-	interOpQueue  chan func()
-	wholeChipGate chan struct{}
+	initOnce            sync.Once
+	closeOnce           sync.Once
+	closed              bool // guarded by execGateMu
+	interOpWorkersAlive atomic.Int32
+	intraOpQueue        *xsync.SpinChan[func(int) bool]
+	interOpQueue        chan func()
+	wholeChipGate       chan struct{}
 
 	// waveHook holds an optional profiling hook for intra-op fan-out waves (nil when inactive).
 	waveHook atomic.Pointer[WaveProfileHook]
@@ -176,15 +179,31 @@ func (s *Scheduler) WithSpinPool(enabled bool) *Scheduler {
 	return s
 }
 
-// Close shuts down the persistent intra-op worker goroutines cleanly. Safe to call multiple
-// times after all in-flight executions have drained.
+// Close shuts down the persistent intra-op and inter-op worker goroutines cleanly. Safe to call
+// multiple times after all in-flight executions have drained.
 func (s *Scheduler) Close() {
 	if s == nil {
 		return
 	}
-	if s.intraOpQueue != nil {
-		s.intraOpQueue.Close()
-	}
+	s.closeOnce.Do(func() {
+		// Disabling maxParallelism makes all entry points (SubmitInterOp, SaturateUpTo,
+		// ParallelizeChunks, RunIntraOpTasks, WaitToStart, AcquireWholeChip) take their existing
+		// !IsEnabled() fast path without adding an extra atomic load on hot paths, and prevents
+		// ensureWorkersStarted() from lazily spawning workers after Close().
+		s.execGateMu.Lock()
+		s.closed = true
+		s.maxParallelism.Store(0)
+		if s.execGateCond != nil {
+			s.execGateCond.Broadcast()
+		}
+		s.execGateMu.Unlock()
+		if s.intraOpQueue != nil {
+			s.intraOpQueue.Close()
+		}
+		if s.interOpQueue != nil {
+			close(s.interOpQueue)
+		}
+	})
 }
 
 func (s *Scheduler) cachedGOMAXPROCS() int {
@@ -222,6 +241,7 @@ func (s *Scheduler) ensureWorkersStarted() {
 		for workerID := 1; workerID <= numIntra; workerID++ {
 			go s.workerLoop(workerID)
 		}
+		s.interOpWorkersAlive.Add(int32(numInter))
 		for range numInter {
 			go s.interOpWorkerLoop()
 		}
@@ -271,6 +291,7 @@ func (s *Scheduler) workerLoop(workerID int) {
 // parked inter-op branch executors (e.g., waiting on AcquireWholeChip or child barriers)
 // never deplete the intra-op worker pool.
 func (s *Scheduler) interOpWorkerLoop() {
+	defer s.interOpWorkersAlive.Add(-1)
 	for task := range s.interOpQueue {
 		task()
 	}
@@ -299,6 +320,10 @@ func (s *Scheduler) MaxParallelism() int {
 // safely wakes any executions parked in EnterExecution.
 func (s *Scheduler) SetMaxParallelism(maxParallelism int) {
 	s.execGateMu.Lock()
+	if s.closed {
+		s.execGateMu.Unlock()
+		return
+	}
 	s.maxParallelism.Store(int32(maxParallelism))
 	s.gomaxprocs.Store(int32(max(runtime.GOMAXPROCS(0), 1)))
 	if s.intraOpQueue != nil && !s.intraOpQueue.IsClosed() {
@@ -901,8 +926,9 @@ func (s *Scheduler) fanOutWithID(numHelpers int, workerFn func(workerID int)) {
 // SubmitInterOp enqueues a coarse-grained inter-op task (such as a ready branch in executeParallel)
 // to be executed by an available persistent worker when no higher-priority intra-op tasks are waiting.
 // It returns true if an inter-op worker slot was claimed and the task was enqueued, or false if
-// parallelism is disabled, the inter-op worker budget is full, intra-op tasks are already waiting,
-// or the queue is full (so the caller can execute the branch locally or leave it in readyQueue).
+// parallelism is disabled, the scheduler is closed, the inter-op worker budget is full, intra-op
+// tasks are already waiting, or the queue is full (so the caller can execute the branch locally
+// or leave it in readyQueue).
 func (s *Scheduler) SubmitInterOp(task func()) bool {
 	if !s.IsEnabled() || s.EffectiveParallelism() <= 1 {
 		return false

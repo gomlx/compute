@@ -13,12 +13,12 @@ import (
 const arenaMmapAlign = 2 * 1024 * 1024 // Matches Unix 2 MiB alignment bound.
 
 // mmapConstantArenaChunk falls back to a Go-managed byte slice on platforms without Unix mmap.
-func mmapConstantArenaChunk(size int) ([]byte, error) {
+func mmapConstantArenaChunk(size int) (arenaMmapChunk, error) {
 	if size <= 0 || size > math.MaxInt-2*arenaMmapAlign+1 {
-		return nil, errors.Errorf("invalid arena chunk size %d", size)
+		return arenaMmapChunk{}, errors.Errorf("invalid arena chunk size %d", size)
 	}
-	return allocAlignedBytes(size), nil
+	return arenaMmapChunk{data: allocAlignedBytes(size)}, nil
 }
 
 // munmapConstantArenaChunk is a no-op when backed by Go-managed slices.
-func munmapConstantArenaChunk(_ []byte) {}
+func munmapConstantArenaChunk(_ arenaMmapChunk) error { return nil }

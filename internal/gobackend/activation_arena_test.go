@@ -429,12 +429,12 @@ func TestMmapConstantArenaChunkInvalidSizes(t *testing.T) {
 		math.MaxInt - 2*arenaMmapAlign + 2,
 	}
 	for _, size := range invalidSizes {
-		data, err := mmapConstantArenaChunk(size)
+		mapping, err := mmapConstantArenaChunk(size)
 		if err == nil {
-			munmapConstantArenaChunk(data)
-			t.Errorf("mmapConstantArenaChunk(%d) unexpectedly succeeded with len=%d", size, len(data))
+			munmapConstantArenaChunk(mapping)
+			t.Errorf("mmapConstantArenaChunk(%d) unexpectedly succeeded with len=%d", size, len(mapping.data))
 		}
-		if data != nil {
+		if mapping.data != nil || mapping.base != nil {
 			t.Errorf("mmapConstantArenaChunk(%d) returned non-nil data on error", size)
 		}
 	}

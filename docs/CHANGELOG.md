@@ -1,3 +1,9 @@
+## Next
+
+- 2026-12-31:
+  - `internal/gobackend`, `internal/gobackend/scheduler`:
+    - Fixed `Backend.Finalize()` resource leaks on the `go` backend: retained the original `syscall.Mmap` base slice in `arenaMmapChunk` so `munmapConstantArenaChunk` cleanly unmaps activation-arena, constant-arena, and DRAM-probe allocations (previously silently failing with `EINVAL`), and updated `Scheduler.Close()` to close `interOpQueue` idempotently and disable `maxParallelism` so persistent inter-op worker goroutines exit cleanly.
+
 ## v0.1.48 - 2026-12-29
 
 ## v0.1.47 - 2026-12-28

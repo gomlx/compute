@@ -529,6 +529,50 @@ func TestScheduler_CloseIdempotent(t *testing.T) {
 	}
 }
 
+func TestScheduler_CloseStopsInterOpWorkers(t *testing.T) {
+	s := New().WithSpinPool(true)
+	s.SetMaxParallelism(4)
+	// Start workers explicitly so this test covers inter-op teardown even under GOMAXPROCS=1.
+	s.ensureWorkersStarted()
+	if got := s.interOpWorkersAlive.Load(); got <= 0 {
+		t.Fatalf("expected live inter-op workers before Close, got %d", got)
+	}
+
+	s.Close()
+	s.Close() // idempotent
+	s.SetMaxParallelism(4)
+	if s.IsEnabled() {
+		t.Fatal("SetMaxParallelism should not re-enable a closed Scheduler")
+	}
+	if s.SubmitInterOp(func() {}) {
+		t.Fatal("SubmitInterOp should return false after Close")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for s.interOpWorkersAlive.Load() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d inter-op workers still running after Close", s.interOpWorkersAlive.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Closing a fresh Scheduler before any parallel work must prevent lazy worker startup.
+	s2 := New().WithSpinPool(true)
+	s2.SetMaxParallelism(4)
+	s2.Close()
+	var ran atomic.Int32
+	s2.SaturateUpTo(4, func() { ran.Add(1) })
+	if ran.Load() != 1 {
+		t.Fatalf("expected inline fallback after Close-before-start, got ran=%d", ran.Load())
+	}
+	if s2.SubmitInterOp(func() {}) {
+		t.Fatal("SubmitInterOp should return false after Close-before-start")
+	}
+	if s2.intraOpQueue != nil || s2.interOpWorkersAlive.Load() != 0 {
+		t.Fatalf("expected no workers started after Close-before-start (intraOpQueue=%v, interOpWorkersAlive=%d)",
+			s2.intraOpQueue != nil, s2.interOpWorkersAlive.Load())
+	}
+}
+
 func TestScheduler_ParallelizeChunksAffineAndGuided(t *testing.T) {
 	s := New()
 	s.SetMaxParallelism(8)

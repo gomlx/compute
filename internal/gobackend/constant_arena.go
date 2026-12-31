@@ -37,6 +37,7 @@ const (
 // immediately returned to the OS via munmap.
 type constantArenaChunk struct {
 	raw       []byte
+	base      []byte // original mmap allocation for syscall.Munmap (see arenaMmapChunk)
 	offset    int
 	builders  map[*Builder]struct{}
 	constants []*ConstantData
@@ -49,7 +50,9 @@ type constantArenaChunk struct {
 // or GOMLX_GO_CONSTANT_ARENA).
 //
 // Lock ordering invariant (strictly enforced to prevent deadlocks):
-//   ConstantData.mu -> constantArena.mu
+//
+//	ConstantData.mu -> constantArena.mu
+//
 // constantArena.mu must NEVER be held while acquiring any ConstantData.mu.
 type constantArena struct {
 	mu          sync.Mutex
@@ -203,11 +206,9 @@ func (b *Backend) AllocConstantBytes(constData *ConstantData, byteSize int) []by
 		} else {
 			chunkSize = defaultConstantArenaChunkSize
 		}
-		raw, err := mmapConstantArenaChunk(chunkSize)
-		if err != nil || len(raw) < alignedSize {
-			if len(raw) > 0 {
-				munmapConstantArenaChunk(raw)
-			}
+		mapping, err := mmapConstantArenaChunk(chunkSize)
+		if err != nil || len(mapping.data) < alignedSize {
+			munmapConstantArenaChunk(mapping)
 			arena.mu.Unlock()
 			klog.Warningf("go backend: constant_arena mmap(%d bytes) failed (%v), falling back to Go heap", chunkSize, err)
 			buf := allocAlignedBytes(byteSize)
@@ -215,7 +216,8 @@ func (b *Backend) AllocConstantBytes(constData *ConstantData, byteSize int) []by
 			return buf
 		}
 		chunk = &constantArenaChunk{
-			raw:      raw,
+			raw:      mapping.data,
+			base:     mapping.base,
 			builders: make(map[*Builder]struct{}, max(1, len(constData.liveBuilders))),
 		}
 		arena.chunks = append(arena.chunks, chunk)
@@ -372,14 +374,14 @@ func (b *Builder) releaseConstantArenaRefs() {
 		arena.mu.Lock()
 		if chunk.draining && !chunk.unmapped && len(chunk.builders) == 0 {
 			chunk.unmapped = true
-			raw := chunk.raw
-			chunk.raw = nil
+			mapping := arenaMmapChunk{data: chunk.raw, base: chunk.base}
+			chunk.raw, chunk.base = nil, nil
 			chunk.constants = nil
 			arena.chunks = slices.DeleteFunc(arena.chunks, func(entryChunk *constantArenaChunk) bool {
 				return entryChunk == chunk
 			})
 			arena.mu.Unlock()
-			munmapConstantArenaChunk(raw)
+			munmapConstantArenaChunk(mapping)
 		} else {
 			arena.mu.Unlock()
 		}
@@ -396,7 +398,7 @@ func (a *constantArena) Finalize() {
 	chunks := a.chunks
 	a.chunks = nil
 	a.activeChunk = nil
-	var toUnmap [][]byte
+	var toUnmap []arenaMmapChunk
 	for _, chunk := range chunks {
 		if chunk.unmapped {
 			continue
@@ -404,15 +406,15 @@ func (a *constantArena) Finalize() {
 		chunk.unmapped = true
 		chunk.draining = true
 		if len(chunk.raw) > 0 {
-			toUnmap = append(toUnmap, chunk.raw)
-			chunk.raw = nil
+			toUnmap = append(toUnmap, arenaMmapChunk{data: chunk.raw, base: chunk.base})
+			chunk.raw, chunk.base = nil, nil
 		}
 		chunk.builders = nil
 		chunk.constants = nil
 	}
 	a.mu.Unlock()
 
-	for _, raw := range toUnmap {
-		munmapConstantArenaChunk(raw)
+	for _, mapping := range toUnmap {
+		munmapConstantArenaChunk(mapping)
 	}
 }
