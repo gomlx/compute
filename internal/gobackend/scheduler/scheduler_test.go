@@ -5,6 +5,7 @@ package scheduler
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -526,6 +527,42 @@ func TestScheduler_CloseIdempotent(t *testing.T) {
 	})
 	if ran.Load() == 0 {
 		t.Fatalf("expected post-Close SaturateUpTo fallback to run")
+	}
+}
+
+func TestScheduler_CloseStopsInterOpWorkers(t *testing.T) {
+	interOpWorkers := func() int {
+		buf := make([]byte, 1<<20)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				return strings.Count(string(buf[:n]), "interOpWorkerLoop")
+			}
+			buf = make([]byte, len(buf)*2)
+		}
+	}
+
+	before := interOpWorkers()
+	s := New().WithSpinPool(true)
+	s.SetMaxParallelism(4)
+	exit := s.EnterExecution()
+	s.SaturateUpTo(4, func() {})
+	exit()
+	if got := interOpWorkers(); got <= before {
+		t.Fatalf("expected new inter-op workers before Close: before=%d after=%d", before, got)
+	}
+
+	s.Close()
+	s.Close() // idempotent
+	if s.SubmitInterOp(func() {}) {
+		t.Fatal("SubmitInterOp should return false after Close")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for interOpWorkers() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d inter-op workers still running after Close (baseline %d)", interOpWorkers(), before)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

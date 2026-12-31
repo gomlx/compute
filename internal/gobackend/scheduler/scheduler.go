@@ -132,6 +132,8 @@ type Scheduler struct {
 	affineSlotsPool sync.Pool
 
 	initOnce      sync.Once
+	closeOnce     sync.Once
+	closed        atomic.Bool
 	intraOpQueue  *xsync.SpinChan[func(int) bool]
 	interOpQueue  chan func()
 	wholeChipGate chan struct{}
@@ -176,15 +178,21 @@ func (s *Scheduler) WithSpinPool(enabled bool) *Scheduler {
 	return s
 }
 
-// Close shuts down the persistent intra-op worker goroutines cleanly. Safe to call multiple
-// times after all in-flight executions have drained.
+// Close shuts down the persistent intra-op and inter-op worker goroutines cleanly. Safe to call
+// multiple times after all in-flight executions have drained.
 func (s *Scheduler) Close() {
 	if s == nil {
 		return
 	}
-	if s.intraOpQueue != nil {
-		s.intraOpQueue.Close()
-	}
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		if s.intraOpQueue != nil {
+			s.intraOpQueue.Close()
+		}
+		if s.interOpQueue != nil {
+			close(s.interOpQueue)
+		}
+	})
 }
 
 func (s *Scheduler) cachedGOMAXPROCS() int {
@@ -901,10 +909,11 @@ func (s *Scheduler) fanOutWithID(numHelpers int, workerFn func(workerID int)) {
 // SubmitInterOp enqueues a coarse-grained inter-op task (such as a ready branch in executeParallel)
 // to be executed by an available persistent worker when no higher-priority intra-op tasks are waiting.
 // It returns true if an inter-op worker slot was claimed and the task was enqueued, or false if
-// parallelism is disabled, the inter-op worker budget is full, intra-op tasks are already waiting,
-// or the queue is full (so the caller can execute the branch locally or leave it in readyQueue).
+// parallelism is disabled, the scheduler is closed, the inter-op worker budget is full, intra-op
+// tasks are already waiting, or the queue is full (so the caller can execute the branch locally
+// or leave it in readyQueue).
 func (s *Scheduler) SubmitInterOp(task func()) bool {
-	if !s.IsEnabled() || s.EffectiveParallelism() <= 1 {
+	if s.closed.Load() || !s.IsEnabled() || s.EffectiveParallelism() <= 1 {
 		return false
 	}
 	s.ensureWorkersStarted()
